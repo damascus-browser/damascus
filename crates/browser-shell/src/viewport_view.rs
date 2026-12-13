@@ -18,6 +18,7 @@ use gpui::{Action, App, FocusHandle, Window};
 use std::sync::{Arc, Mutex};
 
 /// Navigation gesture detected by the viewport host (two-finger horizontal trackpad swipe).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ViewportGesture {
     SwipeBack,
@@ -52,6 +53,7 @@ pub struct SwipeTracker {
     fired_in_gesture: bool,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl SwipeTracker {
     pub const THRESHOLD_X: f64 = 90.0;
     pub const AXIS_RATIO: f64 = 1.5;
