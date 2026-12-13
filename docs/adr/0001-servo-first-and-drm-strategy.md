@@ -1,7 +1,7 @@
 # ADR 0001: Servo-First Rendering Engine & Surgical DRM Strategy
 
-- **Status:** Accepted
-- **Date:** 2026-12-12
+- **Status:** Accepted (Updated 2026-12-13 after 157-probe 4-browser audit in `docs/COMPATIBILITY_GAP.md`)
+- **Date:** 2026-12-12 (Amended 2026-12-13)
 
 ## Context
 
@@ -14,14 +14,17 @@ Building a from-scratch web rendering engine capable of modern HTML/CSS/DOM/JS/W
 
 ## Decision
 
-1. **Adopt Servo (`v0.9+`) as the sole rendering engine**, hosted out-of-process behind an internal `EngineBackend` IPC trait.
+1. **Adopt Servo (`v0.9+`) as the sole rendering engine with a lean, upstream-first Rust patchset**, hosted out-of-process behind an internal `EngineBackend` IPC trait.
    - Milestone 0 ships a lightweight `32BGRA` `IOSurface` test renderer (`crates/engine-host`) for sub-second iteration, and isolates `servo 0.9.0` in a separate Cargo package (`engines/servo-host`, own `Cargo.lock`) sharing `browser-core` and `browser-ipc` by path—avoiding the `freetype-sys` (`0.20` vs `0.23`) and `unicode-properties` (`0.1.3` vs `0.1.5`) lockfile conflict with `gpui 0.3.0` while speaking the identical `EngineBackend` IPC contract.
+   - **2026-12-13 Standards Gap Amendment (Strategy B Locked):** Following the 157-probe 4-browser conformance audit ([docs/COMPATIBILITY_GAP.md](../COMPATIBILITY_GAP.md): `rust-browser` **66.2% [104/157]** vs. Safari **95.5%**, Firefox **97.5%**, Chrome **98.7%**; **23 P0 Daily-Driver Blockers**), we lock **Servo + lean upstream-first Rust patchset** (`[patch.crates-io]` / `patches/servo/`, MPL-2.0 ↔ `AGPL-3.0-only` license-clean under MPL-2.0 §3.3) rather than adding an embedded CEF/Blink fallback, unless a hard engineering block arises:
+     - **Target the Web Platform Standards Superset (`Chrome ∪ Firefox ∪ Safari`):** Close all 3-of-3, 2-of-3, and single-incumbent W3C/WHATWG standards gaps (not just Baseline intersection), tracked continuously via `scripts/compat_audit.py`, `docs/COMPATIBILITY_GAP.md`, and WPT / Interop 2026.
+     - **Patchset Hygiene:** Carry only Bucket 1–2 (`<1 day` / `1–5 day`) and targeted Bucket 3 (`2–6 week`) fixes out-of-tree (`<15` atomic commits), opening upstream `servo/servo` PRs for every patch so monthly rebases drop carried commits automatically. Never fork Bucket 4 multi-quarter epics privately.
    - All normal browsing traffic routes through our single uniform Rust Network & Privacy Broker (`privacy-broker`).
-2. **Ship v1 DRM Handoff as the guaranteed cross-platform baseline:**
-   - Intercept `navigator.requestMediaKeySystemAccess` plus editable DRM domain rules (Netflix, Apple TV+, Disney+, Prime Video, Spotify, Max).
+2. **Ship v1 Per-Domain Compatibility & DRM Handoff as the guaranteed cross-platform baseline:**
+   - Intercept `navigator.requestMediaKeySystemAccess` plus editable per-domain compatibility/DRM rules covering the **6 multi-quarter/vendor P0 gaps** until upstream Servo lands them: **WebRTC** (`RTCPeerConnection`, `DataChannel`, `navigator.mediaDevices` — Google Meet/Zoom/Discord), **Service Workers & Cache API** (offline PWAs), and **Commercial DRM / VMP** (Netflix, Apple TV+, Disney+, Prime Video, Spotify, Max).
    - Hand off cleanly (1-click or per-domain auto-launch) to:
-     - **macOS:** Dedicated **Safari Web App / Safari window** (delivers genuine 4K HDR FairPlay across all major streaming services at zero cost and zero privacy-tier pollution of our main browser).
-     - **Linux:** Chromeless system **Firefox or Chromium `--app=<url>`** window (reuses the user's installed Widevine CDM and distro security updates).
+     - **macOS:** Dedicated **Safari Web App / Safari window** (delivers genuine 4K HDR FairPlay and full WebRTC/Service Worker compatibility at zero cost and zero privacy-tier pollution of our main browser).
+     - **Linux:** Chromeless system **Firefox or Chromium `--app=<url>`** window (reuses the user's installed Widevine CDM, WebRTC stack, and distro security updates).
 3. **Treat v2 Linux Native Servo EME as an optional upstream upgrade (best-effort bonus, never an SLA):**
    - Implement W3C EME + mature MSE in Servo paired with a **`seccomp-bpf`-sandboxed minimal C++ CDM ABI shim helper** (`content_decryption_module.h`) loading a user-fetched `libwidevinecdm.so` (never redistributed by us).
    - *Explicit technical constraint:* Do **not** load `content_decryption_module.h` directly from Rust via `libloading` due to raw C++ vtable / `libstdc++` ABI UB; keep the thin C++ shim isolated in a dedicated sandboxed helper process, and retain v1 DRM Handoff as the guaranteed fallback against EULA/UA blocks.

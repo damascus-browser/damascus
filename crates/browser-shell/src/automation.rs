@@ -22,6 +22,7 @@ pub struct ShellCliOptions {
     pub no_sandbox: bool,
     pub mute_audio: bool,
     pub smoke_test: bool,
+    pub safe_mode: bool,
 }
 
 impl ShellCliOptions {
@@ -71,6 +72,9 @@ impl ShellCliOptions {
                 }
                 "--smoke-test" => {
                     out.smoke_test = true;
+                }
+                "--safe-mode" => {
+                    out.safe_mode = true;
                 }
                 other => bail!("unknown browser-shell flag: {other}"),
             }
@@ -673,5 +677,13 @@ mod tests {
         );
         assert_eq!(legacy_report.speedometer_score, None);
         assert_eq!(legacy_report.motionmark_score, None);
+
+        let safe_cli = ShellCliOptions::parse_from([
+            "--safe-mode".to_owned(),
+            "--mute-audio".to_owned(),
+        ])
+        .expect("parse --safe-mode");
+        assert!(safe_cli.safe_mode);
+        assert!(safe_cli.mute_audio);
     }
 }

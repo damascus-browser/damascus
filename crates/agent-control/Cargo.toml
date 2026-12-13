@@ -15,6 +15,7 @@ credential-keepassxc.workspace = true
 futures-util = "0.3"
 hmac.workspace = true
 http.workspace = true
+ml-filter.workspace = true
 privacy-broker.workspace = true
 rand = "0.9"
 serde.workspace = true

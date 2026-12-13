@@ -19,6 +19,8 @@ FIRST_PARTY_CRATES: Set[str] = {
     "browser-shell",
     "credential-keepassxc",
     "engine-host",
+    "ml-filter",
+    "plugin-forge",
     "privacy-broker",
     "servo-host",
 }
@@ -96,7 +98,7 @@ def build_notices_markdown() -> str:
     lines.append("")
     lines.append(
         "The Rust Browser main project (`agent-control`, `browser-core`, `browser-ipc`, `browser-shell`, "
-        "`engine-host`, `privacy-broker`, `credential-keepassxc`, and `servo-host`) is licensed "
+        "`engine-host`, `ml-filter`, `plugin-forge`, `privacy-broker`, `credential-keepassxc`, and `servo-host`) is licensed "
         "under the **GNU Affero General Public License, Version 3 (`AGPL-3.0-only`)**. "
         "See [`LICENSE`](LICENSE) for the complete license text."
     )

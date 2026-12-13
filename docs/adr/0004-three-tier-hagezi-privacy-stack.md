@@ -43,8 +43,9 @@ Build a unified, two-layer Rust Network & Privacy Broker (`privacy-broker`) with
 | **Containers** | Auto-contain Meta/Facebook | Tier 1 + Named Workspace Containers + bounce-tracker purge | Ephemeral per-domain container by default (pin to stay signed in) |
 
 ### Extensibility & Operational Guarantees
+- **Controllable Fingerprint Resistance (Levels `0`–`4`, Global + Per-Domain Override):** Decoupled from the 3 network-filter presets so users can dial anti-fingerprinting strength independently per site (`0: Off`, `1: Passive Hygiene`, `2: Balanced Farbling [Default]` with per-eTLD+1/session deterministic Canvas/WebGL/Audio/hardware farbling, `3: Strict RFP Uniformity`, `4: Max Tor-Class Lockdown` with letterboxing & readback blanking).
 - **Custom List Subscriptions:** Users can subscribe to additional HaGeZi add-ons (`Native Trackers`, `Ultimate`, etc.), ABP/uBO lists, or hosts/domain URLs. Lists update asynchronously via anonymized ETag requests (zero client IDs) and compile into memory-mapped binary caches (`FST` + `adblock-rust` `.dat`).
-- **Per-Site Controls:** 1-click toolbar shield steps any domain up/down a tier, paired with an element picker and structured request logger feeding the ML cascade (ADR 0006).
+- **Per-Site Controls:** 1-click toolbar shield steps any domain up/down a tier or fingerprint level (`0`–`4`), paired with an element picker and structured request logger feeding the ML cascade (ADR 0006).
 
 ## Consequences
 

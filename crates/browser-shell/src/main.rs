@@ -9,6 +9,8 @@ mod devtools_ui;
 mod downloads;
 mod drm;
 mod engine_process;
+mod forge_ui;
+mod ml_ui;
 mod omnibox;
 mod storage;
 mod tabs;
@@ -102,6 +104,7 @@ actions!(
         ToggleDownloadsPopover,
         ToggleContainerPicker,
         ToggleDevTools,
+        ToggleForgePanel,
         OpenHtmlFile,
         SaveSessionFile,
         LoadSessionFile,
@@ -259,7 +262,7 @@ struct BrowserWindow {
     _bidi_handle: Option<BiDiServerHandle>,
     // M2 KeePassXC & Passkeys
     keepassxc: Arc<KeePassXcClient>,
-    webauthn_router: Option<Arc<WebAuthnRouter>>,
+    webauthn_router: Arc<Mutex<Option<Arc<WebAuthnRouter>>>>,
     autofill_popover: AutofillPopoverState,
     last_autofill_event: Option<AutofillFormEvent>,
     pending_webauthn_req: Option<WebAuthnCeremonyRequest>,
@@ -277,6 +280,9 @@ struct BrowserWindow {
     rdp_client: Arc<Mutex<Option<RdpClient>>>,
     devtools_async_tx: mpsc::Sender<DevtoolsAsyncResult>,
     devtools_async_rx: Receiver<DevtoolsAsyncResult>,
+    // Pass 3: Trusted Plugin Forge & Layered System-1 ML UI
+    forge_ui: forge_ui::ForgePanelState,
+    ml_ui: ml_ui::MlUiState,
     // M4 Performance & Telemetry
     last_fps_notify_at: Instant,
     last_idle_park_check: Instant,
@@ -287,22 +293,36 @@ struct BrowserWindow {
     _appearance_sub: Subscription,
 }
 
-impl BrowserWindow {
-    fn new(
-        cli: ShellCliOptions,
-        pass2_cli: Pass2CliOptions,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+/// Non-UI startup state prewarmed on a background thread in parallel with GPUI Metal/AppKit init.
+struct PrewarmedStartup {
+    launch_started: Instant,
+    profile_dir: PathBuf,
+    store: Arc<Mutex<BrowserStore>>,
+    bookmarks_cache: Vec<BookmarkEntry>,
+    tabs: TabManager,
+    mute_all_audio: bool,
+    prewarmed_viewport: ViewportSize,
+    prewarmed_web_theme: ResolvedTheme,
+    supervisor: Option<EngineSupervisor>,
+    status_note: String,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+}
+
+impl PrewarmedStartup {
+    fn spawn(cli: ShellCliOptions) -> std::thread::JoinHandle<Self> {
+        std::thread::Builder::new()
+            .name("browser-prewarm".to_owned())
+            .spawn(move || Self::build(&cli))
+            .expect("failed to spawn browser-prewarm thread")
+    }
+
+    fn build(cli: &ShellCliOptions) -> Self {
         let launch_started = Instant::now();
         let selection = cli.resolve_engine();
         let initial_url = cli
             .initial_url
             .clone()
             .unwrap_or_else(|| "https://servo.org/".to_owned());
-        let initial_os_theme = window_appearance_to_resolved(window.appearance());
-        let theme_mgr = ThemeManager::new(initial_os_theme);
-        let initial_palette = theme_mgr.palette();
 
         let profile_dir = cli.profile_dir.clone().unwrap_or_else(default_profile_dir);
         let db_path = profile_dir.join("browser.sqlite");
@@ -352,6 +372,96 @@ impl BrowserWindow {
 
         let store = Arc::new(Mutex::new(store));
 
+        // Prewarm with Retina 2.0 scale and default Strict web theme; BrowserWindow::new reconciles
+        // immediately if the created window reports a different scale factor or resolved scheme.
+        let prewarmed_viewport = ViewportSize::new(
+            1200,
+            (800.0 - TITLEBAR_HEIGHT - TOOLBAR_HEIGHT) as u32,
+            2.0,
+        );
+        let default_theme_mgr = ThemeManager::new(ResolvedTheme::Dark);
+        let prewarmed_web_theme = default_theme_mgr.resolved_web_scheme(
+            PrivacyTier::Strict,
+            Url::parse(&active_initial_url).ok().as_ref(),
+        );
+
+        let (supervisor, status_note) = match EngineSupervisor::start_with_profile(
+            selection,
+            initial_tab,
+            initial_container,
+            prewarmed_viewport,
+            prewarmed_web_theme,
+            active_initial_url,
+            Some(&profile_dir),
+            mute_all_audio,
+        ) {
+            Ok(mut sup) => {
+                for tab in tabs.tabs().iter().filter(|t| t.id != initial_tab) {
+                    let wt = default_theme_mgr.resolved_web_scheme(
+                        PrivacyTier::Strict,
+                        Url::parse(&tab.nav.url).ok().as_ref(),
+                    );
+                    let _ = sup.spawn_tab(
+                        tab.id,
+                        tab.container_id.clone(),
+                        wt,
+                        tab.nav.url.clone(),
+                    );
+                    if tab.lifecycle == TabLifecycleState::Parked {
+                        sup.set_tab_suspended(tab.id, true);
+                    }
+                }
+                if mute_all_audio {
+                    sup.set_mute_audio(true);
+                }
+                sup.set_active_tab(initial_tab);
+                (
+                    Some(sup),
+                    format!("{:?} connecting…", selection.as_engine_kind()),
+                )
+            }
+            Err(e) => {
+                error!(?e, ?selection, "failed to start EngineSupervisor");
+                (None, format!("{selection:?} unavailable: {e}"))
+            }
+        };
+
+        let tokio_rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime for agent-control / keepassxc / rdp"),
+        );
+
+        Self {
+            launch_started,
+            profile_dir,
+            store,
+            bookmarks_cache,
+            tabs,
+            mute_all_audio,
+            prewarmed_viewport,
+            prewarmed_web_theme,
+            supervisor,
+            status_note,
+            tokio_rt,
+        }
+    }
+}
+
+impl BrowserWindow {
+    fn new(
+        cli: ShellCliOptions,
+        pass2_cli: Pass2CliOptions,
+        prewarm: Option<std::thread::JoinHandle<PrewarmedStartup>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_os_theme = window_appearance_to_resolved(window.appearance());
+        let theme_mgr = ThemeManager::new(initial_os_theme);
+        let initial_palette = theme_mgr.palette();
+
         let initial_viewport = ViewportSize::new(
             1200,
             (800.0 - TITLEBAR_HEIGHT - TOOLBAR_HEIGHT) as u32,
@@ -399,52 +509,38 @@ impl BrowserWindow {
             }
         };
 
+        let PrewarmedStartup {
+            launch_started,
+            profile_dir,
+            store,
+            bookmarks_cache,
+            tabs,
+            mute_all_audio,
+            prewarmed_viewport,
+            prewarmed_web_theme,
+            mut supervisor,
+            status_note,
+            tokio_rt,
+        } = prewarm
+            .and_then(|h| h.join().ok())
+            .unwrap_or_else(|| PrewarmedStartup::build(&cli));
+
+        let active_tab_snapshot = tabs.active_tab().clone();
+        let initial_tab = active_tab_snapshot.id;
+        let active_initial_url = active_tab_snapshot.nav.url.clone();
+
         let initial_web_theme = theme_mgr.resolved_web_scheme(
             PrivacyTier::Strict,
             Url::parse(&active_initial_url).ok().as_ref(),
         );
-
-        let (mut supervisor, status_note) = match EngineSupervisor::start_with_profile(
-            selection,
-            initial_tab,
-            initial_container,
-            initial_viewport,
-            initial_web_theme,
-            active_initial_url.clone(),
-            Some(&profile_dir),
-            mute_all_audio,
-        ) {
-            Ok(mut sup) => {
-                // Spawn any additional tabs restored from crash-safe session snapshot.
-                for tab in tabs.tabs().iter().filter(|t| t.id != initial_tab) {
-                    let wt = theme_mgr.resolved_web_scheme(
-                        PrivacyTier::Strict,
-                        Url::parse(&tab.nav.url).ok().as_ref(),
-                    );
-                    let _ = sup.spawn_tab(
-                        tab.id,
-                        tab.container_id.clone(),
-                        wt,
-                        tab.nav.url.clone(),
-                    );
-                    if tab.lifecycle == TabLifecycleState::Parked {
-                        sup.set_tab_suspended(tab.id, true);
-                    }
-                }
-                if mute_all_audio {
-                    sup.set_mute_audio(true);
-                }
-                sup.set_active_tab(initial_tab);
-                (
-                    Some(sup),
-                    format!("{:?} connecting…", selection.as_engine_kind()),
-                )
+        if let Some(ref mut sup) = supervisor {
+            if initial_viewport != prewarmed_viewport {
+                sup.resize_active(initial_viewport);
             }
-            Err(e) => {
-                error!(?e, ?selection, "failed to start EngineSupervisor");
-                (None, format!("{selection:?} unavailable: {e}"))
+            if initial_web_theme != prewarmed_web_theme {
+                sup.set_theme(initial_tab, initial_web_theme);
             }
-        };
+        }
 
         let (fallback_wake_tx, fallback_wake_rx) = wake_channel();
         let wake_tx = supervisor
@@ -455,14 +551,6 @@ impl BrowserWindow {
             .and_then(EngineSupervisor::take_wake_rx)
             .or(Some(fallback_wake_rx));
         let proxy_addr = supervisor.as_ref().map(EngineSupervisor::privacy_proxy_addr);
-
-        let tokio_rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("tokio runtime for agent-control / keepassxc / rdp"),
-        );
 
         let (shell_bridge, shell_cmd_rx) = GpuiShellBridge::channel(Some(wake_tx.clone()));
         let allow_loopback = std::env::var("RUST_BROWSER_ALLOW_LOOPBACK_FIXTURES")
@@ -720,21 +808,34 @@ impl BrowserWindow {
         });
 
         let keepassxc = Arc::new(KeePassXcClient::new().with_profile_dir(profile_dir.clone()));
-        let hw_client = credential_keepassxc::Fido2HardwareClient::new()
-            .ok()
-            .map(Arc::new);
-        let webauthn_router = match WebAuthnRouter::new(
-            &profile_dir,
-            Some(Arc::clone(&keepassxc)),
-            hw_client,
-            default_platform_uv_gate(),
-        ) {
-            Ok(router) => Some(Arc::new(router)),
-            Err(err) => {
-                warn!(?err, "failed to initialize WebAuthnRouter platform passkey store");
-                None
-            }
-        };
+        // Defer USB HID FIDO2 probe + passkey SQLite store off the startup critical path.
+        let webauthn_router: Arc<Mutex<Option<Arc<WebAuthnRouter>>>> = Arc::new(Mutex::new(None));
+        {
+            let router_slot = Arc::clone(&webauthn_router);
+            let kpxc_for_webauthn = Arc::clone(&keepassxc);
+            let profile_for_webauthn = profile_dir.clone();
+            tokio_rt.spawn_blocking(move || {
+                let hw_client = credential_keepassxc::Fido2HardwareClient::new()
+                    .ok()
+                    .map(Arc::new);
+                match WebAuthnRouter::new(
+                    &profile_for_webauthn,
+                    Some(kpxc_for_webauthn),
+                    hw_client,
+                    default_platform_uv_gate(),
+                ) {
+                    Ok(router) => {
+                        *router_slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(Arc::new(router));
+                    }
+                    Err(err) => {
+                        warn!(?err, "failed to initialize WebAuthnRouter platform passkey store");
+                    }
+                }
+            });
+        }
 
         let keepassxc_status = match keepassxc.socket_path() {
             Some(p) => format!("KeePassXC socket: {}", p.display()),
@@ -822,6 +923,8 @@ impl BrowserWindow {
                 }
             })
             .detach();
+            // Drain any engine events or frames that arrived during parallel prewarm before the loop attached.
+            wake_tx.notify();
         }
 
         let is_bench_mode = cli.bench_json.is_some();
@@ -853,6 +956,14 @@ impl BrowserWindow {
 
         let mut nav_started_at = HashMap::new();
         nav_started_at.insert(initial_tab, launch_started);
+
+        let forge_ui = forge_ui::ForgePanelState::new(profile_dir.clone(), cli.safe_mode);
+        let ml_ui = ml_ui::MlUiState::new(profile_dir.clone());
+        let status_note = if cli.safe_mode {
+            format!("{status_note} • Safe Mode (plugins disabled)")
+        } else {
+            status_note
+        };
 
         Self {
             tabs,
@@ -934,6 +1045,8 @@ impl BrowserWindow {
             rdp_client,
             devtools_async_tx,
             devtools_async_rx,
+            forge_ui,
+            ml_ui,
             last_fps_notify_at: Instant::now(),
             last_idle_park_check: Instant::now(),
             is_bench_mode,
@@ -2748,6 +2861,36 @@ impl BrowserWindow {
         cx.notify();
     }
 
+    fn set_ml_power_mode(&mut self, mode: ml_filter::PowerMode, cx: &mut Context<Self>) {
+        let filter = self.ml_ui.ensure_filter();
+        let status = self.ml_ui.set_power_mode(mode);
+        self.agent_service.safety().set_laya_power_mode(mode);
+        if let Some(broker_arc) = self.privacy_broker().cloned() {
+            let mut guard = broker_arc
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.ml_filter().is_none() {
+                guard.set_ml_filter(Some(filter));
+            } else {
+                guard.bump_policy_generation();
+            }
+        }
+        self.status_note = status;
+        cx.notify();
+    }
+
+    fn wipe_ml_replay_store(&mut self, cx: &mut Context<Self>) {
+        match self.ml_ui.wipe_replay_store() {
+            Ok(wiped) => {
+                self.status_note = format!("Encrypted ML Replay Store wiped ({wiped} erased)");
+            }
+            Err(err) => {
+                self.status_note = format!("ML Replay Store wipe failed: {err}");
+            }
+        }
+        cx.notify();
+    }
+
     fn set_global_privacy_tier(&mut self, tier: PrivacyTier, cx: &mut Context<Self>) {
         if let Some(broker_arc) = self.privacy_broker().cloned() {
             {
@@ -4097,7 +4240,12 @@ impl BrowserWindow {
 
     fn handle_webauthn_requested(&mut self, request: WebAuthnCeremonyRequest) {
         self.pending_webauthn_req = Some(request.clone());
-        let Some(router) = self.webauthn_router.as_ref().map(Arc::clone) else {
+        let maybe_router = self
+            .webauthn_router
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(router) = maybe_router else {
             if let Some(sup) = &self.supervisor {
                 sup.send_to_tab(
                     request.tab_id,
@@ -5029,10 +5177,12 @@ impl Render for BrowserWindow {
                     || this.omnibox_dropdown.open
                     || this.find_bar_open
                     || this.autofill_popover.open
+                    || this.forge_ui.open
                     || this.devtools_drawer.picker_active;
                 if had_overlay {
                     this.close_transient_popovers();
                     this.autofill_popover.close();
+                    this.forge_ui.open = false;
                     if this.devtools_drawer.picker_active {
                         this.devtools_drawer.picker_active = false;
                         this.devtools_drawer.locked_element = None;
@@ -5060,6 +5210,11 @@ impl Render for BrowserWindow {
             .on_action(cx.listener(|this, _: &ToggleDevTools, window, cx| {
                 this.toggle_devtools(cx);
                 this.sync_viewport_size(window);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleForgePanel, _w, cx| {
+                this.close_transient_popovers();
+                this.forge_ui.toggle();
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.open_new_tab_with(ContainerId::default_container(), "https://servo.org/", cx);
@@ -6271,9 +6426,64 @@ impl Render for BrowserWindow {
                     );
                 }
             }
+            popover = popover.child(ml_ui::render_ml_controls_section(
+                &self.ml_ui,
+                p,
+                {
+                    let view_weak = cx.weak_entity();
+                    move |mode, _window, cx| {
+                        let _ = view_weak.update(cx, |this, cx| {
+                            this.set_ml_power_mode(mode, cx);
+                        });
+                    }
+                },
+                cx.listener(|this, _, _, cx| {
+                    this.wipe_ml_replay_store(cx);
+                }),
+            ));
             popover = popover.child(events_box);
 
             root = root.child(deferred(popover).with_priority(2));
+        }
+
+        // 5b. Trusted Plugin Forge & Capability Diff Overlay (Cmd+Shift+P -> Forge Plugin; MCP-isolated)
+        if self.forge_ui.open {
+            let active_origin = Url::parse(&active_tab.nav.url)
+                .ok()
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_else(|| "https://example.org".to_owned());
+            root = root.child(forge_ui::render_forge_overlay(
+                &self.forge_ui,
+                p,
+                top_chrome_offset,
+                cx.listener(|this, _, _, cx| {
+                    this.forge_ui.open = false;
+                    cx.notify();
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    if let Err(err) = this.forge_ui.preview_draft_for_origin(&active_origin) {
+                        this.forge_ui.status_message = format!("Preview rejected: {err}");
+                    }
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    match this.forge_ui.approve_pending_diff() {
+                        Ok(msg) => this.status_note = msg,
+                        Err(err) => this.forge_ui.status_message = format!("Approval blocked: {err}"),
+                    }
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.forge_ui.reject_pending_diff();
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    let next = !this.forge_ui.safe_mode;
+                    this.forge_ui.set_safe_mode(next);
+                    this.status_note = this.forge_ui.status_message.clone();
+                    cx.notify();
+                }),
+            ));
         }
 
         // 6. Command Palette Popover (composited cleanly above NativeView)
@@ -6386,6 +6596,20 @@ impl Render for BrowserWindow {
                         let _ = this.theme.toggle_manual();
                         this.apply_theme_to_shell_and_tabs(cx);
                         this.command_palette_open = false;
+                    }),
+                ))
+                .child(palette_action_row(
+                    "palette-forge-plugin",
+                    if self.forge_ui.safe_mode {
+                        "Forge Plugin: Open Malleable Browser Forge [SAFE MODE]"
+                    } else {
+                        "Forge Plugin: Open Malleable Browser Forge & Capability Diff"
+                    },
+                    p.pill_bg,
+                    cx.listener(|this, _, _, cx| {
+                        this.command_palette_open = false;
+                        this.forge_ui.toggle();
+                        cx.notify();
                     }),
                 ))
                 .child(palette_action_row(
@@ -7457,6 +7681,7 @@ fn install_native_menus(cx: &mut App) {
                 MenuItem::action("Show Downloads", ToggleDownloadsPopover),
                 MenuItem::action("Toggle Dark / Light Theme", ToggleTheme),
                 MenuItem::action("Toggle DevTools", ToggleDevTools),
+                MenuItem::action("Forge Plugin…", ToggleForgePanel),
                 MenuItem::action("Command Palette", ToggleCommandPalette),
             ],
             disabled: false,
@@ -7493,6 +7718,7 @@ fn parse_cli_args() -> anyhow::Result<(ShellCliOptions, Pass2CliOptions)> {
                      \x20 --no-restore\n\
                      \x20 --no-sandbox\n\
                      \x20 --mute-audio\n\
+                     \x20 --safe-mode\n\
                      \x20 --capture-scenario <file.json>\n\
                      \x20 --bench-json <out.json>\n\
                      \x20 --bus-socket <path>\n\
@@ -7673,6 +7899,10 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(code);
     }
 
+    // Start BrowserStore, PrivacyBroker, Tokio runtime, and servo-host immediately in parallel
+    // with GPUI Metal shader compilation and macOS AppKit window creation.
+    let prewarm_slot = Arc::new(Mutex::new(Some(PrewarmedStartup::spawn(cli.clone()))));
+
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
@@ -7742,8 +7972,13 @@ fn main() -> anyhow::Result<()> {
 
             let cli_for_win = cli.clone();
             let pass2_for_win = pass2_cli.clone();
+            let prewarm_for_win = Arc::clone(&prewarm_slot);
             cx.open_window(options, move |window, cx| {
-                cx.new(|cx| BrowserWindow::new(cli_for_win, pass2_for_win, window, cx))
+                let prewarm = prewarm_for_win
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                cx.new(|cx| BrowserWindow::new(cli_for_win, pass2_for_win, prewarm, window, cx))
             })
             .detach_and_log_err(cx);
 

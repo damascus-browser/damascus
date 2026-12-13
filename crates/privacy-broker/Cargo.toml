@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 browser-core.workspace = true
 browser-ipc.workspace = true
+ml-filter.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

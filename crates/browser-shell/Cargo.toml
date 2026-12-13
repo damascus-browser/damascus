@@ -17,6 +17,8 @@ gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["font-kit", "test-support"] }
 http.workspace = true
 ipc-channel.workspace = true
+ml-filter.workspace = true
+plugin-forge.workspace = true
 privacy-broker.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true

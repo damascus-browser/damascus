@@ -7,6 +7,7 @@ use browser_core::{
     CapabilityScope, CapabilitySinkKind, CapabilityTokenClaims, SinkApprovalRequest, SinkDecision,
     TabId,
 };
+use ml_filter::{LayaBackendConfig, LayaDecision, LayaGuardAuditor, LayaVerdict, PowerMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -56,6 +57,9 @@ pub struct SafetyPolicy {
     pub require_hitl_for_credential_fill: bool,
     #[serde(default = "default_true")]
     pub require_hitl_for_lan_access: bool,
+    /// Enables Tier-2 `LayaGuardAuditor` prompt-injection screening and tool-call sink gating.
+    #[serde(default = "default_true")]
+    pub enable_laya_guard: bool,
 }
 
 const fn default_true() -> bool {
@@ -77,6 +81,7 @@ impl Default for SafetyPolicy {
             require_hitl_for_clipboard: true,
             require_hitl_for_credential_fill: true,
             require_hitl_for_lan_access: true,
+            enable_laya_guard: true,
         }
     }
 }
@@ -97,6 +102,13 @@ pub struct TabTaintState {
     pub current_origin: Option<String>,
     pub origin_chain: Vec<String>,
     pub last_tainted_ms: Option<u64>,
+    #[serde(default)]
+    pub prompt_injection_detected: bool,
+    #[serde(default)]
+    pub prompt_injection_tags: Vec<String>,
+    /// Last Laya prompt-injection risk score in basis points (`0..=10_000`).
+    #[serde(default)]
+    pub last_laya_risk_bps: Option<u16>,
 }
 
 /// Errors produced by safety & sink policy enforcement.
@@ -108,13 +120,19 @@ pub enum SafetyError {
     PrivateNetworkBlocked { host: String, ip_class: String },
     #[error("capability sink denied or timed out: {reason}")]
     SinkDenied { reason: String },
+    #[error("Laya semantic guard blocked action ({tags:?}): {reason}")]
+    LayaGuardBlocked { reason: String, tags: Vec<String> },
+    #[error("plugin-forge method '{method}' is strictly isolated from external MCP/Bus sessions")]
+    PluginForgeIsolationViolation { method: String },
 }
 
-/// Coordinates per-tab taint tracking, SSRF destination checks, and HITL sink gating.
+/// Coordinates per-tab taint tracking, SSRF destination checks, HITL sink gating,
+/// and Tier-2 `LayaGuardAuditor` semantic screening.
 pub struct SafetyController {
     policy: Mutex<SafetyPolicy>,
     tabs: Mutex<HashMap<TabId, TabTaintState>>,
     session_allowlist: Mutex<HashSet<String>>,
+    laya_guard: Mutex<LayaGuardAuditor>,
 }
 
 impl Default for SafetyController {
@@ -143,6 +161,148 @@ impl SafetyController {
             policy: Mutex::new(policy),
             tabs: Mutex::new(HashMap::new()),
             session_allowlist: Mutex::new(HashSet::new()),
+            laya_guard: Mutex::new(LayaGuardAuditor::default()),
+        }
+    }
+
+    /// Returns a cloned handle to the active [`LayaGuardAuditor`].
+    #[must_use]
+    pub fn laya_guard(&self) -> LayaGuardAuditor {
+        self.laya_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the active [`LayaGuardAuditor`].
+    pub fn set_laya_guard(&self, auditor: LayaGuardAuditor) {
+        let mut guard = self
+            .laya_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = auditor;
+    }
+
+    /// Reconfigures the embedded [`LayaGuardAuditor`] for the requested [`PowerMode`].
+    pub fn set_laya_power_mode(&self, power_mode: PowerMode) {
+        self.set_laya_guard(LayaGuardAuditor::new(
+            power_mode,
+            &LayaBackendConfig::default(),
+        ));
+    }
+
+    /// Screens untrusted page/DOM/JS output for prompt-injection or data-exfiltration
+    /// directives using [`LayaGuardAuditor`].
+    ///
+    /// When a prompt-injection signal is detected, the tab is immediately marked tainted
+    /// and its `prompt_injection_detected` / `prompt_injection_tags` fields are recorded.
+    pub fn screen_untrusted_content(
+        &self,
+        tab_id: TabId,
+        origin: &str,
+        text: &str,
+    ) -> Option<LayaDecision> {
+        if !self.policy().enable_laya_guard || text.trim().is_empty() {
+            return None;
+        }
+        let auditor = self.laya_guard();
+        match auditor.audit_prompt_injection(origin, text) {
+            Ok(decision) => {
+                if is_prompt_injection_alert(&decision) {
+                    let risk_bps =
+                        (decision.probability.clamp(0.0, 1.0) * 10_000.0).round() as u16;
+                    let origin_opt = extract_external_origin(origin);
+                    let mut tabs = self
+                        .tabs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let entry = tabs.entry(tab_id).or_default();
+                    entry.tainted_by_untrusted_content = true;
+                    entry.prompt_injection_detected = true;
+                    entry.last_tainted_ms = Some(now_epoch_ms());
+                    entry.last_laya_risk_bps = Some(risk_bps);
+                    if let Some(ext_origin) = origin_opt {
+                        entry.current_origin = Some(ext_origin.clone());
+                        push_origin_unique(&mut entry.origin_chain, ext_origin);
+                    }
+                    for tag in &decision.rationale_tags {
+                        if !entry.prompt_injection_tags.contains(tag) {
+                            entry.prompt_injection_tags.push(tag.clone());
+                        }
+                    }
+                }
+                Some(decision)
+            }
+            Err(err) => {
+                tracing::warn!(?err, %origin, "LayaGuardAuditor prompt-injection screen failed; fail-safe tainting tab");
+                self.mark_content_read(tab_id, Some(origin));
+                None
+            }
+        }
+    }
+
+    /// Evaluates an agent tool call (`act`, `eval_js`, `navigate`, cookie/intercept mutation)
+    /// through [`LayaGuardAuditor`] and enforces `Block` (hard fail-closed) or
+    /// `EscalateToUser` (mandatory HITL confirmation).
+    pub async fn audit_tool_call(
+        &self,
+        bridge: &dyn ShellBridge,
+        tab_id: TabId,
+        claims: &CapabilityTokenClaims,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> std::result::Result<Option<LayaDecision>, SafetyError> {
+        if is_forbidden_forge_method(method) {
+            return Err(SafetyError::PluginForgeIsolationViolation {
+                method: method.to_owned(),
+            });
+        }
+        if !self.policy().enable_laya_guard {
+            return Ok(None);
+        }
+        let target_origin = self
+            .tab_state(tab_id)
+            .current_origin
+            .unwrap_or_else(|| "unknown".to_owned());
+        let auditor = self.laya_guard();
+        let decision = auditor
+            .audit_agent_tool_call(method, &target_origin, params)
+            .map_err(|err| SafetyError::LayaGuardBlocked {
+                reason: format!("Laya semantic guard error (fail-closed): {err}"),
+                tags: vec!["laya_error_fail_closed".to_owned()],
+            })?;
+
+        match decision.verdict {
+            LayaVerdict::Allow => Ok(Some(decision)),
+            LayaVerdict::Block => Err(SafetyError::LayaGuardBlocked {
+                reason: format!(
+                    "Laya blocked '{method}' on '{target_origin}' (p={:.2})",
+                    decision.probability
+                ),
+                tags: decision.rationale_tags,
+            }),
+            LayaVerdict::EscalateToUser => {
+                let tag_summary = if decision.rationale_tags.is_empty() {
+                    "semantic_risk".to_owned()
+                } else {
+                    decision.rationale_tags.join(",")
+                };
+                self.request_hitl_approval(
+                    bridge,
+                    tab_id,
+                    claims,
+                    CapabilitySinkKind::CrossOriginPost {
+                        origin: target_origin,
+                        target_url: format!("laya-guard://{method}?tags={tag_summary}"),
+                    },
+                    format!(
+                        "Laya semantic guard escalated '{method}' for HITL approval ({tag_summary}, p={:.2})",
+                        decision.probability
+                    ),
+                )
+                .await?;
+                Ok(Some(decision))
+            }
         }
     }
 
@@ -420,6 +580,21 @@ impl SafetyController {
             return Ok(());
         }
 
+        self.request_hitl_approval(bridge, tab_id, claims, sink, reason)
+            .await
+    }
+
+    async fn request_hitl_approval(
+        &self,
+        bridge: &dyn ShellBridge,
+        tab_id: TabId,
+        claims: &CapabilityTokenClaims,
+        sink: CapabilitySinkKind,
+        reason: String,
+    ) -> std::result::Result<(), SafetyError> {
+        let policy = self.policy();
+        let tainted = self.is_tainted(tab_id);
+
         let cache_key = sink_cache_key(&claims.agent_name, &sink);
         if self
             .session_allowlist
@@ -492,6 +667,33 @@ impl SafetyController {
             }),
         }
     }
+}
+
+/// Returns `true` if `decision` represents an actual prompt-injection alert (as opposed to
+/// an `Allow` verdict or a pure `PowerMode::Eco` deferral with no injection markers).
+#[must_use]
+pub fn is_prompt_injection_alert(decision: &LayaDecision) -> bool {
+    if decision.verdict == LayaVerdict::Allow {
+        return false;
+    }
+    let eco_only = decision.verdict == LayaVerdict::EscalateToUser
+        && decision.rationale_tags.len() == 1
+        && decision.rationale_tags[0] == "eco_mode_deferred_to_user";
+    !eco_only
+}
+
+/// Returns `true` if `method` attempts to invoke `plugin-forge` authoring/management over
+/// external MCP/Bus/BiDi sessions. `plugin-forge` is strictly isolated to trusted user-invoked
+/// browser chrome (`Cmd+Shift+P -> Forge Plugin`).
+#[must_use]
+pub fn is_forbidden_forge_method(method: &str) -> bool {
+    let normalized = method.trim().to_ascii_lowercase();
+    normalized.starts_with("forge")
+        || normalized.starts_with("plugin_forge")
+        || normalized.starts_with("plugin.")
+        || normalized.starts_with("plugins.")
+        || normalized.contains("plugin_forge")
+        || normalized.contains("forge_plugin")
 }
 
 /// Classifies a target URL into [`TargetNetworkClass`] (cloud metadata, loopback, RFC1918/LAN,

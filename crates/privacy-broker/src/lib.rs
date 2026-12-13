@@ -46,6 +46,10 @@ use browser_core::{
     ResourceKind, TabId,
 };
 use browser_ipc::{PrivacyControlServer, PrivacyRequest, PrivacyResponse};
+use ml_filter::{
+    CascadeAction, CascadeDecision, FilterCategory, FilterObservation, FilterResourceKind,
+    MlContentFilter,
+};
 use thiserror::Error;
 use url::Url;
 
@@ -167,6 +171,7 @@ struct BrokerTelemetry {
     params_stripped: AtomicU64,
     total_eval_us: AtomicU64,
     startup_us: AtomicU64,
+    policy_generation: AtomicU64,
     recent_events: Mutex<VecDeque<PrivacyFilterEvent>>,
     event_sink: Mutex<Option<Arc<dyn PrivacyEventSink>>>,
 }
@@ -261,6 +266,7 @@ pub struct PrivacyBroker {
     html_filter: HtmlRewriterFilter,
     localcdn: LocalCdnRegistry,
     sanitizer: UrlSanitizer,
+    ml_filter: Option<Arc<Mutex<MlContentFilter>>>,
     telemetry: Arc<BrokerTelemetry>,
 }
 
@@ -288,6 +294,7 @@ impl PrivacyBroker {
             html_filter: HtmlRewriterFilter::new(),
             localcdn: LocalCdnRegistry::with_bundled_assets(),
             sanitizer: UrlSanitizer::new(),
+            ml_filter: None,
             telemetry,
         };
         broker
@@ -336,6 +343,20 @@ impl PrivacyBroker {
         Ok(broker)
     }
 
+    /// Returns the monotonic policy/rule generation counter used to invalidate response caches.
+    #[must_use]
+    pub fn policy_generation(&self) -> u64 {
+        self.telemetry.policy_generation.load(Ordering::Acquire)
+    }
+
+    /// Increments the monotonic policy/rule generation counter and returns the new value.
+    pub fn bump_policy_generation(&self) -> u64 {
+        self.telemetry
+            .policy_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
     /// Returns a reference to the active [`PrivacyPolicy`].
     #[must_use]
     pub fn policy(&self) -> &PrivacyPolicy {
@@ -344,17 +365,23 @@ impl PrivacyBroker {
 
     /// Returns a mutable reference to the active [`PrivacyPolicy`].
     pub fn policy_mut(&mut self) -> &mut PrivacyPolicy {
+        self.bump_policy_generation();
         &mut self.policy
     }
 
     /// Sets a tier override scoped to a [`ContainerId`].
     pub fn set_container_override(&mut self, container_id: ContainerId, tier: PrivacyTier) {
         self.container_overrides.insert(container_id, tier);
+        self.bump_policy_generation();
     }
 
     /// Clears a [`ContainerId`]-scoped tier override.
     pub fn clear_container_override(&mut self, container_id: &ContainerId) -> Option<PrivacyTier> {
-        self.container_overrides.remove(container_id)
+        let prev = self.container_overrides.remove(container_id);
+        if prev.is_some() {
+            self.bump_policy_generation();
+        }
+        prev
     }
 
     /// Returns a reference to the legacy in-memory [`DomainSinkhole`].
@@ -365,6 +392,7 @@ impl PrivacyBroker {
 
     /// Returns a mutable reference to the legacy in-memory [`DomainSinkhole`].
     pub fn sinkhole_mut(&mut self) -> &mut DomainSinkhole {
+        self.bump_policy_generation();
         &mut self.sinkhole
     }
 
@@ -377,6 +405,49 @@ impl PrivacyBroker {
     /// Replaces the compiled [`FstDomainSinkhole`].
     pub fn set_fst_sinkhole(&mut self, sinkhole: FstDomainSinkhole) {
         self.fst_sinkhole = sinkhole;
+        self.bump_policy_generation();
+    }
+
+    /// Attaches an optional Tier-1/Tier-2 [`MlContentFilter`] escalation hook invoked only
+    /// when deterministic Layer-0/Layer-1 checks would otherwise return [`PrivacyDecision::Allow`].
+    #[must_use]
+    pub fn with_ml_filter(mut self, filter: Arc<Mutex<MlContentFilter>>) -> Self {
+        self.ml_filter = Some(filter);
+        self.bump_policy_generation();
+        self
+    }
+
+    /// Replaces or clears the optional [`MlContentFilter`] escalation hook and invalidates
+    /// downstream response caches.
+    pub fn set_ml_filter(&mut self, filter: Option<Arc<Mutex<MlContentFilter>>>) {
+        self.ml_filter = filter;
+        self.bump_policy_generation();
+    }
+
+    /// Returns a cloned handle to the attached [`MlContentFilter`], if configured.
+    #[must_use]
+    pub fn ml_filter(&self) -> Option<Arc<Mutex<MlContentFilter>>> {
+        self.ml_filter.as_ref().map(Arc::clone)
+    }
+
+    /// Feeds an explicit user Block (`true`) or Allow (`false`) override directly into the
+    /// attached [`MlContentFilter`]'s `<5 ms` online FTRL/prototype learner and encrypted replay store.
+    pub fn record_ml_user_feedback(
+        &self,
+        req: &EvaluateRequest,
+        target_block: bool,
+    ) -> Result<Option<CascadeDecision>> {
+        let Some(ref ml_lock) = self.ml_filter else {
+            return Ok(None);
+        };
+        let obs = build_ml_observation(req);
+        let mut guard = ml_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decision = guard.record_user_feedback(&obs, target_block)?;
+        drop(guard);
+        self.bump_policy_generation();
+        Ok(Some(decision))
     }
 
     /// Returns a reference to the [`DnsUncloaker`].
@@ -411,6 +482,7 @@ impl PrivacyBroker {
     /// Replaces the [`AdblockEngine`].
     pub fn set_adblock(&mut self, adblock: AdblockEngine) {
         self.adblock = Arc::new(adblock);
+        self.bump_policy_generation();
     }
 
     /// Returns a reference to the [`LocalCdnRegistry`].
@@ -421,6 +493,7 @@ impl PrivacyBroker {
 
     /// Returns a mutable reference to the [`LocalCdnRegistry`].
     pub fn localcdn_mut(&mut self) -> &mut LocalCdnRegistry {
+        self.bump_policy_generation();
         &mut self.localcdn
     }
 
@@ -432,6 +505,7 @@ impl PrivacyBroker {
 
     /// Returns a mutable reference to the [`UrlSanitizer`].
     pub fn sanitizer_mut(&mut self) -> &mut UrlSanitizer {
+        self.bump_policy_generation();
         &mut self.sanitizer
     }
 
@@ -742,6 +816,60 @@ impl PrivacyBroker {
         site_host: String,
         started: Instant,
     ) -> PrivacyDecision {
+        // Optional Tier-1/Tier-2 ML escalation hook on deterministic `Allow` decisions.
+        // Zero overhead when `ml_filter` is `None`.
+        let mut ml_warn_rule: Option<String> = None;
+        if let Some(ref ml_lock) = self.ml_filter {
+            let obs = build_ml_observation(req);
+            let eval_res = {
+                let mut guard = ml_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.evaluate(&obs)
+            };
+            match eval_res {
+                Ok(decision) => match decision.action {
+                    CascadeAction::Block => {
+                        let latency_us = started.elapsed().as_micros() as u64;
+                        self.telemetry
+                            .total_requests
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.telemetry
+                            .blocked_requests
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.telemetry
+                            .total_eval_us
+                            .fetch_add(latency_us, Ordering::Relaxed);
+                        let event = PrivacyFilterEvent {
+                            timestamp_ms: now_epoch_ms(),
+                            url: req.url.clone(),
+                            source_host: site_host,
+                            resource_kind: req.resource_kind,
+                            decision: PrivacyDecisionKind::BlockedAdblock,
+                            rule: Some(format!(
+                                "ml:p={:.2}:t2={}",
+                                decision.probability, decision.escalated_to_tier2
+                            )),
+                            source_list: Some("ml-filter".to_owned()),
+                            latency_us,
+                        };
+                        self.telemetry.record_event(event.clone());
+                        return PrivacyDecision::Blocked { event };
+                    }
+                    CascadeAction::WarnOrEscalate => {
+                        ml_warn_rule = Some(format!(
+                            "ml-warn:p={:.2}:t2={}",
+                            decision.probability, decision.escalated_to_tier2
+                        ));
+                    }
+                    CascadeAction::Allow => {}
+                },
+                Err(err) => {
+                    tracing::debug!(?err, url = %req.url, "ML escalation hook error; failing open to Allow");
+                }
+            }
+        }
+
         let latency_us = started.elapsed().as_micros() as u64;
         self.telemetry
             .total_requests
@@ -750,14 +878,15 @@ impl PrivacyBroker {
             .total_eval_us
             .fetch_add(latency_us, Ordering::Relaxed);
 
+        let source_list = ml_warn_rule.as_ref().map(|_| "ml-filter".to_owned());
         let event = PrivacyFilterEvent {
             timestamp_ms: now_epoch_ms(),
             url: req.url.clone(),
             source_host: site_host,
             resource_kind: req.resource_kind,
             decision: PrivacyDecisionKind::Allowed,
-            rule: None,
-            source_list: None,
+            rule: ml_warn_rule,
+            source_list,
             latency_us,
         };
         self.telemetry.record_event(event.clone());
@@ -1014,6 +1143,34 @@ pub fn spawn_ipc_server(
         .expect("spawn privacy-ipc-server thread")
 }
 
+fn build_ml_observation(req: &EvaluateRequest) -> FilterObservation {
+    let resource_kind = match req.resource_kind {
+        ResourceKind::Document => FilterResourceKind::Document,
+        ResourceKind::Subdocument => FilterResourceKind::Subframe,
+        ResourceKind::Script => FilterResourceKind::Script,
+        ResourceKind::Stylesheet => FilterResourceKind::Stylesheet,
+        ResourceKind::Image => FilterResourceKind::Image,
+        ResourceKind::XhrFetch => FilterResourceKind::XhrFetch,
+        ResourceKind::Ping => FilterResourceKind::Beacon,
+        ResourceKind::Font | ResourceKind::Media | ResourceKind::WebSocket | ResourceKind::Other => {
+            FilterResourceKind::Other
+        }
+    };
+    let category_hint = if req.is_main_frame || matches!(req.resource_kind, ResourceKind::Document)
+    {
+        FilterCategory::PhishingScam
+    } else {
+        FilterCategory::AdTracker
+    };
+    FilterObservation {
+        url: req.url.clone(),
+        top_level_url: req.top_level_url.clone().or_else(|| req.source_url.clone()),
+        resource_kind,
+        category_hint,
+        ..Default::default()
+    }
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1084,5 +1241,75 @@ mod tests {
         drop(recorded);
 
         broker.clear_event_sink();
+    }
+
+    #[test]
+    fn ml_escalation_hook_blocks_suspicious_allowed_request_and_supports_online_feedback() {
+        use ml_filter::CascadeConfig;
+
+        let tab_id = TabId::new();
+        let container_id = ContainerId::default_container();
+        // Suspicious third-party ad/tracker URL not present in static HaGeZi/adblock fixtures
+        let suspicious_req = EvaluateRequest {
+            tab_id,
+            container_id: container_id.clone(),
+            url: "https://cdn.taboola-partner.example/outbrain/prebid/sponsored/track.js?pixel=1&uid=9876543210abcdef&utm_campaign=retarget&click=1".to_owned(),
+            source_url: Some("https://news.example.org/article".to_owned()),
+            top_level_url: Some("https://news.example.org/article".to_owned()),
+            resource_kind: ResourceKind::Script,
+            is_main_frame: false,
+        };
+        let benign_req = EvaluateRequest {
+            tab_id,
+            container_id,
+            url: "https://news.example.org/assets/app.js".to_owned(),
+            source_url: Some("https://news.example.org/article".to_owned()),
+            top_level_url: Some("https://news.example.org/article".to_owned()),
+            resource_kind: ResourceKind::Script,
+            is_main_frame: false,
+        };
+
+        // Without ML hook, deterministic broker allows (or sanitizes) unknown third-party host.
+        let base_broker = PrivacyBroker::with_default_bundled_lists();
+        let base_decision = base_broker.evaluate_request(&EvaluateRequest {
+            url: "https://cdn.taboola-partner.example/outbrain/prebid/sponsored/track.js?pixel=1&uid=9876543210abcdef".to_owned(),
+            ..suspicious_req.clone()
+        });
+        assert!(matches!(base_decision, PrivacyDecision::Allow { .. }));
+
+        // Attach MlContentFilter escalation hook.
+        let ml = Arc::new(Mutex::new(
+            MlContentFilter::in_memory(CascadeConfig::default()).expect("in-memory ml filter"),
+        ));
+        let ml_broker = base_broker.with_ml_filter(Arc::clone(&ml));
+        let gen_before = ml_broker.policy_generation();
+
+        // Suspicious request escalates out of Allow -> Blocked by ml-filter!
+        let ml_decision = ml_broker.evaluate_request(&EvaluateRequest {
+            url: "https://cdn.taboola-partner.example/outbrain/prebid/sponsored/track.js?pixel=1&uid=9876543210abcdef".to_owned(),
+            ..suspicious_req
+        });
+        match ml_decision {
+            PrivacyDecision::Blocked { event } => {
+                assert_eq!(event.source_list.as_deref(), Some("ml-filter"));
+                assert!(event.rule.as_deref().unwrap_or("").starts_with("ml:"));
+            }
+            other => panic!("expected ML escalation to block suspicious request, got {other:?}"),
+        }
+
+        // Benign first-party asset remains Allowed.
+        let benign_decision = ml_broker.evaluate_request(&benign_req);
+        assert!(
+            matches!(benign_decision, PrivacyDecision::Allow { .. }),
+            "expected benign first-party script to remain allowed, got {benign_decision:?}"
+        );
+
+        // User feedback updates online head & bumps policy_generation.
+        let fb = ml_broker
+            .record_ml_user_feedback(&benign_req, false)
+            .expect("record feedback")
+            .expect("ml filter attached");
+        assert_eq!(fb.action, CascadeAction::Allow);
+        assert!(ml_broker.policy_generation() > gen_before);
     }
 }

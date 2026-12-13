@@ -1,0 +1,36 @@
+[package]
+name = "ml-filter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Pluggable runtime feature gates so default workspace builds & tests stay
+# 100% offline, license-clean, and <2s without bundling ONNX/Metal C++ toolchains.
+ort-onnx = []
+laya-native = []
+model2vec-hf = []
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+crypto_secretbox.workspace = true
+hkdf.workspace = true
+http.workspace = true
+httparse = "1"
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

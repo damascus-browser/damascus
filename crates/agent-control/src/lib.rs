@@ -30,13 +30,14 @@ pub use ring_buffers::{MAX_RING_ENTRIES, RingBuffers};
 pub use safety::{
     DEFAULT_HITL_TIMEOUT_MS, SafetyController, SafetyError, SafetyPolicy, SinkTestAutoPolicy,
     TabTaintState, TargetNetworkClass, classify_host, classify_target_url,
+    is_forbidden_forge_method, is_prompt_injection_alert,
 };
 
 use auth::{enforce_claims, scope_for_method as method_scope};
 use browser_core::{
-    ActRequest, AgentBannerState, CapabilitySinkKind, CapabilityTokenClaims,
-    ConsoleEntry, CookieRecord, NavOp, NetworkEntry, NetworkInterceptRule, PrivacyFilterEvent,
-    PrivacyOp, SnapshotOpts, TabId, TabOp, WaitSettledOptions,
+    ActRequest, AgentBannerState, AxNodeSnapshot, CapabilitySinkKind, CapabilityTokenClaims,
+    ConsoleEntry, CookieRecord, DomAxSnapshot, NavOp, NetworkEntry, NetworkInterceptRule,
+    PrivacyFilterEvent, PrivacyOp, SnapshotOpts, TabId, TabOp, WaitSettledOptions,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -244,6 +245,16 @@ impl AgentControlService {
         method: &str,
         params: Value,
     ) -> std::result::Result<Value, DispatchError> {
+        // Hard isolation invariant: `plugin-forge` is strictly unreachable from external
+        // MCP, Instrumentation Bus, or WebDriver BiDi sessions regardless of token scopes.
+        if is_forbidden_forge_method(method) {
+            return Err(DispatchError::Safety(
+                SafetyError::PluginForgeIsolationViolation {
+                    method: method.to_owned(),
+                },
+            ));
+        }
+
         let required = method_scope(method);
         let explicit_tab = parse_optional_tab_id(&params)?;
         enforce_claims(claims, required, explicit_tab)?;
@@ -330,6 +341,9 @@ impl AgentControlService {
                         .check_target_url(self.bridge.as_ref(), tab_id, claims, url)
                         .await?;
                 }
+                self.safety
+                    .audit_tool_call(self.bridge.as_ref(), tab_id, claims, "navigate", &params)
+                    .await?;
                 let nav_state = self.bridge.navigate(tab_id, nav_op).await?;
                 self.safety.record_navigation(tab_id, &nav_state.url);
                 self.touch_banner(&claims.agent_name, Some(tab_id), format!("navigate: {}", nav_state.url))
@@ -341,7 +355,20 @@ impl AgentControlService {
                 let opts: SnapshotOpts = serde_json::from_value(params).unwrap_or_default();
                 let snap = self.bridge.snapshot(tab_id, opts).await?;
                 self.safety.mark_content_read(tab_id, Some(&snap.url));
-                self.touch_banner(&claims.agent_name, Some(tab_id), "snapshot")
+                let digest = extract_snapshot_digest(&snap);
+                let injection_alert = self
+                    .safety
+                    .screen_untrusted_content(tab_id, &snap.url, &digest)
+                    .filter(is_prompt_injection_alert);
+                if let Some(ref decision) = injection_alert {
+                    self.emit_prompt_injection_event(tab_id, &snap.url, "snapshot", decision);
+                }
+                let action_label = if injection_alert.is_some() {
+                    "snapshot (Laya prompt-injection alert)"
+                } else {
+                    "snapshot"
+                };
+                self.touch_banner(&claims.agent_name, Some(tab_id), action_label)
                     .await;
                 Ok(serde_json::to_value(snap).unwrap_or(Value::Null))
             }
@@ -375,8 +402,11 @@ impl AgentControlService {
                         )
                         .await?;
                 }
-                let req: ActRequest = serde_json::from_value(params)
+                let req: ActRequest = serde_json::from_value(params.clone())
                     .map_err(|e| DispatchError::InvalidParams(e.to_string()))?;
+                self.safety
+                    .audit_tool_call(self.bridge.as_ref(), tab_id, claims, "act", &params)
+                    .await?;
                 let res = self.bridge.act(tab_id, req).await?;
                 self.touch_banner(&claims.agent_name, Some(tab_id), "act")
                     .await;
@@ -412,9 +442,29 @@ impl AgentControlService {
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
                 self.enforce_js_sink_safety(tab_id, claims, &script).await?;
+                self.safety
+                    .audit_tool_call(self.bridge.as_ref(), tab_id, claims, "eval_js", &params)
+                    .await?;
                 let result_json = self.bridge.eval_js(tab_id, script, await_promise).await?;
                 self.safety.mark_content_read(tab_id, None);
-                self.touch_banner(&claims.agent_name, Some(tab_id), "eval_js")
+                let origin = self
+                    .safety
+                    .tab_state(tab_id)
+                    .current_origin
+                    .unwrap_or_else(|| "unknown".to_owned());
+                let injection_alert = self
+                    .safety
+                    .screen_untrusted_content(tab_id, &origin, &result_json)
+                    .filter(is_prompt_injection_alert);
+                if let Some(ref decision) = injection_alert {
+                    self.emit_prompt_injection_event(tab_id, &origin, "eval_js", decision);
+                }
+                let action_label = if injection_alert.is_some() {
+                    "eval_js (Laya prompt-injection alert)"
+                } else {
+                    "eval_js"
+                };
+                self.touch_banner(&claims.agent_name, Some(tab_id), action_label)
                     .await;
                 Ok(Value::String(result_json))
             }
@@ -497,6 +547,9 @@ impl AgentControlService {
                     .ok_or_else(|| DispatchError::InvalidParams("missing 'cookie'".to_owned()))?;
                 let cookie: CookieRecord = serde_json::from_value(cookie_val)
                     .map_err(|e| DispatchError::InvalidParams(e.to_string()))?;
+                self.safety
+                    .audit_tool_call(self.bridge.as_ref(), tab_id, claims, "set_cookie", &params)
+                    .await?;
                 self.bridge.set_cookie(tab_id, url, cookie).await?;
                 Ok(json!({ "ok": true }))
             }
@@ -510,6 +563,15 @@ impl AgentControlService {
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                self.safety
+                    .audit_tool_call(
+                        self.bridge.as_ref(),
+                        tab_id,
+                        claims,
+                        "delete_cookies",
+                        &params,
+                    )
+                    .await?;
                 self.bridge.delete_cookies(tab_id, url, name).await?;
                 Ok(json!({ "ok": true }))
             }
@@ -520,6 +582,16 @@ impl AgentControlService {
                     .ok_or_else(|| DispatchError::InvalidParams("missing 'rules'".to_owned()))?;
                 let rules: Vec<NetworkInterceptRule> = serde_json::from_value(rules_val)
                     .map_err(|e| DispatchError::InvalidParams(e.to_string()))?;
+                let audit_tab = explicit_tab.or(claims.tab_scope).unwrap_or_default();
+                self.safety
+                    .audit_tool_call(
+                        self.bridge.as_ref(),
+                        audit_tab,
+                        claims,
+                        "set_network_intercepts",
+                        &params,
+                    )
+                    .await?;
                 self.bridge.set_network_intercepts(rules).await?;
                 Ok(json!({ "ok": true }))
             }
@@ -825,6 +897,84 @@ impl AgentControlService {
             b.clone()
         };
         let _ = self.bridge.update_agent_banner(updated).await;
+    }
+
+    fn emit_prompt_injection_event(
+        &self,
+        tab_id: TabId,
+        origin: &str,
+        source: &str,
+        decision: &ml_filter::LayaDecision,
+    ) {
+        let _ = self.event_tx.send(BusEvent {
+            event: "security.prompt_injection_detected".to_owned(),
+            tab_id: Some(tab_id),
+            timestamp_ms: auth::now_epoch_ms(),
+            data: json!({
+                "origin": origin,
+                "source": source,
+                "verdict": format!("{:?}", decision.verdict),
+                "probability": decision.probability,
+                "rationale_tags": decision.rationale_tags,
+                "backend": decision.backend_name,
+            }),
+        });
+    }
+}
+
+const MAX_SNAPSHOT_DIGEST_BYTES: usize = 8192;
+
+fn extract_snapshot_digest(snap: &DomAxSnapshot) -> String {
+    let mut out = String::new();
+    push_bounded(&mut out, &snap.title);
+    if let Some(root) = &snap.root {
+        collect_ax_node_text(root, &mut out);
+    }
+    for r in &snap.refs {
+        push_bounded(&mut out, &r.name);
+        if let Some(v) = &r.value {
+            push_bounded(&mut out, v);
+        }
+        if out.len() >= MAX_SNAPSHOT_DIGEST_BYTES {
+            break;
+        }
+    }
+    out
+}
+
+fn collect_ax_node_text(node: &AxNodeSnapshot, out: &mut String) {
+    if out.len() >= MAX_SNAPSHOT_DIGEST_BYTES {
+        return;
+    }
+    push_bounded(out, &node.name);
+    if let Some(v) = &node.value {
+        push_bounded(out, v);
+    }
+    for child in &node.children {
+        collect_ax_node_text(child, out);
+        if out.len() >= MAX_SNAPSHOT_DIGEST_BYTES {
+            break;
+        }
+    }
+}
+
+fn push_bounded(out: &mut String, piece: &str) {
+    let trimmed = piece.trim();
+    if trimmed.is_empty() || out.len() >= MAX_SNAPSHOT_DIGEST_BYTES {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let remaining = MAX_SNAPSHOT_DIGEST_BYTES.saturating_sub(out.len());
+    if trimmed.len() <= remaining {
+        out.push_str(trimmed);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&trimmed[..end]);
     }
 }
 

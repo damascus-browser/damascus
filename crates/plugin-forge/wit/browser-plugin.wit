@@ -1,0 +1,34 @@
+package rust-browser:plugin@0.1.0;
+
+/// Capability-gated host imports exposed to ephemeral sandboxed browser plugins.
+/// All operations fail closed unless explicitly declared in `plugin.toml` and
+/// approved by the user via a CapabilityDiff confirmation.
+interface host-capabilities {
+    /// Writes a bounded diagnostic message to the plugin's DevTools log buffer.
+    log: func(level: string, message: string);
+
+    /// Reads a key from the plugin's isolated, quota-bounded key-value store.
+    kv-get: func(key: string) -> option<string>;
+
+    /// Writes a key to the plugin's isolated key-value store, enforcing `storage_quota_bytes`.
+    kv-set: func(key: string, value: string) -> result<_, string>;
+
+    /// Updates a declared browser chrome UI slot (toolbar badge or sidebar text).
+    emit-ui-badge: func(slot: string, text: string) -> result<_, string>;
+
+    /// Checks whether a target host is permitted by the plugin's `network_allowlist`.
+    /// Default-deny (`network_allowlist = []`) always returns `false`.
+    is-host-allowed: func(host: string) -> bool;
+}
+
+/// Ephemeral plugin world: instantiated per invocation with strict CPU fuel
+/// and linear memory limits, and dropped immediately after returning.
+world browser-plugin {
+    import host-capabilities;
+
+    /// Returns JSON-encoded plugin metadata.
+    export plugin-meta: func() -> string;
+
+    /// Handles a serialized page/browser event and returns a JSON action payload.
+    export on-page-event: func(event-json: string) -> result<string, string>;
+}

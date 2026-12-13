@@ -20,6 +20,8 @@ FIRST_PARTY_CRATES: Set[str] = {
     "browser-shell",
     "credential-keepassxc",
     "engine-host",
+    "ml-filter",
+    "plugin-forge",
     "privacy-broker",
     "servo-host",
 }

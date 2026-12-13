@@ -22,7 +22,43 @@ Additional harnesses:
 
 ---
 
-## 2. Pass 2 Architecture & Performance Optimizations (M4/M5)
+## 2. Pass 3 Verified 4-Browser Median Scorecard (macOS arm64, `--release`, 1 Warmup + 3 Measured Runs)
+
+Executed strictly muted (`GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX`, `GST_AUDIO_SINK=fakesink`, `RUST_BROWSER_MUTE_AUDIO=1`) against Safari 27.2 (`safaridriver --enable`), Firefox 153, and windowed Chrome 158, using the unbiased 40-cycle layout-flushing Speedometer fixture (`scripts/bench_4browser.py`). Positive `%` means `rust-browser` is better than the peer browser.
+
+### Key Pass 3 Optimizations
+1. **Parallel Startup & Lazy WebRender Shaders (`-44.2%`, `572.2 ms → 319.3 ms`):** Disabled synchronous startup shader precaching (`gfx_precache_shaders = false`) in `engines/servo-host/src/servo_engine.rs` while preserving `dropped_frames == 0` / `125.0 fps`; parallelized `BrowserStore`, session restore, Tokio runtime, and `servo-host` spawn on `PrewarmedStartup` during GPUI Metal/AppKit init and deferred USB HID/WebAuthn hardware init off the startup path.
+2. **Container-Isolated Hot RAM Cache & Cosmetic Deduplication (`-26.5%`, `11.7 ms → 8.6 ms`):** Added monotonic `PrivacyBroker::policy_generation()` + bounded 64 MiB LRU `HotResponseCache` (with direct RAM `304 Not Modified`, strict ephemeral-container exclusion, and `Cache-Control`/`Vary`/`Set-Cookie` compliance), exact-URL `PrivacyDecisionCache` main-frame fast-path, cosmetic cache deduplication, and single-bundle static `UserScript` injection.
+3. **Unbiased Speedometer & 120Hz Vsync Parity (`scripts/bench_4browser.py`):** Raised TodoMVC iterations (`20 → 40`) with per-cycle layout flush (`offsetHeight`), eliminating Safari/Firefox's `240,000.0` coarse-timer ceiling clamp.
+
+| Metric | `rust-browser` Pass 2 | **`rust-browser` Pass 3** | Safari 27.2 | Firefox 153 | Chrome 158 | Δ vs Safari | Δ vs Firefox | Δ vs Chrome |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **RSS — Idle** *(lower)* | 179.9 MiB | **174.7 MiB** | 363.7 MiB | 1,247.3 MiB | 591.8 MiB | **+52.0%** | **+86.0%** | **+70.5%** |
+| **RSS — 1 Tab** *(lower)* | 197.7 MiB | **193.7 MiB** | 417.8 MiB | 1,346.8 MiB | 939.1 MiB | **+53.6%** | **+85.6%** | **+79.4%** |
+| **RSS — 10 Tabs** *(lower)* | 309.6 MiB | **311.5 MiB** | 1,068.5 MiB | 2,462.6 MiB | 1,865.1 MiB | **+70.8%** | **+87.4%** | **+83.3%** |
+| **RSS — 25 Tabs** *(lower)* | 402.4 MiB | **408.3 MiB** | 2,148.3 MiB | 2,441.8 MiB | 3,145.0 MiB | **+81.0%** | **+83.3%** | **+87.0%** |
+| **Startup** *(lower)* | 572.2 ms | **319.3 ms** *(min 301.0)* | 593.7 ms | 1,401.5 ms | 546.0 ms | **+46.2%** | **+77.2%** | **+41.5%** |
+| **Cold Load** *(lower)* | 43.4 ms | **44.7 ms** | 91.0 ms | 187.0 ms | 328.2 ms | **+50.9%** | **+76.1%** | **+86.4%** |
+| **Warm Load** *(lower)* | 11.7 ms | **8.6 ms** *(min 7.5)* | **2.0 ms** | 12.0 ms | 6.5 ms | -328.0% | **+28.7%** | -31.7% |
+| **FCP** *(lower)* | 49.5 ms | **60.8 ms** | **59.0 ms** | 170.0 ms | 320.0 ms | -3.1% | **+64.2%** | **+81.0%** |
+| **LCP** *(lower)* | 43.4 ms | **44.7 ms** | 59.0 ms | 170.0 ms | 320.0 ms | **+24.2%** | **+73.7%** | **+86.0%** |
+| **Input Latency p95** *(lower)* | 2,378 µs | **678 µs** *(p50 100 µs)* | 14,600 µs | 4,000 µs | 4,360 µs | **+95.4%** | **+83.1%** | **+84.4%** |
+| **120Hz Avg FPS** *(higher)* | 124.9 fps | **125.0 fps** | 60.0 fps | 119.9 fps | 119.9 fps | **+108.3%** | 120Hz parity | 120Hz parity |
+| **Frame Time p95** *(lower)* | 9.47 ms | **9.40 ms** | 18.00 ms | **9.18 ms** | 9.31 ms | **+47.8%** | -2.4% | -1.0% |
+| **Dropped Frames** *(lower)* | **0** | **0** | 38 | 0 | 0 | **100% fewer** | tied (0) | tied (0) |
+| **Speedometer (40 cyc, unclamped)** *(higher)* | 28,978.5* | **36,106.5** | 58,536.6 | **80,000.0** | 52,516.4 | -38.3% | -54.9% | -31.2% |
+| **MotionMark (local)** *(higher)* | 29,629.3 | **29,180.1** | 150.0 | 12,175.7 | **76,559.1** | **+19,353%** | **+139.7%** | -61.9% |
+
+### Pass 3 Invariants & Engine-Floor Notes
+- **Zero-Copy & Swapchain Invariants:** `max_cpu_readback_count == 0`, `dropped_frames == 0` (min/median/p95/max = 0), `dropped_busy_frames == 0`.
+- **Startup Target Exceeded (`<450 ms`):** `rust-browser` launches in **319.3 ms** — **+46.2% faster than Safari**, **+77.2% faster than Firefox**, and **+41.5% faster than Chrome**.
+- **Warm Load Engine Floor (`8.6 ms`):** Beats Firefox (`12.0 ms`, **+28.7%**) with `server_hits == 1` (only `/favicon.ico` 404) and `0 ms` privacy/cosmetic IPC. The remaining ~6.6 ms gap vs. Safari's `2.0 ms` is Servo-internal `Document`/SpiderMonkey `GlobalScope` setup + userscript/HTML/CSS/JS parse (`~3.7 ms` fetch→CSS, `~3.4 ms` DOM→load), tracked for Pass 4 Servo bfcache / lazy bridge injection.
+- **Open Performance Gap — Speedometer (`36,107` vs. Chrome `52,516` / Safari `58,537` / Firefox `80,000`):** Even after removing Pass 2's coarse-timer clamping artifact, `rust-browser` remains **1.45×–2.21× behind** incumbents on DOM/JS-heavy TodoMVC throughput (`36,106.5` vs. Chrome `-31.2%`, Safari `-38.3%`, Firefox `-54.9%`). This is a major open performance gap explicitly targeted for Servo DOM-mutation / SpiderMonkey-binding flamegraph profiling and optimization in Pass 4+.
+- **Standards Completeness Audit:** See [docs/COMPATIBILITY_GAP.md](COMPATIBILITY_GAP.md) for the full 157-probe 4-browser conformance matrix (`rust-browser` **66.2%** vs. Safari **95.5%**, Firefox **97.5%**, Chrome **98.7%**).
+
+---
+
+## 3. Pass 2 Architecture & Performance Optimizations (M4/M5)
 
 1. **Quad-Buffered Zero-Copy Swapchain (`engines/servo-host/src/rendering_context.rs`)**:
    - Expanded `SWAPCHAIN_SLOTS` from `3` to `4` so 120Hz scrolling avoids `IOSurfaceIsInUse()` stalls (`dropped_busy_frames -> 0`) while keeping `cpu_readback_count == 0`.
@@ -38,7 +74,7 @@ Additional harnesses:
 
 ---
 
-## 3. Pass 2 Verified 4-Browser Median Scorecard (macOS arm64, `--release`, 1 Warmup + 3 Measured Runs)
+## 4. Pass 2 Verified 4-Browser Median Scorecard (macOS arm64, `--release`, 1 Warmup + 3 Measured Runs)
 
 Executed strictly muted (`GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX`, `GST_AUDIO_SINK=fakesink`, `RUST_BROWSER_MUTE_AUDIO=1`) with Safari Remote Automation (`safaridriver --enable`), Firefox, and windowed Chrome. Positive `%` means `rust-browser` is better than the peer browser.
 
@@ -71,7 +107,7 @@ Executed strictly muted (`GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX
 
 ---
 
-## 4. Pass 1 Baseline Reference (macOS arm64, Release Builds, 5 Measured Runs)
+## 5. Pass 1 Baseline Reference (macOS arm64, Release Builds, 5 Measured Runs)
 
 | Metric | `rust-browser` (Median / p95) | Firefox 153.9.0esr (Median / p95) | Notes |
 |---|---|---|---|
@@ -86,7 +122,7 @@ Executed strictly muted (`GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX
 
 ---
 
-## 5. Scenario Suites (`scripts/scenarios/`)
+## 6. Scenario Suites (`scripts/scenarios/`)
 
 Reproducible `--capture-scenario` suites live under `scripts/scenarios/` (all configured with `mute_tab` defense-in-depth alongside automatic scenario muting):
 - `scripts/scenarios/bench_local.json`: Offline local HTML/scroll benchmark scenario (`18` steps).

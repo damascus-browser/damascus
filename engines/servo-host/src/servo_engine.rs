@@ -155,6 +155,8 @@ struct TabWebViewState {
     webview: Option<WebView>,
     cosmetic_stylesheet: Option<Rc<UserStyleSheet>>,
     cosmetic_scripts: Vec<Rc<UserScript>>,
+    applied_cosmetic_css: String,
+    applied_cosmetic_scriptlets: Vec<String>,
     mute_script: Option<Rc<UserScript>>,
 }
 
@@ -170,6 +172,7 @@ impl TabWebViewState {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PrivacyCacheKey {
     policy_gen: u64,
+    container_id: ContainerId,
     top_level_site: String,
     scope: String,
     kind: ResourceKind,
@@ -251,6 +254,7 @@ impl PrivacyDecisionCache {
 struct PendingLoadMeta {
     load: WebResourceLoad,
     tab_id: TabId,
+    container_id: ContainerId,
     method: String,
     started_at: Instant,
     policy_gen: u64,
@@ -296,6 +300,8 @@ struct PendingWaitSettled {
     last_inflight: usize,
 }
 
+type CosmeticCacheMap = HashMap<(u64, String), (String, Vec<String>)>;
+
 struct SharedEngineState {
     control_tx: ipc_channel::ipc::IpcSender<EngineToShell>,
     waker: ServoWaker,
@@ -314,6 +320,7 @@ struct SharedEngineState {
     next_bridge_token: AtomicU64,
     privacy_policy_gen: Cell<u64>,
     privacy_cache: RefCell<PrivacyDecisionCache>,
+    cosmetic_cache: RefCell<CosmeticCacheMap>,
     network_intercepts: RefCell<Vec<NetworkInterceptRule>>,
     pending_bridge_rpcs: RefCell<HashMap<u64, PendingBridgeRpc>>,
     pending_wait_settled: RefCell<Vec<PendingWaitSettled>>,
@@ -607,15 +614,16 @@ impl SharedEngineState {
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
         let policy_gen = self.privacy_policy_gen.get();
 
-        if !load.request.is_for_main_frame
-            && let Some(cached) = self.lookup_privacy_cache(
-                policy_gen,
-                &host,
-                top_level_host.as_deref(),
-                &url_str,
-                resource_kind,
-            )
-        {
+        let allow_host_scope = !load.request.is_for_main_frame;
+        if let Some(cached) = self.lookup_privacy_cache(
+            policy_gen,
+            &container_id,
+            &host,
+            top_level_host.as_deref(),
+            &url_str,
+            resource_kind,
+            allow_host_scope,
+        ) {
             match cached {
                 CachedPrivacyVerdict::Allow => {
                     self.emit_network_observed(
@@ -659,7 +667,7 @@ impl SharedEngineState {
         let job = PrivacyEvalJob {
             load_id,
             tab_id,
-            container_id,
+            container_id: container_id.clone(),
             url: url_str.clone(),
             source_url: load.request.referrer_url.as_ref().map(|u| u.to_string()),
             top_level_url,
@@ -672,6 +680,7 @@ impl SharedEngineState {
             PendingLoadMeta {
                 load,
                 tab_id,
+                container_id,
                 method,
                 started_at: Instant::now(),
                 policy_gen,
@@ -700,21 +709,25 @@ impl SharedEngineState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lookup_privacy_cache(
         &self,
         policy_gen: u64,
+        container_id: &ContainerId,
         host: &str,
         top_level_host: Option<&str>,
         url: &str,
         kind: ResourceKind,
+        allow_host_scope: bool,
     ) -> Option<CachedPrivacyVerdict> {
         let now = Instant::now();
         let mut cache = self.privacy_cache.borrow_mut();
         let top_level_site = top_level_host.unwrap_or_default().to_ascii_lowercase();
 
-        if !host.is_empty() {
+        if allow_host_scope && !host.is_empty() {
             let host_key = PrivacyCacheKey {
                 policy_gen,
+                container_id: container_id.clone(),
                 top_level_site: top_level_site.clone(),
                 scope: format!("host:{host}"),
                 kind,
@@ -726,6 +739,7 @@ impl SharedEngineState {
 
         let exact_key = PrivacyCacheKey {
             policy_gen,
+            container_id: container_id.clone(),
             top_level_site,
             scope: format!("url:{url}"),
             kind,
@@ -764,6 +778,7 @@ impl SharedEngineState {
                 cache.insert(
                     PrivacyCacheKey {
                         policy_gen: meta.policy_gen,
+                        container_id: meta.container_id.clone(),
                         top_level_site,
                         scope,
                         kind: meta.resource_kind,
@@ -788,6 +803,7 @@ impl SharedEngineState {
                 cache.insert(
                     PrivacyCacheKey {
                         policy_gen: meta.policy_gen,
+                        container_id: meta.container_id.clone(),
                         top_level_site,
                         scope,
                         kind: meta.resource_kind,
@@ -966,7 +982,15 @@ impl SharedEngineState {
             return;
         };
 
-        if let Some(ucm) = &tab.ucm {
+        let unchanged =
+            tab.applied_cosmetic_css == css && tab.applied_cosmetic_scriptlets == scriptlets;
+        if unchanged && !inject_live_dom {
+            return;
+        }
+
+        if !unchanged
+            && let Some(ucm) = &tab.ucm
+        {
             if let Some(old_sheet) = tab.cosmetic_stylesheet.take() {
                 ucm.remove_stylesheet(old_sheet);
             }
@@ -989,6 +1013,8 @@ impl SharedEngineState {
                     tab.cosmetic_scripts.push(script);
                 }
             }
+            tab.applied_cosmetic_css = css.clone();
+            tab.applied_cosmetic_scriptlets = scriptlets.clone();
         }
 
         let webview = if inject_live_dom {
@@ -1036,10 +1062,29 @@ impl SharedEngineState {
             return;
         };
 
+        let policy_gen = self.privacy_policy_gen.get();
+        let url_key = url.as_str().split('#').next().unwrap_or(url.as_str()).to_owned();
+        if let Some((cached_css, cached_scriptlets)) = self
+            .cosmetic_cache
+            .borrow()
+            .get(&(policy_gen, url_key.clone()))
+            .cloned()
+        {
+            self.apply_cosmetic_rules_for_tab(tab_id, cached_css, cached_scriptlets, false);
+            return;
+        }
+
         match client.cosmetic_for_url(tab_id, url.to_string()) {
             Ok(PrivacyResponse::CosmeticRules {
                 css, scriptlets, ..
             }) => {
+                {
+                    let mut cache = self.cosmetic_cache.borrow_mut();
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert((policy_gen, url_key), (css.clone(), scriptlets.clone()));
+                }
                 self.apply_cosmetic_rules_for_tab(tab_id, css, scriptlets, false);
             }
             Ok(_) => {}
@@ -1753,13 +1798,13 @@ impl WebViewDelegate for EngineWebViewDelegate {
             LoadStatus::Started | LoadStatus::HeadParsed | LoadStatus::Complete
         ) && let Some(tab_id) = self.shared.tab_id_for_webview(webview.id())
         {
-            let tab_muted = self
+            let needs_eval_mute = self
                 .shared
                 .tabs
                 .borrow()
                 .get(&tab_id)
-                .is_some_and(|t| t.muted);
-            if tab_muted {
+                .is_some_and(|t| t.muted && t.mute_script.is_none());
+            if needs_eval_mute {
                 webview.evaluate_javascript(build_mute_script(true), |_| {});
             }
         }
@@ -1954,6 +1999,8 @@ impl WebViewDelegate for EngineWebViewDelegate {
             webview: Some(aux_webview.clone()),
             cosmetic_stylesheet: None,
             cosmetic_scripts: Vec::new(),
+            applied_cosmetic_css: String::new(),
+            applied_cosmetic_scriptlets: Vec::new(),
             mute_script: None,
         };
 
@@ -2312,7 +2359,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.thread_pool_canvas_workers = 4;
     preferences.thread_pool_webrender_workers_max = 6;
     preferences.network_http_cache_size = 16384;
-    preferences.gfx_precache_shaders = true;
+    preferences.gfx_precache_shaders = false;
     preferences.perf_thread_boost_enabled = true;
 
     let servo = ServoBuilder::default()
@@ -2358,6 +2405,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         next_bridge_token: AtomicU64::new(1),
         privacy_policy_gen: Cell::new(0),
         privacy_cache: RefCell::new(PrivacyDecisionCache::new(PRIVACY_CACHE_CAPACITY)),
+        cosmetic_cache: RefCell::new(HashMap::new()),
         network_intercepts: RefCell::new(Vec::new()),
         pending_bridge_rpcs: RefCell::new(HashMap::new()),
         pending_wait_settled: RefCell::new(Vec::new()),
@@ -2841,6 +2889,7 @@ fn handle_control_command(
             let next_gen = shared.privacy_policy_gen.get().saturating_add(1);
             shared.privacy_policy_gen.set(next_gen);
             shared.privacy_cache.borrow_mut().clear();
+            shared.cosmetic_cache.borrow_mut().clear();
             shared.apply_cosmetic_rules_for_tab(tab_id, css, scriptlets, true);
         }
         ShellToEngine::SetZoom {
@@ -3493,6 +3542,8 @@ fn create_or_replace_tab(
         webview: None,
         cosmetic_stylesheet: None,
         cosmetic_scripts: Vec::new(),
+        applied_cosmetic_css: String::new(),
+        applied_cosmetic_scriptlets: Vec::new(),
         mute_script: None,
     };
 
@@ -3560,22 +3611,15 @@ fn build_webview_for_tab(
     };
 
     let ucm = Rc::new(UserContentManager::new(servo));
-    let eme_script = Rc::new(UserScript::from(build_eme_hook_script(&eme_nonce)));
-    ucm.add_script(eme_script);
-    let document_all_script = Rc::new(UserScript::from(build_compat_document_all_script()));
-    ucm.add_script(document_all_script);
-    let dom_bridge_script = Rc::new(UserScript::from(dom_bridge::build_dom_bridge_userscript(
-        &bridge_nonce,
-    )));
-    ucm.add_script(dom_bridge_script);
-    let form_detector_script = Rc::new(UserScript::from(
+    let combined_bootstrap_script = format!(
+        "{};\n{};\n{};\n{};\n{}",
+        build_eme_hook_script(&eme_nonce),
+        build_compat_document_all_script(),
+        dom_bridge::build_dom_bridge_userscript(&bridge_nonce),
         form_detector::build_form_detector_userscript(&autofill_nonce),
-    ));
-    ucm.add_script(form_detector_script);
-    let webauthn_script = Rc::new(UserScript::from(form_detector::build_webauthn_hook_script(
-        &webauthn_nonce,
-    )));
-    ucm.add_script(webauthn_script);
+        form_detector::build_webauthn_hook_script(&webauthn_nonce),
+    );
+    ucm.add_script(Rc::new(UserScript::from(combined_bootstrap_script)));
 
     let mute_script = if muted {
         let script = Rc::new(UserScript::from(build_mute_script(true)));
@@ -3591,6 +3635,10 @@ fn build_webview_for_tab(
         let mut tabs = shared.tabs.borrow_mut();
         if let Some(tab) = tabs.get_mut(&tab_id) {
             tab.ucm = Some(ucm.clone());
+            tab.cosmetic_stylesheet = None;
+            tab.cosmetic_scripts.clear();
+            tab.applied_cosmetic_css.clear();
+            tab.applied_cosmetic_scriptlets.clear();
             tab.mute_script = mute_script;
             tab.suspended = false;
             tab.constellation_ready = false;
@@ -5646,20 +5694,24 @@ mod tests {
     fn privacy_decision_cache_evicts_at_capacity_and_respects_ttl() {
         let mut cache = PrivacyDecisionCache::new(2);
         let now = Instant::now();
+        let default_cid = ContainerId::default_container();
         let k1 = PrivacyCacheKey {
             policy_gen: 1,
+            container_id: default_cid.clone(),
             top_level_site: "site-a.example".to_owned(),
             scope: "host:a.example".to_owned(),
             kind: ResourceKind::Image,
         };
         let k2 = PrivacyCacheKey {
             policy_gen: 1,
+            container_id: default_cid.clone(),
             top_level_site: "site-a.example".to_owned(),
             scope: "host:b.example".to_owned(),
             kind: ResourceKind::Image,
         };
         let k3 = PrivacyCacheKey {
             policy_gen: 1,
+            container_id: default_cid,
             top_level_site: "site-a.example".to_owned(),
             scope: "host:c.example".to_owned(),
             kind: ResourceKind::Image,
@@ -5675,18 +5727,27 @@ mod tests {
     }
 
     #[test]
-    fn privacy_decision_cache_isolates_top_level_sites() {
+    fn privacy_decision_cache_isolates_top_level_sites_and_containers() {
         let mut cache = PrivacyDecisionCache::new(8);
         let now = Instant::now();
         let site_a = PrivacyCacheKey {
             policy_gen: 1,
+            container_id: ContainerId::new("work"),
             top_level_site: "news.example".to_owned(),
             scope: "host:cdn.tracker.example".to_owned(),
             kind: ResourceKind::Image,
         };
         let site_b = PrivacyCacheKey {
             policy_gen: 1,
+            container_id: ContainerId::new("work"),
             top_level_site: "blog.example".to_owned(),
+            scope: "host:cdn.tracker.example".to_owned(),
+            kind: ResourceKind::Image,
+        };
+        let other_container = PrivacyCacheKey {
+            policy_gen: 1,
+            container_id: ContainerId::new("personal"),
+            top_level_site: "news.example".to_owned(),
             scope: "host:cdn.tracker.example".to_owned(),
             kind: ResourceKind::Image,
         };
@@ -5699,6 +5760,10 @@ mod tests {
         assert!(
             cache.get(&site_b, now).is_none(),
             "Allow verdict on one top-level site must not leak to another top-level site"
+        );
+        assert!(
+            cache.get(&other_container, now).is_none(),
+            "Allow verdict in one container must not leak to another container"
         );
     }
 

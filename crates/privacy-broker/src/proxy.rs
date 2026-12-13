@@ -17,6 +17,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,10 @@ const MAX_AFFINITY_ENTRIES: usize = 4_096;
 const POOL_MAX_IDLE_PER_HOST: usize = 16;
 const POOL_MAX_HOSTS: usize = 256;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(90);
+const HOT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const HOT_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+const HOT_CACHE_MAX_ENTRIES: usize = 1_024;
+const HOT_CACHE_MAX_TTL_SECS: u64 = 3_600;
 
 /// IP address family used for RFC 8305 Happy Eyeballs racing and eTLD+1 affinity caching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,11 +227,334 @@ fn is_socket_idle_healthy(stream: &TcpStream) -> bool {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct HotCacheKey {
+    container_id: ContainerId,
+    policy_gen: u64,
+    url: String,
+    accept_encoding_identity: bool,
+    is_head: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedHttpResponse {
+    status_code: u16,
+    reason: String,
+    /// Filtered response headers excluding hop-by-hop (`Connection`, `Transfer-Encoding`, `Content-Length`).
+    headers: Vec<(String, String)>,
+    etag: Option<String>,
+    body: Arc<Vec<u8>>,
+    expires_at: Instant,
+    approx_bytes: usize,
+    last_access_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct HotCacheInner {
+    entries: HashMap<HotCacheKey, CachedHttpResponse>,
+    lru: VecDeque<(HotCacheKey, u64)>,
+    total_bytes: usize,
+    access_seq: u64,
+}
+
+/// Bounded, container-isolated, policy-generation-aware in-memory HTTP response cache.
+///
+/// Ephemeral containers are strictly excluded by callers so zero RAM traces remain after
+/// ephemeral browsing.
+#[derive(Debug, Default)]
+struct HotResponseCache {
+    inner: Mutex<HotCacheInner>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl HotResponseCache {
+    fn get(&self, key: &HotCacheKey) -> Option<CachedHttpResponse> {
+        let now = Instant::now();
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expired = guard
+            .entries
+            .get(key)
+            .is_some_and(|entry| now >= entry.expires_at);
+        if expired {
+            if let Some(removed) = guard.entries.remove(key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+            self.misses.fetch_add(1, AtomicOrdering::Relaxed);
+            return None;
+        }
+        guard.access_seq = guard.access_seq.saturating_add(1);
+        let seq = guard.access_seq;
+        if let Some(entry) = guard.entries.get_mut(key) {
+            entry.last_access_seq = seq;
+            let cloned = entry.clone();
+            guard.lru.push_back((key.clone(), seq));
+            if guard.lru.len() > HOT_CACHE_MAX_ENTRIES * 4 {
+                Self::compact_lru(&mut guard);
+            }
+            self.hits.fetch_add(1, AtomicOrdering::Relaxed);
+            Some(cloned)
+        } else {
+            self.misses.fetch_add(1, AtomicOrdering::Relaxed);
+            None
+        }
+    }
+
+    fn insert(&self, key: HotCacheKey, mut entry: CachedHttpResponse) {
+        if entry.approx_bytes > HOT_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+
+        // Purge expired entries first when approaching capacity.
+        if guard.entries.len() >= HOT_CACHE_MAX_ENTRIES
+            || guard.total_bytes.saturating_add(entry.approx_bytes) > HOT_CACHE_MAX_BYTES
+        {
+            let mut freed = 0usize;
+            guard.entries.retain(|_, v| {
+                if now >= v.expires_at {
+                    freed = freed.saturating_add(v.approx_bytes);
+                    false
+                } else {
+                    true
+                }
+            });
+            guard.total_bytes = guard.total_bytes.saturating_sub(freed);
+        }
+
+        while guard.entries.len() >= HOT_CACHE_MAX_ENTRIES
+            || guard.total_bytes.saturating_add(entry.approx_bytes) > HOT_CACHE_MAX_BYTES
+        {
+            let Some((evict_key, evict_seq)) = guard.lru.pop_front() else {
+                guard.entries.clear();
+                guard.total_bytes = 0;
+                break;
+            };
+            let is_live = guard
+                .entries
+                .get(&evict_key)
+                .is_some_and(|e| e.last_access_seq == evict_seq);
+            if is_live && let Some(removed) = guard.entries.remove(&evict_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+
+        guard.access_seq = guard.access_seq.saturating_add(1);
+        let seq = guard.access_seq;
+        entry.last_access_seq = seq;
+        guard.total_bytes = guard.total_bytes.saturating_add(entry.approx_bytes);
+        guard.lru.push_back((key.clone(), seq));
+        guard.entries.insert(key, entry);
+    }
+
+    fn compact_lru(inner: &mut HotCacheInner) {
+        let mut live: Vec<(u64, HotCacheKey)> = inner
+            .entries
+            .iter()
+            .map(|(k, v)| (v.last_access_seq, k.clone()))
+            .collect();
+        live.sort_unstable_by_key(|(seq, _)| *seq);
+        inner.lru = live.into_iter().map(|(seq, k)| (k, seq)).collect();
+    }
+
+    fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.clear();
+        guard.lru.clear();
+        guard.total_bytes = 0;
+    }
+
+    fn stats(&self) -> (u64, u64) {
+        (
+            self.hits.load(AtomicOrdering::Relaxed),
+            self.misses.load(AtomicOrdering::Relaxed),
+        )
+    }
+}
+
+fn request_allows_hot_cache(method: &str, headers: &[(String, String)]) -> bool {
+    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(lower.as_str(), "authorization" | "range") {
+            return false;
+        }
+        if lower == "pragma" && v.to_ascii_lowercase().contains("no-cache") {
+            return false;
+        }
+        if lower == "cache-control" {
+            for token in v.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                if token == "no-store" || token == "no-cache" || token == "max-age=0" {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn compute_response_cache_ttl(
+    status_code: u16,
+    headers: &[(String, String)],
+) -> Option<Duration> {
+    if status_code != 200 {
+        return None;
+    }
+
+    let mut max_age: Option<u64> = None;
+    let mut s_maxage: Option<u64> = None;
+
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        if lower == "set-cookie" {
+            return None;
+        }
+        if lower == "vary" {
+            for token in v.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                if token == "*" || token == "cookie" || token == "authorization" {
+                    return None;
+                }
+            }
+        }
+        if lower == "pragma" && v.to_ascii_lowercase().contains("no-cache") {
+            return None;
+        }
+        if lower == "cache-control" {
+            for directive in v.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                if matches!(
+                    directive.as_str(),
+                    "no-store" | "no-cache" | "private" | "must-revalidate"
+                ) {
+                    return None;
+                }
+                if let Some(raw) = directive.strip_prefix("s-maxage=")
+                    && let Ok(secs) = raw.trim_matches('"').parse::<u64>()
+                {
+                    s_maxage = Some(secs);
+                } else if let Some(raw) = directive.strip_prefix("max-age=")
+                    && let Ok(secs) = raw.trim_matches('"').parse::<u64>()
+                {
+                    max_age = Some(secs);
+                }
+            }
+        }
+    }
+
+    let ttl_secs = s_maxage.or(max_age)?;
+    if ttl_secs == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(ttl_secs.min(HOT_CACHE_MAX_TTL_SECS)))
+}
+
+fn build_cached_response_entry(
+    status_code: u16,
+    reason: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    ttl: Duration,
+) -> CachedHttpResponse {
+    let mut stored_headers = Vec::with_capacity(headers.len());
+    let mut etag = None;
+    let mut header_bytes = reason.len();
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "connection" | "keep-alive" | "transfer-encoding" | "content-length" | "proxy-connection"
+        ) {
+            continue;
+        }
+        if lower == "etag" && etag.is_none() {
+            etag = Some(v.trim().to_owned());
+        }
+        header_bytes = header_bytes.saturating_add(k.len() + v.len() + 4);
+        stored_headers.push((k.clone(), v.clone()));
+    }
+    let approx_bytes = header_bytes.saturating_add(body.len());
+    CachedHttpResponse {
+        status_code,
+        reason: reason.to_owned(),
+        headers: stored_headers,
+        etag,
+        body: Arc::new(body),
+        expires_at: Instant::now() + ttl,
+        approx_bytes,
+        last_access_seq: 0,
+    }
+}
+
+async fn write_cached_http_response(
+    client: &mut TcpStream,
+    cached: &CachedHttpResponse,
+    is_head: bool,
+    client_conn_hdr: &str,
+) -> Result<()> {
+    let mut head = format!("HTTP/1.1 {} {}\r\n", cached.status_code, cached.reason);
+    for (k, v) in &cached.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !is_head {
+        head.push_str(&format!("Content-Length: {}\r\n", cached.body.len()));
+    }
+    head.push_str(&format!("Connection: {client_conn_hdr}\r\n\r\n"));
+
+    if is_head || cached.body.is_empty() {
+        client.write_all(head.as_bytes()).await?;
+    } else if cached.body.len() <= 64 * 1024 {
+        let mut packet = head.into_bytes();
+        packet.extend_from_slice(&cached.body);
+        client.write_all(&packet).await?;
+    } else {
+        client.write_all(head.as_bytes()).await?;
+        client.write_all(&cached.body).await?;
+    }
+    Ok(())
+}
+
+async fn write_cached_not_modified(
+    client: &mut TcpStream,
+    cached: &CachedHttpResponse,
+    client_conn_hdr: &str,
+) -> Result<()> {
+    let mut head = String::from("HTTP/1.1 304 Not Modified\r\n");
+    for (k, v) in &cached.headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "etag" | "cache-control" | "expires" | "date" | "vary"
+        ) {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    head.push_str(&format!(
+        "Content-Length: 0\r\nConnection: {client_conn_hdr}\r\n\r\n"
+    ));
+    client.write_all(head.as_bytes()).await?;
+    Ok(())
+}
+
 struct ProxyState {
     broker: Arc<RwLock<PrivacyBroker>>,
     runtime_handle: Handle,
     pool: Arc<UpstreamPool>,
     affinity: Arc<FamilyAffinityCache>,
+    hot_cache: Arc<HotResponseCache>,
     container_listeners: Mutex<HashMap<ContainerId, (u16, oneshot::Sender<()>)>>,
 }
 
@@ -264,9 +592,21 @@ impl PrivacyBrokerProxy {
                 runtime_handle,
                 pool: Arc::new(UpstreamPool::default()),
                 affinity: Arc::new(FamilyAffinityCache::default()),
+                hot_cache: Arc::new(HotResponseCache::default()),
                 container_listeners: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Returns `(hits, misses)` for the container-isolated in-memory HTTP response cache.
+    #[must_use]
+    pub fn hot_cache_stats(&self) -> (u64, u64) {
+        self.state.hot_cache.stats()
+    }
+
+    /// Clears all entries from the container-isolated in-memory HTTP response cache.
+    pub fn clear_hot_cache(&self) {
+        self.state.hot_cache.clear();
     }
 
     /// Starts the proxy on `127.0.0.1:0`, spawning its accept loop onto the current Tokio
@@ -757,9 +1097,6 @@ async fn handle_plain_http(
         .map(normalize_host)
         .unwrap_or_else(|| host.clone());
     let target_port = effective_url.port_or_known_default().unwrap_or(80);
-    let resolution = dns_uncloaker
-        .resolve_for_container(&target_host, container_id.is_ephemeral())
-        .await;
 
     let site_host = top_level_url
         .as_deref()
@@ -767,17 +1104,53 @@ async fn handle_plain_http(
         .and_then(|u| u.host_str().map(normalize_host))
         .unwrap_or_else(|| target_host.clone());
 
-    let preset = {
+    let (preset, policy_gen) = {
         let guard = state
             .broker
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        TierPreset::for_tier(guard.effective_tier_for_context(
-            &site_host,
-            &target_host,
-            &container_id,
-        ))
+        let tier = guard.effective_tier_for_context(&site_host, &target_host, &container_id);
+        (TierPreset::for_tier(tier), guard.policy_generation())
     };
+
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
+    let hot_cache_key = if !container_id.is_ephemeral()
+        && request_allows_hot_cache(&req.method, &req.headers)
+    {
+        Some(HotCacheKey {
+            container_id: container_id.clone(),
+            policy_gen,
+            url: effective_url.to_string(),
+            accept_encoding_identity: preset.html_filtering,
+            is_head,
+        })
+    } else {
+        None
+    };
+
+    if let Some(ref key) = hot_cache_key
+        && let Some(cached) = state.hot_cache.get(key)
+    {
+        let inm = header_value(&req.headers, "if-none-match").map(str::trim);
+        let ims = header_value(&req.headers, "if-modified-since");
+        if let Some(inm_val) = inm {
+            if cached
+                .etag
+                .as_deref()
+                .is_some_and(|etag| inm_val == etag || inm_val == "*")
+            {
+                write_cached_not_modified(client, &cached, client_conn_hdr).await?;
+                return Ok(client_wants_keep_alive);
+            }
+        } else if ims.is_none() {
+            write_cached_http_response(client, &cached, is_head, client_conn_hdr).await?;
+            return Ok(client_wants_keep_alive);
+        }
+    }
+
+    let resolution = dns_uncloaker
+        .resolve_for_container(&target_host, container_id.is_ephemeral())
+        .await;
 
     let is_third_party =
         !site_host.is_empty() && is_third_party_host(&target_host, &site_host);
@@ -993,6 +1366,21 @@ async fn handle_plain_http(
 
         let html_client_ka = client_wants_keep_alive && !has_conflicting_framing;
         let html_conn_hdr = if html_client_ka { "keep-alive" } else { "close" };
+        if let Some(key) = hot_cache_key
+            && !has_conflicting_framing
+            && cleanly_framed
+            && resp_body.len() <= HOT_CACHE_MAX_ENTRY_BYTES
+            && let Some(ttl) = compute_response_cache_ttl(status_code, &resp_headers)
+        {
+            let cached = build_cached_response_entry(
+                status_code,
+                &reason,
+                &resp_headers,
+                resp_body.clone(),
+                ttl,
+            );
+            state.hot_cache.insert(key, cached);
+        }
         let mut client_head = format!("HTTP/1.1 {status_code} {reason}\r\n");
         for (k, v) in resp_headers {
             let lower = k.to_ascii_lowercase();
@@ -1020,6 +1408,33 @@ async fn handle_plain_http(
             client.write_all(&resp_body).await?;
         }
         return Ok(html_client_ka);
+    }
+
+    // Buffer & cache small RFC-fresh non-HTML responses (CSS/JS/SVG/fonts/etc.) in container-isolated RAM.
+    if let Some(key) = hot_cache_key
+        && !has_conflicting_framing
+        && !is_chunked
+        && (!has_body || content_len.is_some_and(|n| n <= HOT_CACHE_MAX_ENTRY_BYTES))
+        && let Some(ttl) = compute_response_cache_ttl(status_code, &resp_headers)
+    {
+        let (body, cleanly_framed) = if has_body {
+            read_full_http_body(&mut upstream, &resp_headers, leftover).await?
+        } else {
+            (Vec::new(), leftover.is_empty())
+        };
+        if upstream_keep_alive && cleanly_framed {
+            state
+                .pool
+                .put(&container_id, &target_host, target_port, upstream);
+        }
+        let cached = build_cached_response_entry(status_code, &reason, &resp_headers, body, ttl);
+        if cleanly_framed {
+            state.hot_cache.insert(key, cached.clone());
+        }
+        let client_ka = client_wants_keep_alive && cleanly_framed;
+        let conn_hdr = if client_ka { "keep-alive" } else { "close" };
+        write_cached_http_response(client, &cached, is_head, conn_hdr).await?;
+        return Ok(client_ka);
     }
 
     // Stream non-HTML / unfiltered response directly without buffering entire body in RAM
@@ -2268,6 +2683,190 @@ mod tests {
             .unwrap();
         let s4 = String::from_utf8_lossy(&r4);
         assert!(s4.contains("r1") && s4.contains("r2"), "pipelined replies missing: {s4}");
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn hot_cache_serves_cached_response_and_304_without_second_upstream_hit() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin.accept().await {
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if sock.read(&mut buf).await.unwrap_or(0) > 0 {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let body = "<html><body><h1>Cached Page</h1></body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=300\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mock = MockDnsLookup::new();
+        mock.add_ip("cache.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST), 120);
+        let mut broker = PrivacyBroker::default();
+        broker.set_dns_uncloaker(DnsUncloaker::with_mock(mock));
+        let broker = Arc::new(RwLock::new(broker));
+
+        let (proxy, proxy_addr, shutdown_tx) =
+            PrivacyBrokerProxy::start_handle(broker).await.unwrap();
+
+        let req_str = format!(
+            "GET http://cache.example.test:{}/bench.html HTTP/1.1\r\nHost: cache.example.test:{}\r\nConnection: close\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+
+        // Request 1: cache miss -> hits origin.
+        let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+        c1.write_all(req_str.as_bytes()).await.unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        assert!(String::from_utf8_lossy(&r1).contains("Cached Page"));
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+
+        // Request 2: cache hit -> zero additional origin hits.
+        let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+        c2.write_all(req_str.as_bytes()).await.unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        assert!(String::from_utf8_lossy(&r2).contains("Cached Page"));
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(proxy.hot_cache_stats().0, 1);
+
+        // Request 3: matching If-None-Match -> served 304 directly from RAM.
+        let cond_req = format!(
+            "GET http://cache.example.test:{}/bench.html HTTP/1.1\r\nHost: cache.example.test:{}\r\nIf-None-Match: \"v1\"\r\nConnection: close\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        let mut c3 = TcpStream::connect(proxy_addr).await.unwrap();
+        c3.write_all(cond_req.as_bytes()).await.unwrap();
+        let mut r3 = Vec::new();
+        c3.read_to_end(&mut r3).await.unwrap();
+        assert!(String::from_utf8_lossy(&r3).starts_with("HTTP/1.1 304 Not Modified"));
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn hot_cache_respects_no_store_set_cookie_ephemeral_and_container_isolation() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin.accept().await {
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let count = hits.fetch_add(1, Ordering::Relaxed) + 1;
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.contains("/no-store") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhit{count}"
+                        )
+                    } else if req.contains("/cookie") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=300\r\nSet-Cookie: sid={count}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhit{count}"
+                        )
+                    } else {
+                        let body = format!("gen-{count}");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mock = MockDnsLookup::new();
+        mock.add_ip("iso.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST), 120);
+        let mut broker = PrivacyBroker::default();
+        broker.set_dns_uncloaker(DnsUncloaker::with_mock(mock));
+        let broker = Arc::new(RwLock::new(broker));
+
+        let (proxy, _default_addr, shutdown_tx) =
+            PrivacyBrokerProxy::start_handle(Arc::clone(&broker))
+                .await
+                .unwrap();
+
+        let port_a = proxy
+            .bind_container_port(ContainerId::new("work"))
+            .await
+            .unwrap();
+        let port_b = proxy
+            .bind_container_port(ContainerId::new("personal"))
+            .await
+            .unwrap();
+        let port_eph = proxy
+            .bind_container_port(ContainerId::ephemeral())
+            .await
+            .unwrap();
+
+        let fetch = |proxy_port: u16, path: &'static str| async move {
+            let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            let req = format!(
+                "GET http://iso.example.test:{}{path} HTTP/1.1\r\nHost: iso.example.test:{}\r\nConnection: close\r\n\r\n",
+                origin_addr.port(),
+                origin_addr.port()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        // 1. no-store never cached
+        let _ = fetch(port_a, "/no-store").await;
+        let _ = fetch(port_a, "/no-store").await;
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 2);
+
+        // 2. Set-Cookie never cached
+        let _ = fetch(port_a, "/cookie").await;
+        let _ = fetch(port_a, "/cookie").await;
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 4);
+
+        // 3. Ephemeral container never reads/writes hot cache
+        let _ = fetch(port_eph, "/asset.css").await;
+        let _ = fetch(port_eph, "/asset.css").await;
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 6);
+
+        // 4. Container isolation: work caches /asset.css, personal MUST still hit origin
+        let work_first = fetch(port_a, "/asset.css").await;
+        let work_second = fetch(port_a, "/asset.css").await;
+        assert_eq!(work_first, work_second);
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 7);
+
+        let personal_first = fetch(port_b, "/asset.css").await;
+        assert_ne!(personal_first, work_first);
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 8);
+
+        // 5. Policy generation bump invalidates work's cached entry immediately
+        broker.write().unwrap().bump_policy_generation();
+        let work_after_bump = fetch(port_a, "/asset.css").await;
+        assert_ne!(work_after_bump, work_first);
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 9);
 
         let _ = shutdown_tx.send(());
     }

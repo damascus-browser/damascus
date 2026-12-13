@@ -8,6 +8,8 @@ members = [
     "crates/privacy-broker",
     "crates/credential-keepassxc",
     "crates/agent-control",
+    "crates/ml-filter",
+    "crates/plugin-forge",
 ]
 # Isolated engine package with its own Cargo.lock so `servo 0.9.0` (freetype-sys 0.23,
 # unicode-properties 0.1.5) never conflicts with `gpui 0.3.0` (freetype-sys 0.20,
@@ -34,6 +36,8 @@ browser-ipc = { path = "crates/browser-ipc" }
 privacy-broker = { path = "crates/privacy-broker" }
 credential-keepassxc = { path = "crates/credential-keepassxc" }
 agent-control = { path = "crates/agent-control" }
+ml-filter = { path = "crates/ml-filter" }
+plugin-forge = { path = "crates/plugin-forge" }
 
 # UI Shell (Official GPUI 0.3.0 — no fork; `runtime_shaders` compiles Metal shaders at runtime without needing Xcode's optional MetalToolchain component)
 gpui = "0.3.0"
@@ -76,3 +80,19 @@ tungstenite = "0.30"
 hmac = "0.13"
 sha2 = "0.11"
 base64 = "0.23"
+
+# Pass 3: ML Content/Security Filter & Ephemeral Wasm Plugin Forge
+crypto_secretbox = "0.1"
+hkdf = "0.13"
+rand = "0.9"
+zeroize = "1.9"
+toml = "1.2"
+walkdir = "2.5"
+which = "8"
+oxc_allocator = "0.162"
+oxc_ast = "0.162"
+oxc_ast_visit = "0.162"
+oxc_parser = "0.162"
+oxc_span = "0.162"
+wasmtime = { version = "51.0", default-features = false, features = ["cranelift", "runtime", "std", "component-model", "wat", "wit-parser"] }
+wat = "1.264"
