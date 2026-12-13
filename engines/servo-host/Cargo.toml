@@ -1,0 +1,54 @@
+# Standalone Servo v0.9+ out-of-process renderer package.
+#
+# Excluded from the root Cargo workspace so `servo 0.9.0` (freetype-sys 0.23, unicode-properties 0.1.5)
+# maintains its own Cargo.lock without colliding with `gpui 0.3.0` (freetype-sys 0.20, unicode-properties 0.1.3),
+# while sharing `browser-core` and `browser-ipc` directly by path.
+
+[package]
+name = "servo-host"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+rust-version = "1.100"
+
+[features]
+default = ["media-gstreamer"]
+media-gstreamer = ["servo/media-gstreamer"]
+
+[dependencies]
+anyhow = "1"
+browser-core = { path = "../../crates/browser-core" }
+browser-ipc = { path = "../../crates/browser-ipc" }
+content-security-policy = "0.9"
+crossbeam-channel = "0.5"
+dpi = "0.1"
+euclid = "0.22"
+gleam = "0.15"
+glow = "0.17"
+http = "1.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+ipc-channel = "0.23"
+keyboard-types = "0.8.3"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+servo = { version = "0.9.0", default-features = false, features = [
+    "aws-lc-rs",
+    "default_web_features",
+    "baked-in-resources",
+    "js_jit",
+    "devtools",
+    "multiprocess",
+    "bundled_freetype",
+    "harfrust",
+] }
+surfman = "0.14.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+webrender_api = "0.70"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = "=0.3.2"
+objc2-io-surface = "0.3.2"

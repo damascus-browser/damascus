@@ -1,0 +1,972 @@
+//! Uniform Rust Network & Privacy Broker (`privacy-broker`).
+//!
+//! Two-layer privacy enforcement pipeline (ADR 0004):
+//! - **Layer 0:** `hickory-resolver` + bounded post-CNAME uncloaking (`MAX_CNAME_DEPTH = 8`) +
+//!   memory-compact HaGeZi `fst::Map` sinkhole (`<20 ms` cold start).
+//! - **Layer 1:** `adblock` (`adblock-rust`) network/cosmetic/scriptlet engine, `lol_html`
+//!   streaming HTML filter, SRI-verified LocalCDN substitution, ClearURLs param stripping +
+//!   redirector unwrapping, `Sec-GPC`/`DNT`/EFF yellowlist signal defense, and a zero-MITM
+//!   loopback HTTP/CONNECT proxy (`PrivacyBrokerProxy`).
+
+pub mod adblock;
+pub mod dns;
+pub mod fst_sinkhole;
+pub mod html_filter;
+pub mod localcdn;
+pub mod policy;
+pub mod proxy;
+pub mod sanitizer;
+pub mod sinkhole;
+
+pub use adblock::{AdblockEngine, CosmeticBundle, NetworkCheckResult};
+pub use dns::{
+    DnsHopResult, DnsLookup, DnsResolution, DnsUncloaker, HickoryDnsLookup, MAX_CNAME_DEPTH,
+    MockDnsLookup,
+};
+pub use fst_sinkhole::FstDomainSinkhole;
+pub use html_filter::HtmlRewriterFilter;
+pub use localcdn::{LocalCdnAsset, LocalCdnRegistry, LocalCdnSubstitution};
+pub use policy::{
+    FilterListSource, ListKind, PrivacyPolicy, PrivacyTier, TierPreset, container_partition_key,
+    is_eff_yellowlist_domain, is_third_party_host, normalize_host, upgrade_https_only,
+};
+pub use proxy::PrivacyBrokerProxy;
+pub use sanitizer::{SanitizeResult, UrlSanitizer};
+pub use sinkhole::{DomainSinkhole, SinkholeVerdict};
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use browser_core::{
+    ContainerId, PrivacyDecisionKind, PrivacyFilterEvent, PrivacyStatsSnapshot, ResourceKind,
+    TabId,
+};
+use browser_ipc::{PrivacyControlServer, PrivacyRequest, PrivacyResponse};
+use thiserror::Error;
+use url::Url;
+
+const MAX_RECENT_EVENTS: usize = 512;
+
+/// Built-in default HaGeZi-style DNS domains fixture bundled for zero-network startup.
+pub const DEFAULT_BUNDLED_HAGEZI_LIST: &str = r#"
+# Bundled HaGeZi Multi Pro baseline fixture (offline default)
+doubleclick.net
+googlesyndication.com
+googleadservices.com
+google-analytics.com
+googletagmanager.com
+adservice.google.com
+connect.facebook.net
+pixel.facebook.com
+ads.twitter.com
+analytics.tiktok.com
+bat.bing.com
+scorecardresearch.com
+quantserve.com
+eulerian.net
+criteo.com
+outbrain.com
+taboola.com
+"#;
+
+/// Built-in default EasyList/EasyPrivacy/uBO fixture bundled for zero-network startup.
+pub const DEFAULT_BUNDLED_ADBLOCK_LIST: &str = r#"
+! Bundled EasyList / EasyPrivacy / uBO Filters baseline fixture
+||ads.example.test^$third-party
+||tracker.example.test^
+||telemetry.example.test/collect$third-party
+||beacon.example.test^$ping
+##div.ad-banner
+##ins.adsbygoogle
+##[data-ad-slot]
+"#;
+
+/// Errors produced by privacy broker operations.
+#[derive(Debug, Error)]
+pub enum PrivacyError {
+    #[error("invalid URL: {0}")]
+    InvalidUrl(#[from] url::ParseError),
+    #[error("invalid domain: {0}")]
+    InvalidDomain(String),
+}
+
+/// Request metadata passed into [`PrivacyBroker::evaluate_request`].
+#[derive(Debug, Clone)]
+pub struct EvaluateRequest {
+    pub tab_id: TabId,
+    pub container_id: ContainerId,
+    pub url: String,
+    pub source_url: Option<String>,
+    pub top_level_url: Option<String>,
+    pub resource_kind: ResourceKind,
+    pub is_main_frame: bool,
+}
+
+/// Decision returned by [`PrivacyBroker::evaluate_request`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivacyDecision {
+    Blocked {
+        event: PrivacyFilterEvent,
+    },
+    Substitute {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        event: PrivacyFilterEvent,
+    },
+    RedirectSanitized {
+        sanitized_url: String,
+        event: PrivacyFilterEvent,
+    },
+    Allow {
+        event: PrivacyFilterEvent,
+    },
+}
+
+impl PrivacyDecision {
+    /// Converts this decision into the IPC wire [`PrivacyResponse`].
+    #[must_use]
+    pub fn into_ipc_response(self) -> PrivacyResponse {
+        match self {
+            Self::Blocked { event } => PrivacyResponse::Blocked { event },
+            Self::Substitute {
+                status,
+                headers,
+                body,
+                event,
+            } => PrivacyResponse::Substitute {
+                status,
+                headers,
+                body,
+                event,
+            },
+            Self::RedirectSanitized {
+                sanitized_url,
+                event,
+            } => PrivacyResponse::RedirectSanitized {
+                sanitized_url,
+                event,
+            },
+            Self::Allow { event } => PrivacyResponse::Allow { event },
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct BrokerTelemetry {
+    total_requests: AtomicU64,
+    blocked_requests: AtomicU64,
+    cname_uncloaked_blocks: AtomicU64,
+    cosmetic_rules_applied: AtomicU64,
+    html_elements_stripped: AtomicU64,
+    localcdn_substitutions: AtomicU64,
+    params_stripped: AtomicU64,
+    total_eval_us: AtomicU64,
+    startup_us: AtomicU64,
+    recent_events: Mutex<VecDeque<PrivacyFilterEvent>>,
+}
+
+impl BrokerTelemetry {
+    fn record_event(&self, event: PrivacyFilterEvent) {
+        let mut guard = self
+            .recent_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_RECENT_EVENTS {
+            guard.pop_front();
+        }
+        guard.push_back(event);
+    }
+
+    fn snapshot(&self) -> PrivacyStatsSnapshot {
+        let total = self.total_requests.load(Ordering::Relaxed);
+        let sum_us = self.total_eval_us.load(Ordering::Relaxed);
+        let avg_eval_us = if total == 0 {
+            0.0
+        } else {
+            (sum_us as f64) / (total as f64)
+        };
+        let startup_ms = (self.startup_us.load(Ordering::Relaxed) as f64) / 1000.0;
+
+        PrivacyStatsSnapshot {
+            total_requests: total,
+            blocked_requests: self.blocked_requests.load(Ordering::Relaxed),
+            cname_uncloaked_blocks: self.cname_uncloaked_blocks.load(Ordering::Relaxed),
+            cosmetic_rules_applied: self.cosmetic_rules_applied.load(Ordering::Relaxed),
+            html_elements_stripped: self.html_elements_stripped.load(Ordering::Relaxed),
+            localcdn_substitutions: self.localcdn_substitutions.load(Ordering::Relaxed),
+            params_stripped: self.params_stripped.load(Ordering::Relaxed),
+            startup_ms,
+            avg_eval_us,
+        }
+    }
+}
+
+/// Unified privacy evaluation facade shared across the browser network pipeline and IPC server.
+#[derive(Debug, Clone)]
+pub struct PrivacyBroker {
+    policy: PrivacyPolicy,
+    container_overrides: BTreeMap<ContainerId, PrivacyTier>,
+    sinkhole: DomainSinkhole,
+    fst_sinkhole: FstDomainSinkhole,
+    dns_uncloaker: DnsUncloaker,
+    adblock: Arc<AdblockEngine>,
+    html_filter: HtmlRewriterFilter,
+    localcdn: LocalCdnRegistry,
+    sanitizer: UrlSanitizer,
+    telemetry: Arc<BrokerTelemetry>,
+}
+
+impl Default for PrivacyBroker {
+    fn default() -> Self {
+        Self::new(PrivacyPolicy::default())
+    }
+}
+
+impl PrivacyBroker {
+    /// Creates a new broker initialized with the given [`PrivacyPolicy`].
+    #[must_use]
+    pub fn new(policy: PrivacyPolicy) -> Self {
+        let start = Instant::now();
+        let dns_uncloaker = DnsUncloaker::system()
+            .unwrap_or_else(|_| DnsUncloaker::with_mock(MockDnsLookup::new()));
+        let telemetry = Arc::new(BrokerTelemetry::default());
+        let broker = Self {
+            policy,
+            container_overrides: BTreeMap::new(),
+            sinkhole: DomainSinkhole::new(),
+            fst_sinkhole: FstDomainSinkhole::new(),
+            dns_uncloaker,
+            adblock: Arc::new(AdblockEngine::default()),
+            html_filter: HtmlRewriterFilter::new(),
+            localcdn: LocalCdnRegistry::with_bundled_assets(),
+            sanitizer: UrlSanitizer::new(),
+            telemetry,
+        };
+        broker
+            .telemetry
+            .startup_us
+            .store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        broker
+    }
+
+    /// Creates a broker preloaded with the built-in offline HaGeZi FST, EasyList/uBO
+    /// ruleset, LocalCDN SRI bundles, and ClearURLs sanitizer.
+    #[must_use]
+    pub fn with_default_bundled_lists() -> Self {
+        let start = Instant::now();
+        let mut broker = Self::new(PrivacyPolicy::default());
+        broker.fst_sinkhole =
+            FstDomainSinkhole::from_lists([("hagezi-multi-pro", DEFAULT_BUNDLED_HAGEZI_LIST)]);
+        broker.adblock = Arc::new(AdblockEngine::from_filter_lists(&[
+            DEFAULT_BUNDLED_ADBLOCK_LIST,
+        ]));
+        broker
+            .telemetry
+            .startup_us
+            .store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        broker
+    }
+
+    /// Fast cold-load constructor from precompiled HaGeZi FST bytes and `adblock-rust` `.dat` bytes.
+    pub fn from_precompiled(
+        fst_bytes: &[u8],
+        adblock_dat: &[u8],
+        policy: PrivacyPolicy,
+    ) -> Result<Self> {
+        let start = Instant::now();
+        let fst_sinkhole = FstDomainSinkhole::from_bytes(fst_bytes)
+            .context("failed to load precompiled FST sinkhole")?;
+        let adblock = AdblockEngine::from_serialized(adblock_dat)
+            .context("failed to load precompiled adblock .dat")?;
+        let mut broker = Self::new(policy);
+        broker.fst_sinkhole = fst_sinkhole;
+        broker.adblock = Arc::new(adblock);
+        broker
+            .telemetry
+            .startup_us
+            .store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Ok(broker)
+    }
+
+    /// Returns a reference to the active [`PrivacyPolicy`].
+    #[must_use]
+    pub fn policy(&self) -> &PrivacyPolicy {
+        &self.policy
+    }
+
+    /// Returns a mutable reference to the active [`PrivacyPolicy`].
+    pub fn policy_mut(&mut self) -> &mut PrivacyPolicy {
+        &mut self.policy
+    }
+
+    /// Sets a tier override scoped to a [`ContainerId`].
+    pub fn set_container_override(&mut self, container_id: ContainerId, tier: PrivacyTier) {
+        self.container_overrides.insert(container_id, tier);
+    }
+
+    /// Clears a [`ContainerId`]-scoped tier override.
+    pub fn clear_container_override(&mut self, container_id: &ContainerId) -> Option<PrivacyTier> {
+        self.container_overrides.remove(container_id)
+    }
+
+    /// Returns a reference to the legacy in-memory [`DomainSinkhole`].
+    #[must_use]
+    pub fn sinkhole(&self) -> &DomainSinkhole {
+        &self.sinkhole
+    }
+
+    /// Returns a mutable reference to the legacy in-memory [`DomainSinkhole`].
+    pub fn sinkhole_mut(&mut self) -> &mut DomainSinkhole {
+        &mut self.sinkhole
+    }
+
+    /// Returns a reference to the compiled [`FstDomainSinkhole`].
+    #[must_use]
+    pub fn fst_sinkhole(&self) -> &FstDomainSinkhole {
+        &self.fst_sinkhole
+    }
+
+    /// Replaces the compiled [`FstDomainSinkhole`].
+    pub fn set_fst_sinkhole(&mut self, sinkhole: FstDomainSinkhole) {
+        self.fst_sinkhole = sinkhole;
+    }
+
+    /// Returns a reference to the [`DnsUncloaker`].
+    #[must_use]
+    pub fn dns_uncloaker(&self) -> &DnsUncloaker {
+        &self.dns_uncloaker
+    }
+
+    /// Replaces the [`DnsUncloaker`] (e.g., with a [`MockDnsLookup`] for offline testing).
+    pub fn set_dns_uncloaker(&mut self, uncloaker: DnsUncloaker) {
+        self.dns_uncloaker = uncloaker;
+    }
+
+    /// Returns a reference to the [`AdblockEngine`].
+    #[must_use]
+    pub fn adblock(&self) -> &AdblockEngine {
+        &self.adblock
+    }
+
+    /// Replaces the [`AdblockEngine`].
+    pub fn set_adblock(&mut self, adblock: AdblockEngine) {
+        self.adblock = Arc::new(adblock);
+    }
+
+    /// Returns a reference to the [`LocalCdnRegistry`].
+    #[must_use]
+    pub fn localcdn(&self) -> &LocalCdnRegistry {
+        &self.localcdn
+    }
+
+    /// Returns a mutable reference to the [`LocalCdnRegistry`].
+    pub fn localcdn_mut(&mut self) -> &mut LocalCdnRegistry {
+        &mut self.localcdn
+    }
+
+    /// Returns a reference to the [`UrlSanitizer`].
+    #[must_use]
+    pub fn sanitizer(&self) -> &UrlSanitizer {
+        &self.sanitizer
+    }
+
+    /// Returns a mutable reference to the [`UrlSanitizer`].
+    pub fn sanitizer_mut(&mut self) -> &mut UrlSanitizer {
+        &mut self.sanitizer
+    }
+
+    /// Returns the effective [`PrivacyTier`] for `host` (respecting per-domain overrides).
+    #[must_use]
+    pub fn effective_tier(&self, host: &str) -> PrivacyTier {
+        self.policy.effective_tier(host)
+    }
+
+    /// Resolves the effective [`PrivacyTier`] considering `site_host` override, `request_host`
+    /// override, [`ContainerId`] override, and global default.
+    #[must_use]
+    pub fn effective_tier_for_context(
+        &self,
+        site_host: &str,
+        request_host: &str,
+        container_id: &ContainerId,
+    ) -> PrivacyTier {
+        if let Some(tier) = self.policy.domain_override_match(site_host) {
+            return tier;
+        }
+        if !request_host.is_empty()
+            && let Some(tier) = self.policy.domain_override_match(request_host)
+        {
+            return tier;
+        }
+        if let Some(&tier) = self.container_overrides.get(container_id) {
+            return tier;
+        }
+        self.policy.default_tier
+    }
+
+    /// Evaluates a DNS request and its resolved CNAME chain against both the FST sinkhole
+    /// and the dynamic `DomainSinkhole`.
+    ///
+    /// When the effective tier for the queried host disables CNAME uncloaking, only
+    /// `chain[0]` is evaluated.
+    #[must_use]
+    pub fn evaluate_dns_chain(&self, chain: &[&str]) -> SinkholeVerdict {
+        let Some(first) = chain.first() else {
+            return SinkholeVerdict::Allowed;
+        };
+        let tier = self.effective_tier(first);
+        let preset = TierPreset::for_tier(tier);
+        let effective_chain = if preset.cname_uncloaking {
+            chain
+        } else {
+            &chain[..1]
+        };
+
+        let fst_verdict = self.fst_sinkhole.evaluate_chain(effective_chain);
+        if matches!(fst_verdict, SinkholeVerdict::Blocked { .. }) {
+            return fst_verdict;
+        }
+        self.sinkhole.evaluate_chain(effective_chain)
+    }
+
+    /// Sanitizes tracking parameters (and redirectors on Strict/Paranoid) from `url`.
+    #[must_use]
+    pub fn sanitize_url(&self, url: &Url) -> SanitizeResult {
+        let tier = url
+            .host_str()
+            .map_or(self.policy.default_tier, |host| self.effective_tier(host));
+        self.sanitizer.sanitize(url, tier)
+    }
+
+    /// Evaluates a single network request strictly in-memory (`<0.5 ms` p95 target) across
+    /// Layer 0 (cached DNS/CNAME + HaGeZi FST) and Layer 1 (`adblock-rust` + LocalCDN +
+    /// ClearURLs + HTTPS-Only).
+    pub fn evaluate_request(&mut self, req: &EvaluateRequest) -> PrivacyDecision {
+        self.evaluate_request_with_options(req, true)
+    }
+
+    pub(crate) fn evaluate_request_with_options(
+        &mut self,
+        req: &EvaluateRequest,
+        apply_https_only_upgrade: bool,
+    ) -> PrivacyDecision {
+        let started = Instant::now();
+        let Ok(parsed_url) = Url::parse(&req.url) else {
+            return self.finish_allow(req, String::new(), started);
+        };
+
+        if !matches!(parsed_url.scheme(), "http" | "https" | "ws" | "wss") {
+            return self.finish_allow(req, String::new(), started);
+        }
+
+        let request_host = parsed_url
+            .host_str()
+            .map(policy::normalize_host)
+            .unwrap_or_default();
+        let top_level_url = req
+            .top_level_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| req.source_url.as_deref().filter(|s| !s.is_empty()));
+        let site_host = top_level_url
+            .and_then(|u| Url::parse(u).ok())
+            .and_then(|u| u.host_str().map(policy::normalize_host))
+            .unwrap_or_else(|| request_host.clone());
+
+        let tier = self.effective_tier_for_context(&site_host, &request_host, &req.container_id);
+        let preset = TierPreset::for_tier(tier);
+
+        // Layer 0: DNS + cached CNAME uncloaking against FST + dynamic sinkhole
+        if !request_host.is_empty() {
+            let owned_chain: Vec<String> = if preset.cname_uncloaking {
+                self.dns_uncloaker
+                    .cached_chain(&request_host)
+                    .unwrap_or_else(|| vec![request_host.clone()])
+            } else {
+                vec![request_host.clone()]
+            };
+            let chain_refs: Vec<&str> = owned_chain.iter().map(String::as_str).collect();
+
+            let verdict = {
+                let v1 = self.fst_sinkhole.evaluate_chain(&chain_refs);
+                if matches!(v1, SinkholeVerdict::Blocked { .. }) {
+                    v1
+                } else {
+                    self.sinkhole.evaluate_chain(&chain_refs)
+                }
+            };
+
+            if let SinkholeVerdict::Blocked {
+                matched_rule,
+                source_id,
+                cname_uncloaked,
+                ..
+            } = verdict
+            {
+                let latency_us = started.elapsed().as_micros() as u64;
+                self.telemetry
+                    .total_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                self.telemetry
+                    .blocked_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                if cname_uncloaked {
+                    self.telemetry
+                        .cname_uncloaked_blocks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                self.telemetry
+                    .total_eval_us
+                    .fetch_add(latency_us, Ordering::Relaxed);
+
+                let event = PrivacyFilterEvent {
+                    timestamp_ms: now_epoch_ms(),
+                    url: req.url.clone(),
+                    source_host: site_host,
+                    resource_kind: req.resource_kind,
+                    decision: if cname_uncloaked {
+                        PrivacyDecisionKind::BlockedCname
+                    } else {
+                        PrivacyDecisionKind::BlockedDns
+                    },
+                    rule: Some(matched_rule),
+                    source_list: Some(source_id),
+                    latency_us,
+                };
+                self.telemetry.record_event(event.clone());
+                return PrivacyDecision::Blocked { event };
+            }
+        }
+
+        // Layer 1A: adblock-rust network filtering ($third-party, $domain=, @@, $important)
+        let ab = self.adblock.check_network(
+            &req.url,
+            req.source_url.as_deref().unwrap_or(""),
+            top_level_url,
+            req.resource_kind,
+        );
+        if ab.blocked {
+            let latency_us = started.elapsed().as_micros() as u64;
+            self.telemetry
+                .total_requests
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .blocked_requests
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .total_eval_us
+                .fetch_add(latency_us, Ordering::Relaxed);
+
+            let event = PrivacyFilterEvent {
+                timestamp_ms: now_epoch_ms(),
+                url: req.url.clone(),
+                source_host: site_host,
+                resource_kind: req.resource_kind,
+                decision: PrivacyDecisionKind::BlockedAdblock,
+                rule: ab.rule,
+                source_list: Some("adblock-rust".to_owned()),
+                latency_us,
+            };
+            self.telemetry.record_event(event.clone());
+            return PrivacyDecision::Blocked { event };
+        }
+
+        // Layer 1B: LocalCDN SRI-verified asset substitution
+        if !req.is_main_frame
+            && matches!(
+                req.resource_kind,
+                ResourceKind::Script | ResourceKind::Stylesheet | ResourceKind::Other
+            )
+            && let Some(sub) = self
+                .localcdn
+                .match_and_substitute(&parsed_url, preset.local_cdn_full)
+        {
+            let latency_us = started.elapsed().as_micros() as u64;
+            self.telemetry
+                .total_requests
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .localcdn_substitutions
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .total_eval_us
+                .fetch_add(latency_us, Ordering::Relaxed);
+
+            let event = PrivacyFilterEvent {
+                timestamp_ms: now_epoch_ms(),
+                url: req.url.clone(),
+                source_host: site_host,
+                resource_kind: req.resource_kind,
+                decision: PrivacyDecisionKind::SubstitutedLocalCdn,
+                rule: Some(sub.asset_id),
+                source_list: Some("localcdn".to_owned()),
+                latency_us,
+            };
+            self.telemetry.record_event(event.clone());
+            return PrivacyDecision::Substitute {
+                status: sub.status,
+                headers: sub.headers,
+                body: sub.body,
+                event,
+            };
+        }
+
+        // Layer 1C: ClearURLs tracking param / redirector stripping + $removeparam + HTTPS-Only
+        let sanitized = self.sanitizer.sanitize(&parsed_url, tier);
+        let mut working_url = sanitized.url.clone();
+        let mut stripped_count = sanitized.stripped_params.len() as u64;
+        let mut rule_notes: Vec<String> = sanitized.stripped_params.clone();
+        if sanitized.unwrapped_redirect {
+            rule_notes.push("redirect-unwrap".to_owned());
+        }
+
+        if let Some(rewritten) = ab.rewritten_url
+            && !sanitized.was_modified()
+            && let Ok(rw_url) = Url::parse(&rewritten)
+            && rw_url != working_url
+        {
+            working_url = rw_url;
+            stripped_count += 1;
+            rule_notes.push("removeparam".to_owned());
+        }
+
+        if apply_https_only_upgrade
+            && preset.https_only
+            && let Some(upgraded) = policy::upgrade_https_only(&working_url)
+        {
+            working_url = upgraded;
+            rule_notes.push("https-only".to_owned());
+        }
+
+        if working_url != parsed_url {
+            let latency_us = started.elapsed().as_micros() as u64;
+            self.telemetry
+                .total_requests
+                .fetch_add(1, Ordering::Relaxed);
+            if stripped_count > 0 {
+                self.telemetry
+                    .params_stripped
+                    .fetch_add(stripped_count, Ordering::Relaxed);
+            }
+            self.telemetry
+                .total_eval_us
+                .fetch_add(latency_us, Ordering::Relaxed);
+
+            let event = PrivacyFilterEvent {
+                timestamp_ms: now_epoch_ms(),
+                url: req.url.clone(),
+                source_host: site_host,
+                resource_kind: req.resource_kind,
+                decision: PrivacyDecisionKind::SanitizedUrl,
+                rule: if rule_notes.is_empty() {
+                    None
+                } else {
+                    Some(rule_notes.join(","))
+                },
+                source_list: Some("clearurls".to_owned()),
+                latency_us,
+            };
+            self.telemetry.record_event(event.clone());
+            return PrivacyDecision::RedirectSanitized {
+                sanitized_url: working_url.to_string(),
+                event,
+            };
+        }
+
+        self.finish_allow(req, site_host, started)
+    }
+
+    fn finish_allow(
+        &self,
+        req: &EvaluateRequest,
+        site_host: String,
+        started: Instant,
+    ) -> PrivacyDecision {
+        let latency_us = started.elapsed().as_micros() as u64;
+        self.telemetry
+            .total_requests
+            .fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .total_eval_us
+            .fetch_add(latency_us, Ordering::Relaxed);
+
+        let event = PrivacyFilterEvent {
+            timestamp_ms: now_epoch_ms(),
+            url: req.url.clone(),
+            source_host: site_host,
+            resource_kind: req.resource_kind,
+            decision: PrivacyDecisionKind::Allowed,
+            rule: None,
+            source_list: None,
+            latency_us,
+        };
+        self.telemetry.record_event(event.clone());
+        PrivacyDecision::Allow { event }
+    }
+
+    /// Resolves cosmetic CSS and scriptlets for `url`.
+    #[must_use]
+    pub fn cosmetic_for_url(&self, url: &Url) -> CosmeticBundle {
+        let bundle = self.adblock.cosmetic_resources(url.as_str());
+        if !bundle.css.is_empty() || !bundle.scriptlets.is_empty() {
+            self.telemetry
+                .cosmetic_rules_applied
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        bundle
+    }
+
+    /// Filters HTML bytes for `url` via `lol_html` when `html_filtering` is enabled for the
+    /// host's effective tier, skipping unsupported uBO procedural selectors cleanly.
+    #[must_use]
+    pub fn filter_html(&self, url: &Url, html: &[u8]) -> (Vec<u8>, u64) {
+        self.filter_html_with_selectors(url, html, &[])
+    }
+
+    /// Filters HTML bytes with additional CSS selectors alongside defaults and `<a ping>` stripping.
+    #[must_use]
+    pub fn filter_html_with_selectors(
+        &self,
+        url: &Url,
+        html: &[u8],
+        extra_selectors: &[&str],
+    ) -> (Vec<u8>, u64) {
+        let host = url.host_str().unwrap_or("");
+        let tier = self.effective_tier(host);
+        let preset = TierPreset::for_tier(tier);
+        if !preset.html_filtering {
+            return (html.to_vec(), 0);
+        }
+
+        let (filtered, stripped) =
+            self.html_filter
+                .filter_html_with_options(html, extra_selectors, true, true);
+        if stripped > 0 {
+            self.telemetry
+                .html_elements_stripped
+                .fetch_add(stripped, Ordering::Relaxed);
+            self.telemetry.record_event(PrivacyFilterEvent {
+                timestamp_ms: now_epoch_ms(),
+                url: url.to_string(),
+                source_host: policy::normalize_host(host),
+                resource_kind: ResourceKind::Document,
+                decision: PrivacyDecisionKind::FilteredHtml,
+                rule: Some(format!("lol-html({stripped})")),
+                source_list: Some("html-filter".to_owned()),
+                latency_us: 0,
+            });
+        }
+        (filtered, stripped)
+    }
+
+    /// Handles a single [`PrivacyRequest`] received over `PrivacyControlServer`, sending the
+    /// response on `req.reply_tx`. Returns `false` when `PrivacyRequest::Shutdown` is received.
+    pub fn handle_ipc_request(&mut self, req: PrivacyRequest) -> bool {
+        match req {
+            PrivacyRequest::EvaluateOnly {
+                tab_id,
+                container_id,
+                url,
+                source_url,
+                top_level_url,
+                resource_kind,
+                is_main_frame,
+                reply_tx,
+            } => {
+                let eval_req = EvaluateRequest {
+                    tab_id,
+                    container_id,
+                    url,
+                    source_url,
+                    top_level_url,
+                    resource_kind,
+                    is_main_frame,
+                };
+                let decision = self.evaluate_request(&eval_req);
+                let _ = reply_tx.send(decision.into_ipc_response());
+                true
+            }
+            PrivacyRequest::CosmeticForUrl { url, reply_tx, .. } => {
+                let bundle = Url::parse(&url)
+                    .map(|u| self.cosmetic_for_url(&u))
+                    .unwrap_or_default();
+                let _ = reply_tx.send(PrivacyResponse::CosmeticRules {
+                    css: bundle.css,
+                    scriptlets: bundle.scriptlets,
+                    generichide: bundle.generichide,
+                });
+                true
+            }
+            PrivacyRequest::FilterHtml {
+                url,
+                html_bytes,
+                reply_tx,
+                ..
+            } => {
+                let (filtered, stripped_count) = match Url::parse(&url) {
+                    Ok(u) => self.filter_html(&u, &html_bytes),
+                    Err(_) => (html_bytes, 0),
+                };
+                let _ = reply_tx.send(PrivacyResponse::FilteredHtml {
+                    html_bytes: filtered,
+                    stripped_count,
+                });
+                true
+            }
+            PrivacyRequest::Shutdown => false,
+        }
+    }
+
+    /// Returns a snapshot of aggregated privacy filter metrics.
+    #[must_use]
+    pub fn stats(&self) -> PrivacyStatsSnapshot {
+        self.telemetry.snapshot()
+    }
+
+    /// Returns up to `limit` most recent [`PrivacyFilterEvent`] entries (newest last).
+    #[must_use]
+    pub fn recent_events(&self, limit: usize) -> Vec<PrivacyFilterEvent> {
+        let guard = self
+            .telemetry
+            .recent_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let len = guard.len();
+        let skip = len.saturating_sub(limit);
+        guard.iter().skip(skip).cloned().collect()
+    }
+
+    /// Records a DNS/CNAME evaluation triggered outside `evaluate_request` (e.g., proxy `CONNECT`).
+    pub(crate) fn record_proxy_dns_verdict(
+        &self,
+        host: &str,
+        verdict: &SinkholeVerdict,
+        latency_us: u64,
+    ) {
+        self.telemetry
+            .total_requests
+            .fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .total_eval_us
+            .fetch_add(latency_us, Ordering::Relaxed);
+
+        let event = match verdict {
+            SinkholeVerdict::Blocked {
+                matched_rule,
+                source_id,
+                cname_uncloaked,
+                ..
+            } => {
+                self.telemetry
+                    .blocked_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                if *cname_uncloaked {
+                    self.telemetry
+                        .cname_uncloaked_blocks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                PrivacyFilterEvent {
+                    timestamp_ms: now_epoch_ms(),
+                    url: format!("https://{host}/"),
+                    source_host: host.to_owned(),
+                    resource_kind: ResourceKind::Other,
+                    decision: if *cname_uncloaked {
+                        PrivacyDecisionKind::BlockedCname
+                    } else {
+                        PrivacyDecisionKind::BlockedDns
+                    },
+                    rule: Some(matched_rule.clone()),
+                    source_list: Some(source_id.clone()),
+                    latency_us,
+                }
+            }
+            SinkholeVerdict::Allowed => PrivacyFilterEvent {
+                timestamp_ms: now_epoch_ms(),
+                url: format!("https://{host}/"),
+                source_host: host.to_owned(),
+                resource_kind: ResourceKind::Other,
+                decision: PrivacyDecisionKind::Allowed,
+                rule: None,
+                source_list: None,
+                latency_us,
+            },
+        };
+        self.telemetry.record_event(event);
+    }
+}
+
+/// Runs the blocking IPC server loop for a [`PrivacyControlServer`], dispatching each
+/// [`PrivacyRequest`] to `broker` until [`PrivacyRequest::Shutdown`] or channel close.
+pub fn serve_ipc_channel(
+    server: PrivacyControlServer,
+    broker: Arc<RwLock<PrivacyBroker>>,
+) -> Result<()> {
+    let rx = server
+        .accept()
+        .context("failed to accept PrivacyControlServer client")?;
+    while let Ok(req) = rx.recv() {
+        let keep_running = {
+            let mut guard = broker
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.handle_ipc_request(req)
+        };
+        if !keep_running {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Spawns [`serve_ipc_channel`] on a dedicated OS thread for `browser-shell` / renderer IPC.
+pub fn spawn_ipc_server(
+    server: PrivacyControlServer,
+    broker: Arc<RwLock<PrivacyBroker>>,
+) -> JoinHandle<Result<()>> {
+    thread::Builder::new()
+        .name("privacy-ipc-server".to_owned())
+        .spawn(move || serve_ipc_channel(server, broker))
+        .expect("spawn privacy-ipc-server thread")
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broker_combines_policy_sinkhole_and_sanitizer() {
+        let mut broker = PrivacyBroker::default();
+        broker
+            .sinkhole_mut()
+            .add_domain("metrics.tracker.example", "hagezi-pro");
+
+        let verdict = broker.evaluate_dns_chain(&[
+            "analytics.shop.example",
+            "cname.metrics.tracker.example",
+        ]);
+        assert!(matches!(
+            verdict,
+            SinkholeVerdict::Blocked {
+                cname_uncloaked: true,
+                ..
+            }
+        ));
+
+        let url = Url::parse("https://shop.example/item?id=42&utm_source=email&fbclid=abc")
+            .expect("valid test url");
+        let sanitized = broker.sanitize_url(&url);
+        assert_eq!(sanitized.url.as_str(), "https://shop.example/item?id=42");
+        assert_eq!(sanitized.stripped_params, vec!["utm_source", "fbclid"]);
+    }
+}

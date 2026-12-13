@@ -1,0 +1,26 @@
+[package]
+name = "privacy-broker"
+edition = "2024"
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+browser-core.workspace = true
+browser-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+adblock = { version = "0.13.7", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+base64 = "0.23"
+critical-section = { version = "1.2", features = ["std"] }
+fst = "0.4.7"
+hickory-resolver = "0.26.4"
+http = "1"
+httparse = "1"
+lol_html = "3.0.3"
+sha2 = "0.11"

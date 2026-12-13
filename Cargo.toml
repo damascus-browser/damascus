@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/browser-core",
+    "crates/browser-ipc",
+    "crates/browser-shell",
+    "crates/engine-host",
+    "crates/privacy-broker",
+    "crates/credential-keepassxc",
+]
+# Isolated engine package with its own Cargo.lock so `servo 0.9.0` (freetype-sys 0.23,
+# unicode-properties 0.1.5) never conflicts with `gpui 0.3.0` (freetype-sys 0.20,
+# unicode-properties 0.1.3) while sharing `browser-core` and `browser-ipc` by path.
+exclude = ["engines/servo-host"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "AGPL-3.0-only"
+rust-version = "1.100"
+
+[workspace.dependencies]
+# Internal workspace crates
+browser-core = { path = "crates/browser-core" }
+browser-ipc = { path = "crates/browser-ipc" }
+privacy-broker = { path = "crates/privacy-broker" }
+credential-keepassxc = { path = "crates/credential-keepassxc" }
+
+# UI Shell (Official GPUI 0.3.0 — no fork; `runtime_shaders` compiles Metal shaders at runtime without needing Xcode's optional MetalToolchain component)
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+
+# macOS Zero-Copy IOSurface & NativeView (aligned with gpui 0.3.0)
+objc2 = "0.6"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+objc2-quartz-core = "0.3.2"
+objc2-core-foundation = "=0.3.2"
+objc2-io-surface = "0.3.2"
+mach2 = "0.8.1"
+libc = "0.2"
+
+# IPC, Async, Serialization & Logging
+ipc-channel = "0.23.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "process"] }
+async-trait = "0.1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }

@@ -1,0 +1,10 @@
+/target/
+**/target/
+engines/servo-host/target/
+/.direnv/
+/result
+/result-*
+.DS_Store
+*.swp
+*.swo
+*~

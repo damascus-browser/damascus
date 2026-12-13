@@ -1,0 +1,745 @@
+//! Pure Tab & Tab Group lifecycle state machine backed by `browser_core` types.
+
+use anyhow::{Context, Result};
+use browser_core::{
+    ContainerId, EngineKind, NavigationState, SessionSnapshot, TabGroup, TabGroupColor,
+    TabGroupId, TabId, TabLifecycleState, TabMediaState, TabRecord,
+};
+use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use uuid::Uuid;
+
+/// Result of closing a tab so the shell can synchronize engine processes cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseTabOutcome {
+    pub closed_tab_id: TabId,
+    pub replacement_tab: Option<(TabId, ContainerId, EngineKind, String)>,
+    pub new_active_tab_id: TabId,
+    pub removed_group_id: Option<TabGroupId>,
+}
+
+/// Ordered representation of items in the browser tab strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabStripItem {
+    Tab(TabId),
+    Group {
+        group_id: TabGroupId,
+        tab_ids: Vec<TabId>,
+    },
+}
+
+/// Deterministic manager for open tabs, tab groups, and atomic session persistence.
+#[derive(Clone, Debug)]
+pub struct TabManager {
+    tabs: Vec<TabRecord>,
+    groups: Vec<TabGroup>,
+    active_tab_id: TabId,
+    default_engine: EngineKind,
+}
+
+impl TabManager {
+    /// Creates a manager with one initial default tab.
+    #[must_use]
+    pub fn new(default_engine: EngineKind, initial_url: impl Into<String>) -> Self {
+        let initial_url = initial_url.into();
+        let mut tab = TabRecord::new(TabId::new(), ContainerId::default_container(), default_engine);
+        tab.nav.url = initial_url.clone();
+        tab.nav.title = default_title_for_url(&initial_url);
+        tab.lifecycle = TabLifecycleState::Active;
+        let active_tab_id = tab.id;
+        Self {
+            tabs: vec![tab],
+            groups: Vec::new(),
+            active_tab_id,
+            default_engine,
+        }
+    }
+
+    /// Restores a [`TabManager`] from a [`SessionSnapshot`], normalizing all invariants.
+    #[must_use]
+    pub fn from_snapshot(snapshot: SessionSnapshot, default_engine: EngineKind) -> Self {
+        let normalized = snapshot.normalized();
+        if normalized.tabs.is_empty() {
+            return Self::new(default_engine, "about:blank");
+        }
+        let active_tab_id = normalized
+            .active_tab_id
+            .unwrap_or_else(|| normalized.tabs[0].id);
+
+        let mut tabs = normalized.tabs;
+        for tab in &mut tabs {
+            if tab.id == active_tab_id {
+                tab.lifecycle = TabLifecycleState::Active;
+            } else if tab.lifecycle == TabLifecycleState::Active {
+                tab.lifecycle = TabLifecycleState::Background;
+            }
+        }
+
+        Self {
+            tabs,
+            groups: normalized.groups,
+            active_tab_id,
+            default_engine,
+        }
+    }
+
+    /// Exports a normalized [`SessionSnapshot`] ready for persistence.
+    #[must_use]
+    pub fn to_snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            tabs: self.tabs.clone(),
+            groups: self.groups.clone(),
+            active_tab_id: Some(self.active_tab_id),
+        }
+        .normalized()
+    }
+
+    #[must_use]
+    pub fn tabs(&self) -> &[TabRecord] {
+        &self.tabs
+    }
+
+    #[must_use]
+    pub fn groups(&self) -> &[TabGroup] {
+        &self.groups
+    }
+
+    #[must_use]
+    pub fn active_tab_id(&self) -> TabId {
+        self.active_tab_id
+    }
+
+    #[must_use]
+    pub fn active_tab(&self) -> &TabRecord {
+        self.tabs
+            .iter()
+            .find(|t| t.id == self.active_tab_id)
+            .unwrap_or(&self.tabs[0])
+    }
+
+    #[must_use]
+    pub fn tab(&self, tab_id: TabId) -> Option<&TabRecord> {
+        self.tabs.iter().find(|t| t.id == tab_id)
+    }
+
+    #[must_use]
+    pub fn tab_mut(&mut self, tab_id: TabId) -> Option<&mut TabRecord> {
+        self.tabs.iter_mut().find(|t| t.id == tab_id)
+    }
+
+    #[must_use]
+    pub fn group(&self, group_id: TabGroupId) -> Option<&TabGroup> {
+        self.groups.iter().find(|g| g.id == group_id)
+    }
+
+    /// Opens a new tab and optionally activates it.
+    pub fn new_tab(
+        &mut self,
+        container_id: ContainerId,
+        engine_kind: EngineKind,
+        initial_url: impl Into<String>,
+        make_active: bool,
+    ) -> TabId {
+        let initial_url = initial_url.into();
+        let id = TabId::new();
+        let mut record = TabRecord::new(id, container_id, engine_kind);
+        record.nav.url = initial_url.clone();
+        record.nav.title = default_title_for_url(&initial_url);
+        record.lifecycle = if make_active {
+            TabLifecycleState::Active
+        } else {
+            TabLifecycleState::Background
+        };
+
+        if make_active {
+            if let Some(prev) = self.tab_mut(self.active_tab_id)
+                && prev.lifecycle == TabLifecycleState::Active
+            {
+                prev.lifecycle = TabLifecycleState::Background;
+            }
+            self.active_tab_id = id;
+        }
+        self.tabs.push(record);
+        id
+    }
+
+    /// Switches active focus to `tab_id`, waking it if previously parked.
+    pub fn switch_tab(&mut self, tab_id: TabId) -> Option<TabId> {
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
+            return None;
+        }
+        let prev_id = self.active_tab_id;
+        if prev_id != tab_id
+            && let Some(prev) = self.tab_mut(prev_id)
+            && prev.lifecycle == TabLifecycleState::Active
+        {
+            prev.lifecycle = TabLifecycleState::Background;
+        }
+        if let Some(target) = self.tab_mut(tab_id) {
+            target.lifecycle = TabLifecycleState::Active;
+        }
+        self.active_tab_id = tab_id;
+        Some(tab_id)
+    }
+
+    /// Closes `tab_id`. If it was the last remaining tab, opens a fresh default tab so
+    /// the shell never enters a zero-tab state.
+    pub fn close_tab(&mut self, tab_id: TabId) -> Option<CloseTabOutcome> {
+        let idx = self.tabs.iter().position(|t| t.id == tab_id)?;
+        let removed_group_id = self.remove_tab_from_groups(tab_id);
+        self.tabs.remove(idx);
+
+        if self.tabs.is_empty() {
+            let fresh_id = TabId::new();
+            let fresh_url = "about:blank".to_owned();
+            let mut fresh =
+                TabRecord::new(fresh_id, ContainerId::default_container(), self.default_engine);
+            fresh.nav.url = fresh_url.clone();
+            fresh.nav.title = "New Tab".to_owned();
+            fresh.lifecycle = TabLifecycleState::Active;
+            self.tabs.push(fresh);
+            self.active_tab_id = fresh_id;
+            return Some(CloseTabOutcome {
+                closed_tab_id: tab_id,
+                replacement_tab: Some((
+                    fresh_id,
+                    ContainerId::default_container(),
+                    self.default_engine,
+                    fresh_url,
+                )),
+                new_active_tab_id: fresh_id,
+                removed_group_id,
+            });
+        }
+
+        if self.active_tab_id == tab_id {
+            let next_idx = idx.min(self.tabs.len() - 1);
+            let next_id = self.tabs[next_idx].id;
+            self.tabs[next_idx].lifecycle = TabLifecycleState::Active;
+            self.active_tab_id = next_id;
+        }
+
+        Some(CloseTabOutcome {
+            closed_tab_id: tab_id,
+            replacement_tab: None,
+            new_active_tab_id: self.active_tab_id,
+            removed_group_id,
+        })
+    }
+
+    /// Pins a tab, moving it to the pinned prefix and removing it from any tab group.
+    pub fn pin_tab(&mut self, tab_id: TabId) -> bool {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        if self.tabs[idx].pinned {
+            return true;
+        }
+        self.remove_tab_from_groups(tab_id);
+        let mut tab = self.tabs.remove(idx);
+        tab.pinned = true;
+        tab.group_id = None;
+        let insert_at = self
+            .tabs
+            .iter()
+            .position(|t| !t.pinned)
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(insert_at, tab);
+        true
+    }
+
+    /// Unpins a previously pinned tab.
+    pub fn unpin_tab(&mut self, tab_id: TabId) -> bool {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        if !self.tabs[idx].pinned {
+            return true;
+        }
+        let mut tab = self.tabs.remove(idx);
+        tab.pinned = false;
+        let insert_at = self
+            .tabs
+            .iter()
+            .position(|t| !t.pinned)
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(insert_at, tab);
+        true
+    }
+
+    /// Toggles the mute flag on `tab_id`, returning the new muted state.
+    pub fn toggle_mute_tab(&mut self, tab_id: TabId) -> Option<bool> {
+        let tab = self.tab_mut(tab_id)?;
+        tab.muted = !tab.muted;
+        tab.media.muted = tab.muted;
+        Some(tab.muted)
+    }
+
+    /// Explicitly sets the mute flag on `tab_id`.
+    pub fn set_muted_tab(&mut self, tab_id: TabId, muted: bool) -> bool {
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return false;
+        };
+        tab.muted = muted;
+        tab.media.muted = muted;
+        true
+    }
+
+    /// Parks (suspends) a background tab to release renderer memory. Active tabs are not parked.
+    pub fn park_tab(&mut self, tab_id: TabId) -> bool {
+        if tab_id == self.active_tab_id {
+            return false;
+        }
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return false;
+        };
+        tab.lifecycle = TabLifecycleState::Parked;
+        true
+    }
+
+    /// Wakes a parked tab (to `Active` if currently selected, else `Background`).
+    pub fn wake_tab(&mut self, tab_id: TabId) -> bool {
+        let is_active = self.active_tab_id == tab_id;
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return false;
+        };
+        if tab.lifecycle == TabLifecycleState::Parked {
+            tab.lifecycle = if is_active {
+                TabLifecycleState::Active
+            } else {
+                TabLifecycleState::Background
+            };
+        }
+        true
+    }
+
+    /// Creates a new tab group containing the specified unpinned tabs.
+    pub fn create_group(
+        &mut self,
+        title: impl Into<String>,
+        color: TabGroupColor,
+        tab_ids: &[TabId],
+    ) -> Option<TabGroupId> {
+        let mut members = Vec::new();
+        let mut seen = HashSet::new();
+        for &tid in tab_ids {
+            if seen.insert(tid)
+                && let Some(tab) = self.tab(tid)
+                && !tab.pinned
+            {
+                members.push(tid);
+            }
+        }
+        if members.is_empty() {
+            return None;
+        }
+
+        for &tid in &members {
+            self.remove_tab_from_groups(tid);
+        }
+
+        let trimmed_title = title.into().trim().to_owned();
+        let group_title = if trimmed_title.is_empty() {
+            "Group".to_owned()
+        } else {
+            trimmed_title
+        };
+        let group = TabGroup::new(group_title, color, members.clone());
+        let group_id = group.id;
+        for &tid in &members {
+            if let Some(tab) = self.tab_mut(tid) {
+                tab.group_id = Some(group_id);
+            }
+        }
+        self.groups.push(group);
+        Some(group_id)
+    }
+
+    /// Renames an existing tab group, ignoring empty or whitespace-only titles.
+    pub fn rename_group(&mut self, group_id: TabGroupId, title: impl Into<String>) -> bool {
+        let trimmed = title.into().trim().to_owned();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) else {
+            return false;
+        };
+        group.title = trimmed;
+        true
+    }
+
+    /// Updates a tab group's color accent.
+    pub fn set_group_color(&mut self, group_id: TabGroupId, color: TabGroupColor) -> bool {
+        let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) else {
+            return false;
+        };
+        group.color = color;
+        true
+    }
+
+    /// Toggles collapsed state of a tab group, returning the new `collapsed` state.
+    pub fn toggle_group_collapsed(&mut self, group_id: TabGroupId) -> Option<bool> {
+        let group = self.groups.iter_mut().find(|g| g.id == group_id)?;
+        group.collapsed = !group.collapsed;
+        Some(group.collapsed)
+    }
+
+    /// Moves an unpinned tab into `group_id`.
+    pub fn move_tab_to_group(&mut self, tab_id: TabId, group_id: TabGroupId) -> bool {
+        let Some(tab) = self.tab(tab_id) else {
+            return false;
+        };
+        if tab.pinned || !self.groups.iter().any(|g| g.id == group_id) {
+            return false;
+        }
+        if tab.group_id == Some(group_id) {
+            return true;
+        }
+        self.remove_tab_from_groups(tab_id);
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            group.tab_ids.push(tab_id);
+        }
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.group_id = Some(group_id);
+        }
+        true
+    }
+
+    /// Removes `tab_id` from its current group without closing the tab.
+    pub fn ungroup_tab(&mut self, tab_id: TabId) -> Option<TabGroupId> {
+        if let Some(tab) = self.tab_mut(tab_id) {
+            let prev = tab.group_id.take();
+            if prev.is_some() {
+                self.remove_tab_from_groups(tab_id);
+            }
+            prev
+        } else {
+            None
+        }
+    }
+
+    /// Closes all tabs belonging to `group_id` and removes the group.
+    pub fn close_group(&mut self, group_id: TabGroupId) -> Vec<CloseTabOutcome> {
+        let Some(tab_ids) = self
+            .groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.tab_ids.clone())
+        else {
+            return Vec::new();
+        };
+
+        let mut outcomes = Vec::with_capacity(tab_ids.len());
+        for tid in tab_ids {
+            if let Some(outcome) = self.close_tab(tid) {
+                outcomes.push(outcome);
+            }
+        }
+        self.groups.retain(|g| g.id != group_id);
+        outcomes
+    }
+
+    /// Updates navigation state on a tab.
+    pub fn update_navigation(&mut self, tab_id: TabId, nav: NavigationState) {
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.nav = nav;
+        }
+    }
+
+    /// Updates media state on a tab while preserving shell-side mute state if needed.
+    pub fn update_media(&mut self, tab_id: TabId, mut media: TabMediaState) {
+        if let Some(tab) = self.tab_mut(tab_id) {
+            media.muted = tab.muted || media.muted;
+            tab.media = media;
+        }
+    }
+
+    /// Computes ordered tab strip items (pinned tabs, ungrouped tabs, and contiguous group pills).
+    #[must_use]
+    pub fn strip_items(&self) -> Vec<TabStripItem> {
+        let mut items = Vec::new();
+        let mut emitted_groups = HashSet::new();
+
+        for tab in &self.tabs {
+            if let Some(gid) = tab.group_id {
+                if emitted_groups.insert(gid)
+                    && let Some(group) = self.group(gid)
+                {
+                    items.push(TabStripItem::Group {
+                        group_id: gid,
+                        tab_ids: group.tab_ids.clone(),
+                    });
+                }
+            } else {
+                items.push(TabStripItem::Tab(tab.id));
+            }
+        }
+        items
+    }
+
+    /// Atomically persists the current session snapshot to `path` (temp file + rename).
+    pub fn save_session(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create session directory '{}'", parent.display())
+            })?;
+        }
+
+        let snapshot = self.to_snapshot();
+        let json = serde_json::to_vec_pretty(&snapshot).context("failed to serialize session")?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("session.json");
+        let tmp_path = path.with_file_name(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+
+        {
+            let mut file = fs::File::create(&tmp_path).with_context(|| {
+                format!("failed to create temp session file '{}'", tmp_path.display())
+            })?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+        }
+
+        fs::rename(&tmp_path, path).with_context(|| {
+            let _ = fs::remove_file(&tmp_path);
+            format!(
+                "failed to atomically rename session file '{}' -> '{}'",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+
+        Ok(())
+    }
+
+    /// Loads a [`TabManager`] from a persisted session JSON file.
+    pub fn load_session(path: &Path, default_engine: EngineKind) -> Result<Self> {
+        let data = fs::read(path)
+            .with_context(|| format!("failed to read session file '{}'", path.display()))?;
+        let snapshot: SessionSnapshot = serde_json::from_slice(&data)
+            .with_context(|| format!("failed to parse session JSON '{}'", path.display()))?;
+        Ok(Self::from_snapshot(snapshot, default_engine))
+    }
+
+    fn remove_tab_from_groups(&mut self, tab_id: TabId) -> Option<TabGroupId> {
+        let mut removed_group = None;
+        for group in &mut self.groups {
+            let before = group.tab_ids.len();
+            group.tab_ids.retain(|&id| id != tab_id);
+            if group.tab_ids.len() != before && group.tab_ids.is_empty() {
+                removed_group = Some(group.id);
+            }
+        }
+        self.groups.retain(|g| !g.tab_ids.is_empty());
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.group_id = None;
+        }
+        removed_group
+    }
+}
+
+fn default_title_for_url(url: &str) -> String {
+    if url == "about:blank" {
+        return "New Tab".to_owned();
+    }
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| url.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_lifecycle_new_switch_pin_mute_park_wake_close() {
+        let mut mgr = TabManager::new(EngineKind::Servo, "https://servo.org/");
+        let t1 = mgr.active_tab_id();
+        assert_eq!(mgr.tabs().len(), 1);
+        assert_eq!(mgr.active_tab().lifecycle, TabLifecycleState::Active);
+
+        let t2 = mgr.new_tab(
+            ContainerId::new("work"),
+            EngineKind::Servo,
+            "https://example.org/",
+            true,
+        );
+        assert_eq!(mgr.active_tab_id(), t2);
+        assert_eq!(mgr.tab(t1).unwrap().lifecycle, TabLifecycleState::Background);
+        assert_eq!(mgr.tab(t2).unwrap().lifecycle, TabLifecycleState::Active);
+
+        // Cannot park active tab, can park background tab.
+        assert!(!mgr.park_tab(t2));
+        assert!(mgr.park_tab(t1));
+        assert_eq!(mgr.tab(t1).unwrap().lifecycle, TabLifecycleState::Parked);
+
+        // Switching to a parked tab wakes it cleanly.
+        assert_eq!(mgr.switch_tab(t1), Some(t1));
+        assert_eq!(mgr.tab(t1).unwrap().lifecycle, TabLifecycleState::Active);
+        assert_eq!(mgr.tab(t2).unwrap().lifecycle, TabLifecycleState::Background);
+
+        // Park & explicit wake on background tab.
+        assert!(mgr.park_tab(t2));
+        assert!(mgr.wake_tab(t2));
+        assert_eq!(mgr.tab(t2).unwrap().lifecycle, TabLifecycleState::Background);
+
+        // Pin & unpin moves tab to front.
+        assert!(mgr.pin_tab(t2));
+        assert!(mgr.tab(t2).unwrap().pinned);
+        assert_eq!(mgr.tabs()[0].id, t2);
+        assert!(mgr.unpin_tab(t2));
+        assert!(!mgr.tab(t2).unwrap().pinned);
+
+        // Mute toggle.
+        assert_eq!(mgr.toggle_mute_tab(t1), Some(true));
+        assert!(mgr.tab(t1).unwrap().muted);
+        assert_eq!(mgr.toggle_mute_tab(t1), Some(false));
+        assert!(!mgr.tab(t1).unwrap().muted);
+
+        // Close t1 -> t2 becomes active.
+        let outcome = mgr.close_tab(t1).expect("close t1");
+        assert_eq!(outcome.new_active_tab_id, t2);
+        assert!(outcome.replacement_tab.is_none());
+        assert_eq!(mgr.tabs().len(), 1);
+
+        // Closing the last tab opens a fresh default tab so tab count never drops to 0.
+        let last_outcome = mgr.close_tab(t2).expect("close last tab");
+        assert!(last_outcome.replacement_tab.is_some());
+        assert_eq!(mgr.tabs().len(), 1);
+        assert_eq!(mgr.active_tab().nav.url, "about:blank");
+    }
+
+    #[test]
+    fn tab_groups_create_rename_color_collapse_move_ungroup_and_close() {
+        let mut mgr = TabManager::new(EngineKind::Servo, "https://a.example/");
+        let t1 = mgr.active_tab_id();
+        let t2 = mgr.new_tab(
+            ContainerId::default_container(),
+            EngineKind::Servo,
+            "https://b.example/",
+            false,
+        );
+        let t3 = mgr.new_tab(
+            ContainerId::default_container(),
+            EngineKind::Servo,
+            "https://c.example/",
+            false,
+        );
+        let t4_pinned = mgr.new_tab(
+            ContainerId::default_container(),
+            EngineKind::Servo,
+            "https://pinned.example/",
+            false,
+        );
+        assert!(mgr.pin_tab(t4_pinned));
+
+        // Pinned tabs are excluded from groups.
+        let gid = mgr
+            .create_group("Research", TabGroupColor::Blue, &[t1, t2, t4_pinned])
+            .expect("create group");
+        assert_eq!(mgr.group(gid).unwrap().tab_ids, vec![t1, t2]);
+        assert_eq!(mgr.tab(t1).unwrap().group_id, Some(gid));
+        assert_eq!(mgr.tab(t4_pinned).unwrap().group_id, None);
+
+        assert!(mgr.rename_group(gid, "  Deep Work  "));
+        assert_eq!(mgr.group(gid).unwrap().title, "Deep Work");
+        assert!(!mgr.rename_group(gid, ""));
+        assert!(!mgr.rename_group(gid, "   \t\n "));
+        assert_eq!(mgr.group(gid).unwrap().title, "Deep Work");
+
+        let blank_gid = mgr
+            .create_group("   ", TabGroupColor::Gray, &[t3])
+            .expect("create group with fallback title");
+        assert_eq!(mgr.group(blank_gid).unwrap().title, "Group");
+        let _ = mgr.ungroup_tab(t3);
+
+        assert!(mgr.set_group_color(gid, TabGroupColor::Teal));
+        assert_eq!(mgr.group(gid).unwrap().color, TabGroupColor::Teal);
+
+        assert_eq!(mgr.toggle_group_collapsed(gid), Some(true));
+        assert!(mgr.group(gid).unwrap().collapsed);
+        assert_eq!(mgr.toggle_group_collapsed(gid), Some(false));
+
+        // Move t3 into group, then ungroup t1.
+        assert!(mgr.move_tab_to_group(t3, gid));
+        assert_eq!(mgr.tab(t3).unwrap().group_id, Some(gid));
+        assert_eq!(mgr.group(gid).unwrap().tab_ids, vec![t1, t2, t3]);
+
+        assert_eq!(mgr.ungroup_tab(t1), Some(gid));
+        assert_eq!(mgr.tab(t1).unwrap().group_id, None);
+        assert_eq!(mgr.group(gid).unwrap().tab_ids, vec![t2, t3]);
+
+        // Pinning a grouped tab automatically ungroups it.
+        assert!(mgr.pin_tab(t2));
+        assert_eq!(mgr.tab(t2).unwrap().group_id, None);
+        assert_eq!(mgr.group(gid).unwrap().tab_ids, vec![t3]);
+
+        // Closing the group removes remaining member tab t3 and deletes the group.
+        let outcomes = mgr.close_group(gid);
+        assert_eq!(outcomes.len(), 1);
+        assert!(mgr.group(gid).is_none());
+        assert!(mgr.tab(t3).is_none());
+    }
+
+    #[test]
+    fn atomic_session_json_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!("rust-browser-tabs-{}", Uuid::new_v4()));
+        let session_path = tmp_dir.join("session.json");
+
+        let mut mgr = TabManager::new(EngineKind::Servo, "https://servo.org/");
+        let t1 = mgr.active_tab_id();
+        let t2 = mgr.new_tab(
+            ContainerId::new("banking"),
+            EngineKind::Servo,
+            "https://bank.example/",
+            true,
+        );
+        let t3 = mgr.new_tab(
+            ContainerId::default_container(),
+            EngineKind::Servo,
+            "https://docs.example/",
+            false,
+        );
+        let gid = mgr
+            .create_group("Finance", TabGroupColor::Green, &[t2, t3])
+            .expect("create group");
+        let _ = mgr.toggle_group_collapsed(gid);
+        let _ = mgr.set_muted_tab(t1, true);
+        let _ = mgr.park_tab(t3);
+
+        mgr.save_session(&session_path).expect("save_session");
+        assert!(session_path.is_file());
+
+        // Verify no leftover temp files remain in tmp_dir.
+        let entries: Vec<_> = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        let restored = TabManager::load_session(&session_path, EngineKind::Servo)
+            .expect("load_session");
+        assert_eq!(restored.tabs().len(), 3);
+        assert_eq!(restored.groups().len(), 1);
+        assert_eq!(restored.active_tab_id(), t2);
+        assert_eq!(restored.groups()[0].title, "Finance");
+        assert_eq!(restored.groups()[0].color, TabGroupColor::Green);
+        assert!(restored.groups()[0].collapsed);
+        assert!(restored.tab(t1).unwrap().muted);
+        assert_eq!(restored.tab(t3).unwrap().lifecycle, TabLifecycleState::Parked);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}
