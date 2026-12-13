@@ -1,6 +1,6 @@
 # Third-Party Notices & Attributions
 
-The Rust Browser main project (`agent-control`, `browser-core`, `browser-ipc`, `browser-shell`, `engine-host`, `ml-filter`, `plugin-forge`, `privacy-broker`, `credential-keepassxc`, and `servo-host`) is licensed under the **GNU Affero General Public License, Version 3 (`AGPL-3.0-only`)**. See [`LICENSE`](LICENSE) for the complete license text.
+The Rust Browser main project (`agent-control`, `browser-core`, `browser-ipc`, `browser-shell`, `engine-host`, `ml-filter`, `plugin-forge`, `userscript-engine`, `privacy-broker`, `credential-keepassxc`, and `servo-host`) is licensed under the **GNU Affero General Public License, Version 3 (`AGPL-3.0-only`)**. See [`LICENSE`](LICENSE) for the complete license text.
 
 This document attributes all third-party Rust crates across both the root Cargo workspace (`Cargo.toml`) and the isolated Servo engine package (`engines/servo-host/Cargo.toml`), as well as major upstream engines, bundled assets, and runtime media/filter components.
 
@@ -8,7 +8,7 @@ This document attributes all third-party Rust crates across both the root Cargo 
 
 ## 1. SPDX License Summary
 
-- **Root Workspace (`Cargo.toml`)**: 886 total resolved packages (40 unique SPDX expressions)
+- **Root Workspace (`Cargo.toml`)**: 887 total resolved packages (40 unique SPDX expressions)
 - **Isolated Servo Package (`engines/servo-host/Cargo.toml`)**: 964 total resolved packages (48 unique SPDX expressions)
 - **Deduplicated Third-Party Crate Versions**: 1325 packages
 
@@ -63,7 +63,7 @@ This document attributes all third-party Rust crates across both the root Cargo 
 | `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` | 0 | 1 | 1 |
 | `MIT OR Apache-2.0 OR MPL-2.0` | 0 | 1 | 1 |
 | `MPL-2.0 AND BSD-3-Clause` | 0 | 1 | 1 |
-| `AGPL-3.0-only` | 9 | 3 | 0 |
+| `AGPL-3.0-only` | 10 | 3 | 0 |
 
 ## 2. Major Upstream Engines & Frameworks
 

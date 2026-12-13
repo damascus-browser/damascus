@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Hardened Runtime entitlements for `Contents/MacOS/browser-shell` and
+  `Contents/Helpers/engine-host`.
+
+  Security invariant:
+  - NO `com.apple.security.cs.allow-jit`
+  - NO `com.apple.security.cs.allow-unsigned-executable-memory`
+  - NO `com.apple.security.cs.disable-library-validation`
+
+  The UI shell, privacy broker, credential bridge, and agent control plane never
+  execute untrusted JIT code; JIT entitlements are strictly isolated to
+  `Contents/Helpers/servo-host` (see `entitlements-servo-host.plist`).
+-->
+<dict/>
+</plist>

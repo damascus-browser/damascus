@@ -3,13 +3,45 @@
 use browser_core::{
     AutofillFillPayload, AutofillFormEvent, CompositingStats, ConsoleEntry, ContainerId,
     ContextMenuActionKind, ContextMenuPayload, CookieRecord, DevtoolsServerInfo, DomAxSnapshot,
-    DrmDetectionInfo, EngineKind, FindInPageQuery, FindInPageResult, FramePacingMetrics,
-    InputEvent, MediaCommand, NavigationState, NetworkEntry, NetworkInterceptRule,
-    PickedElementInfo, RenderedFrameMeta, ResolvedTheme, StorageSnapshot, TabId, TabMediaState,
-    ViewportSize, WaitSettledOptions, WebAuthnCeremonyRequest, WebAuthnCeremonyResponse,
+    DrmDetectionInfo, EngineKind, FindInPageQuery, FindInPageResult, FingerprintLevel,
+    FramePacingMetrics, InputEvent, MediaCommand, NavigationState, NetworkEntry,
+    NetworkInterceptRule, PickedElementInfo, RenderedFrameMeta, ResolvedTheme, StorageSnapshot,
+    TabId, TabMediaState, ViewportSize, WaitSettledOptions, WebAuthnCeremonyRequest,
+    WebAuthnCeremonyResponse,
 };
 pub use browser_core::ElementAction;
 use serde::{Deserialize, Serialize};
+
+/// Per-tab controllable fingerprint resistance configuration payload sent via
+/// [`ShellToEngine::SetFingerprintConfig`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FingerprintConfig {
+    pub tab_id: TabId,
+    pub level: FingerprintLevel,
+    pub farbling_seed: u64,
+    /// Optional pre-built JS defense preamble (`None` at Level 0 for zero overhead).
+    #[serde(default)]
+    pub script_js: Option<String>,
+}
+
+/// Serialized userscript payload prepared for Stage 4B `ShellToEngine::SetUserscripts`
+/// isolated-world injection wiring.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserscriptPayload {
+    pub script_id: String,
+    pub name: String,
+    pub run_at: String,
+    pub inject_into: String,
+    pub no_frames: bool,
+    pub source_js: String,
+}
+
+/// Per-tab batch of matched userscripts for isolated-world execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserscriptsBundle {
+    pub tab_id: TabId,
+    pub scripts: Vec<UserscriptPayload>,
+}
 
 /// Control commands sent from `browser-shell` to an out-of-process renderer daemon.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -164,6 +196,10 @@ pub enum ShellToEngine {
     EnableDevtools { enabled: bool },
     /// Activates or deactivates AccessKit accessibility updates on a tab.
     SetAccessibilityActive { tab_id: TabId, active: bool },
+    /// Applies per-tab controllable fingerprint resistance (`0`–`4`) and farbling seed.
+    SetFingerprintConfig(FingerprintConfig),
+    /// Installs or updates matched isolated-world userscripts for a tab.
+    SetUserscripts(UserscriptsBundle),
     /// Requests graceful shutdown of the renderer process.
     Shutdown,
 }
@@ -558,5 +594,45 @@ mod tests {
             let received = e2s_rx.recv().unwrap();
             assert!(!matches!(received, EngineToShell::ShutdownAck));
         }
+
+        // Verify Pass 4 FingerprintConfig & UserscriptsBundle IPC payload roundtrip
+        let (fp_tx, fp_rx) = ipc::channel::<FingerprintConfig>().unwrap();
+        let fp_cfg = FingerprintConfig {
+            tab_id,
+            level: FingerprintLevel::Level2BalancedFarbling,
+            farbling_seed: 0x0123_4567_89ab_cdef,
+            script_js: Some("/* fp */".to_owned()),
+        };
+        fp_tx.send(fp_cfg.clone()).unwrap();
+        assert_eq!(fp_rx.recv().unwrap(), fp_cfg);
+
+        let (us_tx, us_rx) = ipc::channel::<UserscriptsBundle>().unwrap();
+        let bundle = UserscriptsBundle {
+            tab_id,
+            scripts: vec![UserscriptPayload {
+                script_id: "example-dark".to_owned(),
+                name: "Example Dark".to_owned(),
+                run_at: "document-start".to_owned(),
+                inject_into: "content".to_owned(),
+                no_frames: true,
+                source_js: "console.log('ok');".to_owned(),
+            }],
+        };
+        us_tx.send(bundle.clone()).unwrap();
+        assert_eq!(us_rx.recv().unwrap(), bundle);
+
+        // Verify new ShellToEngine variants roundtrip cleanly
+        s2e_tx
+            .send(ShellToEngine::SetFingerprintConfig(fp_cfg))
+            .unwrap();
+        s2e_tx.send(ShellToEngine::SetUserscripts(bundle)).unwrap();
+        assert!(matches!(
+            s2e_rx.recv().unwrap(),
+            ShellToEngine::SetFingerprintConfig(_)
+        ));
+        assert!(matches!(
+            s2e_rx.recv().unwrap(),
+            ShellToEngine::SetUserscripts(_)
+        ));
     }
 }

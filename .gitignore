@@ -1,6 +1,7 @@
 /target/
 **/target/
 engines/servo-host/target/
+/dist/
 /.direnv/
 /result
 /result-*

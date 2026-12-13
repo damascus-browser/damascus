@@ -25,7 +25,9 @@ pub use media::{
     DrmDetectionInfo, DrmHandoffTarget, DrmTrigger, MediaCommand, MediaPlaybackState, TabMediaState,
 };
 pub use privacy::{
-    PrivacyDecisionKind, PrivacyFilterEvent, PrivacyStatsSnapshot, ResourceKind,
+    FingerprintLevel, FingerprintPolicy, PrivacyDecisionKind, PrivacyFilterEvent,
+    PrivacyStatsSnapshot, ResourceKind, derive_farbling_seed, extract_etld_plus_one,
+    generate_session_farbling_secret, normalize_domain_host,
 };
 pub use tab::{
     SessionSnapshot, TabGroup, TabGroupColor, TabGroupId, TabLifecycleState, TabRecord,

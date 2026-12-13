@@ -15,6 +15,7 @@ mod omnibox;
 mod storage;
 mod tabs;
 mod theme;
+mod userscript_ui;
 mod viewport_view;
 
 use agent_control::{
@@ -36,14 +37,14 @@ use browser_core::{
     CompositingPath, CompositingStats, ContainerId, ContainerProfile, ContextMenuActionKind,
     ContextMenuPayload, DevtoolsPanelKind, DomainPolicy, DownloadState, DrmDetectionInfo,
     DrmHandoffTarget, DrmTrigger, ElementAction, ElementActionResult, EngineKind, FindInPageQuery,
-    FindInPageResult, InputEvent, MediaCommand, MediaPlaybackState, Modifiers,
+    FindInPageResult, FingerprintLevel, InputEvent, MediaCommand, MediaPlaybackState, Modifiers,
     MouseButton as CoreMouseButton, NavOp, PrivacyEventSink, PrivacyFilterEvent, PrivacyOp,
     ResolvedTheme, ScreenshotOutput, SetOfMarkLabel, SettledResult, SinkDecision, TabGroupColor,
     TabGroupId, TabId, TabLifecycleState, TabOp, TabRecord, ThemeMode, TrustedFillSummary,
     ViewportSize, WebAuthnCeremonyRequest, WebAuthnCeremonyResponse, WebAuthnKind,
     normalize_address_input,
 };
-use browser_ipc::{EngineToShell, ShellToEngine};
+use browser_ipc::{EngineToShell, FingerprintConfig, ShellToEngine, UserscriptsBundle};
 use bus_host::{AgentShellUiState, GpuiShellBridge, PendingShellRpcs, ShellCommandEnvelope};
 use credential_keepassxc::{
     CredentialProvider as _, KeePassXcClient, LoginSummary, PasskeyCreateRequest,
@@ -105,6 +106,7 @@ actions!(
         ToggleContainerPicker,
         ToggleDevTools,
         ToggleForgePanel,
+        ToggleUserscriptsPanel,
         OpenHtmlFile,
         SaveSessionFile,
         LoadSessionFile,
@@ -280,8 +282,9 @@ struct BrowserWindow {
     rdp_client: Arc<Mutex<Option<RdpClient>>>,
     devtools_async_tx: mpsc::Sender<DevtoolsAsyncResult>,
     devtools_async_rx: Receiver<DevtoolsAsyncResult>,
-    // Pass 3: Trusted Plugin Forge & Layered System-1 ML UI
+    // Pass 3/4: Trusted Plugin Forge, Native Userscripts & Layered System-1 ML UI
     forge_ui: forge_ui::ForgePanelState,
+    userscript_ui: userscript_ui::UserscriptPanelState,
     ml_ui: ml_ui::MlUiState,
     // M4 Performance & Telemetry
     last_fps_notify_at: Instant,
@@ -958,9 +961,11 @@ impl BrowserWindow {
         nav_started_at.insert(initial_tab, launch_started);
 
         let forge_ui = forge_ui::ForgePanelState::new(profile_dir.clone(), cli.safe_mode);
+        let userscript_ui =
+            userscript_ui::UserscriptPanelState::new(profile_dir.clone(), cli.safe_mode);
         let ml_ui = ml_ui::MlUiState::new(profile_dir.clone());
         let status_note = if cli.safe_mode {
-            format!("{status_note} • Safe Mode (plugins disabled)")
+            format!("{status_note} • Safe Mode (plugins & userscripts disabled)")
         } else {
             status_note
         };
@@ -1046,6 +1051,7 @@ impl BrowserWindow {
             devtools_async_tx,
             devtools_async_rx,
             forge_ui,
+            userscript_ui,
             ml_ui,
             last_fps_notify_at: Instant::now(),
             last_idle_park_check: Instant::now(),
@@ -2502,7 +2508,18 @@ impl BrowserWindow {
         self.omnibox.update(cx, |input, cx| {
             input.sync_url(&effective_url, true, window, cx);
         });
+        self.sync_active_tab_fingerprint_config();
+        let matched_userscripts = self.userscript_ui.matched_payloads_for_url(&effective_url);
         if let Some(sup) = &self.supervisor {
+            if !matched_userscripts.is_empty() {
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::SetUserscripts(UserscriptsBundle {
+                        tab_id,
+                        scripts: matched_userscripts,
+                    }),
+                );
+            }
             if self.mute_all_audio {
                 sup.set_muted(tab_id, true);
             }
@@ -2534,7 +2551,18 @@ impl BrowserWindow {
         if self.mute_all_audio {
             self.tabs.set_muted_tab(tab_id, true);
         }
+        self.sync_active_tab_fingerprint_config();
+        let matched_userscripts = self.userscript_ui.matched_payloads_for_url(&effective_url);
         if let Some(sup) = &self.supervisor {
+            if !matched_userscripts.is_empty() {
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::SetUserscripts(UserscriptsBundle {
+                        tab_id,
+                        scripts: matched_userscripts,
+                    }),
+                );
+            }
             if self.mute_all_audio {
                 sup.set_muted(tab_id, true);
             }
@@ -2859,6 +2887,93 @@ impl BrowserWindow {
             }
         }
         cx.notify();
+    }
+
+    fn set_global_fingerprint_level(&mut self, level: FingerprintLevel, cx: &mut Context<Self>) {
+        if let Some(broker_arc) = self.privacy_broker().cloned() {
+            let mut guard = broker_arc
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.set_fingerprint_level(level);
+        }
+        self.status_note = format!("Fingerprint Resistance (global): {}", level.label());
+        self.sync_active_tab_fingerprint_config();
+        cx.notify();
+    }
+
+    fn toggle_site_fingerprint_override(&mut self, host: &str, cx: &mut Context<Self>) {
+        if host.is_empty() {
+            return;
+        }
+        let status = if let Some(broker_arc) = self.privacy_broker().cloned() {
+            let mut guard = broker_arc
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.policy().fingerprint.domain_override_match(host).is_some() {
+                guard.clear_fingerprint_domain_override(host);
+                format!("Cleared per-site Fingerprint override for {host}")
+            } else {
+                let current = guard.effective_fingerprint_level(host);
+                let next = if current == FingerprintLevel::Level0Off {
+                    FingerprintLevel::Level2BalancedFarbling
+                } else {
+                    FingerprintLevel::Level0Off
+                };
+                guard.set_fingerprint_domain_override(host, next);
+                format!("Fingerprint override for {host}: {}", next.label())
+            }
+        } else {
+            return;
+        };
+        self.status_note = status;
+        self.sync_active_tab_fingerprint_config();
+        cx.notify();
+    }
+
+    fn sync_active_tab_fingerprint_config(&self) {
+        let active = self.tabs.active_tab();
+        let tab_id = active.id;
+        let container_id = active.container_id.clone();
+        let site_host = Url::parse(&active.nav.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        let Some(broker_arc) = self.privacy_broker() else {
+            return;
+        };
+        let (level, farbling_seed, script_js) = {
+            let guard = broker_arc
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let level = guard.effective_fingerprint_level(&site_host);
+            let seed = guard.farbling_seed_for_context(&container_id, &site_host);
+            let js = guard.fingerprint_js_for_context(&container_id, &site_host);
+            (level, seed, js)
+        };
+        if let Some(sup) = &self.supervisor {
+            sup.send_to_tab(
+                tab_id,
+                ShellToEngine::SetFingerprintConfig(FingerprintConfig {
+                    tab_id,
+                    level,
+                    farbling_seed,
+                    script_js,
+                }),
+            );
+        }
+    }
+
+    fn sync_active_tab_userscripts(&mut self) {
+        let active = self.tabs.active_tab();
+        let tab_id = active.id;
+        let url = active.nav.url.clone();
+        let scripts = self.userscript_ui.matched_payloads_for_url(&url);
+        if let Some(sup) = &self.supervisor {
+            sup.send_to_tab(
+                tab_id,
+                ShellToEngine::SetUserscripts(UserscriptsBundle { tab_id, scripts }),
+            );
+        }
     }
 
     fn set_ml_power_mode(&mut self, mode: ml_filter::PowerMode, cx: &mut Context<Self>) {
@@ -3345,7 +3460,18 @@ impl BrowserWindow {
         if self.mute_all_audio {
             self.tabs.set_muted_tab(tab_id, true);
         }
+        self.sync_active_tab_fingerprint_config();
+        let matched_userscripts = self.userscript_ui.matched_payloads_for_url(&effective_url);
         if let Some(sup) = &self.supervisor {
+            if !matched_userscripts.is_empty() {
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::SetUserscripts(UserscriptsBundle {
+                        tab_id,
+                        scripts: matched_userscripts,
+                    }),
+                );
+            }
             if self.mute_all_audio {
                 sup.set_muted(tab_id, true);
             }
@@ -5178,11 +5304,13 @@ impl Render for BrowserWindow {
                     || this.find_bar_open
                     || this.autofill_popover.open
                     || this.forge_ui.open
+                    || this.userscript_ui.open
                     || this.devtools_drawer.picker_active;
                 if had_overlay {
                     this.close_transient_popovers();
                     this.autofill_popover.close();
                     this.forge_ui.open = false;
+                    this.userscript_ui.open = false;
                     if this.devtools_drawer.picker_active {
                         this.devtools_drawer.picker_active = false;
                         this.devtools_drawer.locked_element = None;
@@ -5213,7 +5341,14 @@ impl Render for BrowserWindow {
             }))
             .on_action(cx.listener(|this, _: &ToggleForgePanel, _w, cx| {
                 this.close_transient_popovers();
+                this.userscript_ui.open = false;
                 this.forge_ui.toggle();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleUserscriptsPanel, _w, cx| {
+                this.close_transient_popovers();
+                this.forge_ui.open = false;
+                this.userscript_ui.toggle();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
@@ -6291,6 +6426,18 @@ impl Render for BrowserWindow {
                 active_host.clone()
             };
             let host_for_override = active_host.clone();
+            let host_for_fp_override = active_host.clone();
+            let (fp_level, has_fp_site_override) = self
+                .privacy_broker()
+                .map(|b| {
+                    let g = b.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (
+                        g.effective_fingerprint_level(&active_host),
+                        !active_host.is_empty()
+                            && g.policy().fingerprint.domain_override_match(&active_host).is_some(),
+                    )
+                })
+                .unwrap_or((FingerprintLevel::Level2BalancedFarbling, false));
 
             let mut popover = div()
                 .id("privacy-shield-popover")
@@ -6378,6 +6525,99 @@ impl Render for BrowserWindow {
                         } else {
                             "Toggle 1-click per-site Shield override"
                         }),
+                )
+                .child(
+                    div()
+                        .id("fingerprint-level-controls")
+                        .p(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(p.overlay_bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_primary)
+                                        .child("Fingerprint Resistance (0–4)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(fp_level.label()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children([
+                                    (FingerprintLevel::Level0Off, "0"),
+                                    (FingerprintLevel::Level1Passive, "1"),
+                                    (FingerprintLevel::Level2BalancedFarbling, "2"),
+                                    (FingerprintLevel::Level3StrictRfp, "3"),
+                                    (FingerprintLevel::Level4MaxLockdown, "4"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, (lvl, lbl))| {
+                                    let is_sel = fp_level == lvl;
+                                    div()
+                                        .id(("fp-level", idx))
+                                        .flex_1()
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .bg(if is_sel { p.accent_soft } else { p.pill_bg })
+                                        .border_1()
+                                        .border_color(if is_sel { p.accent } else { p.border })
+                                        .flex()
+                                        .justify_center()
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_global_fingerprint_level(lvl, cx);
+                                            }),
+                                        )
+                                        .child(lbl)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("fp-site-override-btn")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(p.pill_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_site_fingerprint_override(
+                                            &host_for_fp_override,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(if has_fp_site_override {
+                                    "Clear per-site Fingerprint override"
+                                } else {
+                                    "Toggle per-site Fingerprint override (0: Off)"
+                                }),
+                        ),
                 )
                 .child(
                     div()
@@ -6480,7 +6720,56 @@ impl Render for BrowserWindow {
                 cx.listener(|this, _, _, cx| {
                     let next = !this.forge_ui.safe_mode;
                     this.forge_ui.set_safe_mode(next);
+                    this.userscript_ui.set_safe_mode(next);
+                    this.sync_active_tab_userscripts();
                     this.status_note = this.forge_ui.status_message.clone();
+                    cx.notify();
+                }),
+            ));
+        }
+
+        // 5c. Trusted Native Userscripts & .user.js Capability Diff Overlay (Cmd+Shift+P -> Userscripts)
+        if self.userscript_ui.open {
+            let active_origin = Url::parse(&active_tab.nav.url)
+                .ok()
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_else(|| "https://example.org".to_owned());
+            root = root.child(userscript_ui::render_userscript_overlay(
+                &self.userscript_ui,
+                p,
+                top_chrome_offset,
+                cx.listener(|this, _, _, cx| {
+                    this.userscript_ui.open = false;
+                    cx.notify();
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    if let Err(err) = this.userscript_ui.preview_sample_for_origin(&active_origin) {
+                        this.userscript_ui.status_message = format!("Preview rejected: {err}");
+                    }
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    match this.userscript_ui.approve_pending_install() {
+                        Ok(msg) => {
+                            this.status_note = msg;
+                            this.sync_active_tab_userscripts();
+                        }
+                        Err(err) => {
+                            this.userscript_ui.status_message = format!("Install blocked: {err}");
+                        }
+                    }
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.userscript_ui.reject_pending_install();
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    let next = !this.userscript_ui.safe_mode;
+                    this.userscript_ui.set_safe_mode(next);
+                    this.forge_ui.set_safe_mode(next);
+                    this.sync_active_tab_userscripts();
+                    this.status_note = this.userscript_ui.status_message.clone();
                     cx.notify();
                 }),
             ));
@@ -6608,7 +6897,23 @@ impl Render for BrowserWindow {
                     p.pill_bg,
                     cx.listener(|this, _, _, cx| {
                         this.command_palette_open = false;
+                        this.userscript_ui.open = false;
                         this.forge_ui.toggle();
+                        cx.notify();
+                    }),
+                ))
+                .child(palette_action_row(
+                    "palette-userscripts",
+                    if self.userscript_ui.safe_mode {
+                        "Userscripts: Open Native Tampermonkey / Greasemonkey [SAFE MODE]"
+                    } else {
+                        "Userscripts: Open Native Tampermonkey / Greasemonkey & .user.js Diff"
+                    },
+                    p.pill_bg,
+                    cx.listener(|this, _, _, cx| {
+                        this.command_palette_open = false;
+                        this.forge_ui.open = false;
+                        this.userscript_ui.toggle();
                         cx.notify();
                     }),
                 ))
@@ -7682,6 +7987,7 @@ fn install_native_menus(cx: &mut App) {
                 MenuItem::action("Toggle Dark / Light Theme", ToggleTheme),
                 MenuItem::action("Toggle DevTools", ToggleDevTools),
                 MenuItem::action("Forge Plugin…", ToggleForgePanel),
+                MenuItem::action("Userscripts…", ToggleUserscriptsPanel),
                 MenuItem::action("Command Palette", ToggleCommandPalette),
             ],
             disabled: false,

@@ -15,7 +15,9 @@ use anyhow::{Context, Result};
 use ipc_channel::ipc::{self, IpcOneShotServer, IpcReceiver, IpcSender};
 use serde::{Deserialize, Serialize};
 
-pub use messages::{EngineToShell, ShellToEngine};
+pub use messages::{
+    EngineToShell, FingerprintConfig, ShellToEngine, UserscriptPayload, UserscriptsBundle,
+};
 pub use privacy_channel::{
     PrivacyBrokerClient, PrivacyControlServer, PrivacyRequest, PrivacyResponse,
 };

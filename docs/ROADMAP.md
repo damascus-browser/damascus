@@ -41,7 +41,9 @@ Target horizon for a 1–2 engineer team: incremental, benchmark-gated passes bu
 
 ---
 
-## Pass 3 (In Progress) — Standards Completeness Audit, Performance Gap Closure, Plugin Forge & Layered System-1 ML
+## Completed: Pass 3 — Standards Completeness Audit, Performance Gap Closure, Plugin Forge & Layered System-1 ML
+
+**Status:** **Completed & Verified** (`79f15fd`; **189/189 workspace tests + 41/41 `servo-host` tests PASS**, **0 Clippy warnings**, `scripts/check_licenses.py` PASS across 10 first-party `AGPL-3.0-only` crates).
 
 **Goal:** Quantify Servo's real web-standards completeness gap honestly against Safari, Firefox, and Chrome; close the remaining Pass 2 benchmark gaps; and ship the differentiating **Ephemeral Wasmtime/QuickJS Plugin Forge**, **Native Tampermonkey/Greasemonkey Userscript Engine**, and **Layered System-1 ML** subsystems.
 
@@ -69,31 +71,52 @@ Target horizon for a 1–2 engineer team: incremental, benchmark-gated passes bu
 
 ---
 
-## Pass 4 — Web Platform Standards Superset Execution, Controllable Fingerprint Resistance (0–4), Full Privacy Polish & Compatibility Handoff
+## Completed: Pass 4 — Web Standards Wave 1 (`66.2% → 76.4%`), Native Userscripts, Fingerprint Resistance (`0–4`) & macOS `.app` Bundler
 
-### Track A — Web Platform Standards Superset Tracker (`Chrome ∪ Firefox ∪ Safari`)
-Systematically close gaps from [docs/COMPATIBILITY_GAP.md](COMPATIBILITY_GAP.md) via `[patch.crates-io]` / `patches/servo/` and upstream `servo/servo` PRs (gated on `scripts/compat_audit.py` + WPT / Interop 2026):
-- [ ] **Wave 1 — Bucket 1 Trivial / Config P0 (4 probes, `<1 day` each):** Enable Servo `MediaSource` (MSE) + WebGPU (`navigator.gpu` surface, hardware adapter, WGSL compute readback) → lifts conformance from **66.2% → 68.8%**.
-- [ ] **Wave 2 — Bucket 2 Small Clean Rust Patches (4 P0 + 10 P1 + 2 2-of-3 probes, `1–5 days` each):** `:has()` selector, HTML5 `canPlayType` codec reporting, inline SVG `getBBox()`, WebSocket echo parity, `HTMLImageElement.loading`, `Element.checkVisibility()`, `@property` (`CSS.registerProperty`), `CookieStore`, Canvas `conicGradient` + `ctx.filter`, WebGL extensions, `navigator.permissions`, `requestIdleCallback` / `scheduler`, `@starting-style`, SVG SMIL → lifts conformance to **~79%**.
-- [ ] **Wave 3 — Bucket 3 Medium Subsystem Patches (9 P0 + 7 P1 probes, `2–6 weeks` each):** Container Queries + `cqw`/`cqh` units, CSS Subgrid, Web Animations API (`element.animate`), COOP/COEP Cross-Origin Isolation + `SharedArrayBuffer` + `Atomics` + WASM Threads, Async Clipboard API, WebAuthn (`PublicKeyCredential`) bridged to `credential-keepassxc::WebAuthnRouter`, `navigator.storage.estimate()` + OPFS, `AudioWorkletNode`, Picture-in-Picture, SVG filters → lifts conformance to **~89%**.
-- [ ] **Wave 4 — Upstream Multi-Quarter Epics & Single-Incumbent Superset (Bucket 4 + Interop 2026):** Track & contribute upstream to `servo/servo` for Service Workers + Cache API, WebRTC (`RTCPeerConnection` / `DataChannel` / `mediaDevices`), WebCodecs, `MediaRecorder`, WebTransport (HTTP/3 QUIC), CSS Anchor Positioning, `@scope`, View Transitions, Scroll-Driven Animations, and Navigation API (`window.navigation`) — aiming for **>98% union parity across Chrome, Firefox, and Safari**.
+**Status:** **Completed & Verified** (11 first-party `AGPL-3.0-only` crates, 0 Clippy warnings, strictly muted E2E & standards conformance verified).
 
-### Track B — Controllable Fingerprint Resistance (`0`–`4`), Privacy Broker Polish & Secondary Vaults
-- **Controllable Fingerprint Resistance (Levels `0`–`4`, global default + per-domain Shield override):**
-  - `0: Off` · `1: Passive Hygiene` · `2: Balanced Farbling [Default]` · `3: Strict RFP Uniformity` · `4: Max Tor-Class Lockdown`.
-- **Full Privacy Stack:** Complete `adblock-rust` (EasyList, EasyPrivacy, uBO filters, Annoyances, trusted scriptlets) + `lol-html` streaming HTML filtering + **LocalCDN** (100+ SRI-verified libs) + EFF pre-trained seed/yellowlist & click-to-activate embed placeholders + memory-mapped HaGeZi FST (`<20 ms` cold start) + custom list subscriptions.
-- **Native Userscript Engine Polish:** Full Servo isolated-world `@run-at` hooks, `unsafeWindow` membrane, `@connect`-gated `GM_xmlhttpRequest` through `privacy-broker`, and `.user.js` auto-update diffs.
-- **Secondary Open-Source `CredentialProvider` Backends:** Direct pure-Rust **KDBX4** (`keepass`/`kdbx-core` + `KPEX_PASSKEY_*`), **Bitwarden / Vaultwarden** (`/api/sync` + `fido2Credentials`), and Unix **`pass`/`passage`**.
-- **Polished Per-Domain Compatibility & DRM Handoff:** EME + WebRTC/Service-Worker detector + editable domain rules → Safari Web App on macOS (4K FairPlay) / system Firefox or Chromium `--app` on Linux.
+### What Shipped
+- **Web Standards Wave 1 (`66.2% → 76.4%`, +16 probes / +10 P0s closed, `23 → 13` P0s remaining — see [docs/COMPATIBILITY_GAP.md](COMPATIBILITY_GAP.md)):**
+  - `patches/servo/servo-net/` (`MPL-2.0`, `[patch.crates-io]`) + `crates/privacy-broker/src/proxy.rs`: RFC 6455 WebSocket `Upgrade: websocket` / `101 Switching Protocols` proxy tunnel & Servo `CONNECT` proxy routing inside macOS Seatbelt sandbox (`net.websocket_echo` PASS).
+  - `engines/servo-host/`: Enabled WebGPU (`navigator.gpu` + Metal adapter + WGSL compute readback), GStreamer codec auto-discovery (`h264`/`vp9`/`av1`/`opus` all `probably`), native Stylo `:has()` & `@scope`, `Async Clipboard`, `Permissions`, `StorageManager`, `ServiceWorker`, `PublicKeyCredential` (`WebAuthnRouter`), `Element.checkVisibility`, `HTMLImageElement.loading`, `requestIdleCallback`, and inline SVG `getBBox`.
+  - **Perf Wins ([docs/BENCHMARKS.md](BENCHMARKS.md)):** Warm Load cut **-30.6%** (`8.56 ms → 5.94 ms`, now beating Chrome `6.5 ms` by **+8.6%** and Firefox `12.0 ms` by **+50.5%**), Speedometer improved **+5.6%** (`36,107 → 38,119`, peak `41,047`), Startup held at **`319.5 ms`**, `0` dropped frames / `0` CPU readbacks.
+- **Native Tampermonkey / Greasemonkey Userscript Engine (`crates/userscript-engine` + `browser-shell/src/userscript_ui.rs`):**
+  - Complete `==UserScript==` metadata parser, compiled `@match`/`@include`/`@exclude`/`@noframes` URL matcher, `rusqlite` WAL KV store with sync `document-start` snapshot export + SHA-256/SRI-verified `@require`/`@resource` cache, SSRF-hardened `@connect`-gated `GM_xmlhttpRequest` & `GM_*`/`GM.*` bridge, CSP-immune isolated world bundle + structured-clone `unsafeWindow`, `.user.js` Capability Diff overlay (`Cmd+Shift+P → Userscripts`), and `--safe-mode` bypass.
+- **Controllable Fingerprint Resistance (`Levels 0–4`, global default + per-domain override):**
+  - `FingerprintLevel` (`0: Off`, `1: Passive Hygiene`, `2: Balanced Farbling [Default]`, `3: Strict RFP Uniformity`, `4: Max Tor-Class Lockdown`) + `FingerprintPolicy` + HMAC-SHA256 per-session/container/`eTLD+1` `derive_farbling_seed` (`browser-core`), `FingerprintDefense` request-header sanitizer + `fp_scripts` blocker + standards-safe JS defense preamble (`privacy-broker`), `ShellToEngine::SetFingerprintConfig` (`browser-ipc` / `servo-host`), and Privacy Shield `0–4` global/per-site selector (`browser-shell`).
+- **macOS `.app` Bundler & Developer ID Signer (`packaging/macos/` + `scripts/bundle_macos.sh`):**
+  - Role-split Hardened Runtime entitlements (`browser-shell` strictly JIT-free; `Contents/Helpers/servo-host` scoped JIT), `Info.plist`, inside-out Developer ID `codesign --options runtime --timestamp`, `--bundle-dylibs` relocation, optional `notarytool` + `stapler` notarization, and `--dry-run`.
 
-### Track C — Daily-Driver Browser Feature Checklist (Chrome / Firefox / Safari / Arc-Zen Essentials)
+### Web Platform Standards Superset Tracker (`Chrome ∪ Firefox ∪ Safari`)
+Systematically closing gaps from [docs/COMPATIBILITY_GAP.md](COMPATIBILITY_GAP.md) via `[patch.crates-io]` / `patches/servo/` and upstream `servo/servo` PRs:
+- [x] **Wave 1 — Initial P0/P1 Wins (16 probes closed: 10 P0 + 5 P1 + 1 P2 → `66.2% → 76.4%`):** WebGPU (`surface`/`adapter`/`compute_readback`), HTML5 codecs (`h264`/`vp9`/`av1`/`opus`), sandboxed WebSocket proxy echo, `:has()`, `@scope`, inline SVG `getBBox()`, Async Clipboard, `PublicKeyCredential`, `ServiceWorker`, `Permissions`, `StorageManager`, `Element.checkVisibility()`, `HTMLImageElement.loading`, `requestIdleCallback`.
+- [ ] **Wave 2 — Remaining Bucket 2 Small Clean Rust Patches:** `@property` (`CSS.registerProperty`), `CookieStore`, Canvas `conicGradient` + `ctx.filter`, WebGL extensions, `@starting-style`, SVG SMIL, `document.all` Annex B falsiness, plus Speedometer SpiderMonkey/Stylo flamegraph optimization.
+- [ ] **Wave 3 — Remaining Bucket 3 Medium Subsystem Patches (9 P0 + 7 P1 probes):** Container Queries + `cqw`/`cqh` units, CSS Subgrid, Web Animations API (`element.animate`), COOP/COEP Cross-Origin Isolation + `SharedArrayBuffer` + `Atomics` + WASM Threads, OPFS, `AudioWorkletNode`, Picture-in-Picture, SVG filters → lifts conformance to **~89%**.
+- [ ] **Wave 4 — Upstream Multi-Quarter Epics & Single-Incumbent Superset (Bucket 4 + Interop 2026):** `MediaSource` (MSE), `Cache API` (`c.put`), WebRTC (`libnice`/`webrtcbin` + `mediaDevices`), WebCodecs, `MediaRecorder`, WebTransport (HTTP/3 QUIC), CSS Anchor Positioning, View Transitions, Scroll-Driven Animations, and Navigation API (`window.navigation`) — aiming for **>98% union parity across Chrome, Firefox, and Safari**.
+
+### Daily-Driver Browser Feature Checklist (Chrome / Firefox / Safari / Arc-Zen Essentials)
 - [x] Tab Groups, Container Tabs, Bookmarks Bar, Zoom, Find-in-Page, Downloads Popover, Omnibox Frecency, Context Menu, Auto Dark/Light OS Theme, Idle Tab Parking, Command Palette (`Cmd+Shift+P`)
 - [ ] Vertical & Horizontal Tabs toggle, Pinned Tabs, Split View, Workspaces/Profiles, Tab Search, Undo Close Tab (`Cmd+Shift+T`), Private Windows, HTTPS-Only Mode, Reader Mode, Picture-in-Picture, Full-Page Screenshots, Print / Save-to-PDF, Per-Site Permissions UI, Optional E2E Sync
-- [x] Native Differentiators: Full MCP/BiDi (`agent-control`), KeePassXC + Passkeys (`credential-keepassxc`), Split-Plane DevTools, Plugin Forge (`plugin-forge`), Layered System-1 ML (`ml-filter`) — expanding with Controllable Fingerprint Resistance (`0`–`4`) and Native Tampermonkey/Greasemonkey Userscripts.
+- [x] Native Differentiators: Full MCP/BiDi (`agent-control`), KeePassXC + Passkeys (`credential-keepassxc`), Split-Plane DevTools, Plugin Forge (`plugin-forge`), Layered System-1 ML (`ml-filter`), **Controllable Fingerprint Resistance (`0`–`4`)**, and **Native Tampermonkey/Greasemonkey Userscripts (`userscript-engine`)**.
 
 ---
 
-## Pass 5 / Deferred — Linux Wayland Parity, v2 Linux Widevine & Web3 Wallets
+## Pass 5 (Next Milestone) — Full UX, HIG, Accessibility & Platform-Standards Review + Privacy/Vault Polish
+
+### Track A — Full UX, Apple HIG, Accessibility & Platform-Standards Review
+- Comprehensive end-to-end visual, interaction, keyboard-navigation, and platform-convention audit across macOS (`Apple Human Interface Guidelines`) and Linux desktop portals:
+  - **Chrome Ergonomics & HIG Alignment:** Native spacing, typography hierarchy, focus rings, vibrancy/translucency legibility across Light & Dark themes, traffic-light alignment, native `NSMenu` accelerator consistency, empty states, and crisp error/status copy.
+  - **Accessibility (WCAG / VoiceOver / AT-SPI):** Full AccessKit semantic tree audit for browser chrome (tabs, omnibox, shield/forge/userscript popovers, DevTools, autofill), keyboard-only tab order, high-contrast / reduced-motion respect, and screen-reader announcements.
+  - **Daily-Driver Polish:** Vertical/Horizontal tab strip toggle, Undo Close Tab (`Cmd+Shift+T`), Tab Search, Split View, Reader Mode, Print / Save-to-PDF, Per-Site Permissions UI, and polished Per-Domain Compatibility & DRM Handoff.
+
+### Track B — Secondary Open-Source Vaults, Full Privacy List Sync & Standards Wave 2
+- **Secondary Open-Source `CredentialProvider` Backends:** Direct pure-Rust **KDBX4** (`keepass`/`kdbx-core` + `KPEX_PASSKEY_*`), **Bitwarden / Vaultwarden** (`/api/sync` + `fido2Credentials`), and Unix **`pass`/`passage`**.
+- **Full Privacy Broker Polish:** Complete `adblock-rust` + `lol-html` streaming HTML filtering + **LocalCDN** (100+ SRI-verified libs) + click-to-activate embed placeholders + memory-mapped HaGeZi FST (`<20 ms` cold start) + custom list subscriptions.
+- **Standards Wave 2 & Speedometer Flamegraph Profiling:** Close remaining Bucket 2 probes and profile Servo's SpiderMonkey DOM binding / Stylo `offsetHeight` flush hot path to close the remaining Speedometer gap.
+
+---
+
+## Pass 6 / Deferred — Linux Wayland Parity, v2 Linux Widevine & Web3 Wallets
 
 - **Linux Wayland Zero-Copy Compositing & Sandboxing (Milestone 0 Spike 2 & Linux Spike 3):**
   - Export `DMA-BUF` FD + DRM format modifiers + `sync_file` fence over `SCM_RIGHTS` into GPUI's `wgpu` renderer via `wgpu-hal` Vulkan (`VK_KHR_external_memory_fd` + `VK_EXT_image_drm_format_modifier`, Path A) with `wl_subsurface` + `xdg_popup` fallback (Path B), verified at 1.25x/1.5x fractional HiDPI.

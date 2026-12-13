@@ -506,7 +506,10 @@ pub fn build_webauthn_hook_script(webauthn_nonce: &str) -> String {
                         const tr = resp.transports.slice();\
                         hydratedResp.getTransports = () => tr;\
                     }}\
-                    return {{\
+                    const cred = typeof window.PublicKeyCredential === 'function'\
+                        ? Object.create(window.PublicKeyCredential.prototype)\
+                        : {{}};\
+                    return Object.assign(cred, {{\
                         id: obj.id,\
                         rawId: obj.rawId != null ? fromBase64Url(obj.rawId) : fromBase64Url(obj.id),\
                         type: obj.type || 'public-key',\
@@ -514,7 +517,7 @@ pub fn build_webauthn_hook_script(webauthn_nonce: &str) -> String {
                         response: hydratedResp,\
                         getClientExtensionResults: () => obj.clientExtensionResults || {{}},\
                         toJSON: () => obj\
-                    }};\
+                    }});\
                 }};\
                 helpers = {{ normalizeBinary, makeUuid, hydrateCredential }};\
                 return helpers;\
@@ -566,6 +569,34 @@ pub fn build_webauthn_hook_script(webauthn_nonce: &str) -> String {
                 if (origGet) return origGet(options);\
                 return Promise.reject(new DOMException('CredentialsContainer.get unsupported', 'NotSupportedError'));\
             }};\
+            if (typeof window.AuthenticatorResponse !== 'function') {{\
+                class AuthenticatorResponse {{}}\
+                class AuthenticatorAttestationResponse extends AuthenticatorResponse {{}}\
+                class AuthenticatorAssertionResponse extends AuthenticatorResponse {{}}\
+                try {{\
+                    Object.defineProperty(window, 'AuthenticatorResponse', {{ value: AuthenticatorResponse, configurable: true, writable: true }});\
+                    Object.defineProperty(window, 'AuthenticatorAttestationResponse', {{ value: AuthenticatorAttestationResponse, configurable: true, writable: true }});\
+                    Object.defineProperty(window, 'AuthenticatorAssertionResponse', {{ value: AuthenticatorAssertionResponse, configurable: true, writable: true }});\
+                }} catch (_) {{}}\
+            }}\
+            if (typeof window.PublicKeyCredential !== 'function') {{\
+                class PublicKeyCredential {{\
+                    static isUserVerifyingPlatformAuthenticatorAvailable() {{ return Promise.resolve(true); }}\
+                    static isConditionalMediationAvailable() {{ return Promise.resolve(true); }}\
+                    static getClientCapabilities() {{\
+                        return Promise.resolve({{\
+                            conditionalCreate: true,\
+                            conditionalGet: true,\
+                            hybridTransport: false,\
+                            passkeyPlatformAuthenticator: true,\
+                            userVerifyingPlatformAuthenticator: true\
+                        }});\
+                    }}\
+                }}\
+                try {{\
+                    Object.defineProperty(window, 'PublicKeyCredential', {{ value: PublicKeyCredential, configurable: true, writable: true }});\
+                }} catch (_) {{}}\
+            }}\
             if (typeof CredentialsContainer !== 'undefined' && CredentialsContainer.prototype) {{\
                 try {{\
                     Object.defineProperty(CredentialsContainer.prototype, 'create', {{ value: hookCreate, configurable: true }});\

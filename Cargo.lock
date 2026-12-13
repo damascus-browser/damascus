@@ -779,6 +779,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "userscript-engine",
  "uuid",
  "webpki-roots",
 ]
@@ -7839,6 +7840,32 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_derive",
+]
+
+[[package]]
+name = "userscript-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "http",
+ "httparse",
+ "oxc_allocator",
+ "oxc_parser",
+ "oxc_span",
+ "regex",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "webpki-roots",
 ]
 
 [[package]]

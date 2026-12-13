@@ -10,6 +10,7 @@
 
 pub mod adblock;
 pub mod dns;
+pub mod fingerprint;
 pub mod fst_sinkhole;
 pub mod html_filter;
 pub mod localcdn;
@@ -22,6 +23,10 @@ pub use adblock::{AdblockEngine, CosmeticBundle, NetworkCheckResult};
 pub use dns::{
     DnsCacheStore, DnsHopResult, DnsLookup, DnsResolution, DnsUncloaker, HickoryDnsLookup,
     MAX_CNAME_DEPTH, MockDnsLookup,
+};
+pub use fingerprint::{
+    DEFAULT_FP_SCRIPT_HOSTS, DEFAULT_FP_SCRIPT_PATH_SIGNATURES, FingerprintDefense,
+    REDUCED_USER_AGENT, RFP_ACCEPT_LANGUAGE,
 };
 pub use fst_sinkhole::FstDomainSinkhole;
 pub use html_filter::HtmlRewriterFilter;
@@ -42,8 +47,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use browser_core::{
-    ContainerId, PrivacyDecisionKind, PrivacyEventSink, PrivacyFilterEvent, PrivacyStatsSnapshot,
-    ResourceKind, TabId,
+    ContainerId, FingerprintLevel, PrivacyDecisionKind, PrivacyEventSink, PrivacyFilterEvent,
+    PrivacyStatsSnapshot, ResourceKind, TabId,
 };
 use browser_ipc::{PrivacyControlServer, PrivacyRequest, PrivacyResponse};
 use ml_filter::{
@@ -266,6 +271,7 @@ pub struct PrivacyBroker {
     html_filter: HtmlRewriterFilter,
     localcdn: LocalCdnRegistry,
     sanitizer: UrlSanitizer,
+    fingerprint: FingerprintDefense,
     ml_filter: Option<Arc<Mutex<MlContentFilter>>>,
     telemetry: Arc<BrokerTelemetry>,
 }
@@ -294,6 +300,7 @@ impl PrivacyBroker {
             html_filter: HtmlRewriterFilter::new(),
             localcdn: LocalCdnRegistry::with_bundled_assets(),
             sanitizer: UrlSanitizer::new(),
+            fingerprint: FingerprintDefense::new(),
             ml_filter: None,
             telemetry,
         };
@@ -406,6 +413,76 @@ impl PrivacyBroker {
     pub fn set_fst_sinkhole(&mut self, sinkhole: FstDomainSinkhole) {
         self.fst_sinkhole = sinkhole;
         self.bump_policy_generation();
+    }
+
+    /// Returns a reference to the [`FingerprintDefense`] engine.
+    #[must_use]
+    pub fn fingerprint_defense(&self) -> &FingerprintDefense {
+        &self.fingerprint
+    }
+
+    /// Replaces the [`FingerprintDefense`] engine (e.g., to inject a deterministic session secret
+    /// or custom `fp_scripts` signatures) and bumps `policy_generation()`.
+    pub fn set_fingerprint_defense(&mut self, defense: FingerprintDefense) {
+        self.fingerprint = defense;
+        self.bump_policy_generation();
+    }
+
+    /// Resolves the effective [`FingerprintLevel`] (`0`–`4`) for `site_host`.
+    #[must_use]
+    pub fn effective_fingerprint_level(&self, site_host: &str) -> FingerprintLevel {
+        self.policy.effective_fingerprint_level(site_host)
+    }
+
+    /// Sets the global default [`FingerprintLevel`] (`0`–`4`) and bumps `policy_generation()`.
+    pub fn set_fingerprint_level(&mut self, level: FingerprintLevel) {
+        self.policy.set_fingerprint_level(level);
+        self.bump_policy_generation();
+    }
+
+    /// Sets a per-domain [`FingerprintLevel`] override (`0`–`4`) and bumps `policy_generation()`.
+    pub fn set_fingerprint_domain_override(&mut self, domain: &str, level: FingerprintLevel) {
+        self.policy.set_fingerprint_domain_override(domain, level);
+        self.bump_policy_generation();
+    }
+
+    /// Clears a per-domain [`FingerprintLevel`] override and bumps `policy_generation()` if changed.
+    pub fn clear_fingerprint_domain_override(&mut self, domain: &str) -> Option<FingerprintLevel> {
+        let prev = self.policy.clear_fingerprint_domain_override(domain);
+        if prev.is_some() {
+            self.bump_policy_generation();
+        }
+        prev
+    }
+
+    /// Derives the deterministic per-session, per-`(ContainerId, eTLD+1)` farbling seed for a tab.
+    #[must_use]
+    pub fn farbling_seed_for_context(&self, container_id: &ContainerId, site_host: &str) -> u64 {
+        self.fingerprint.derive_seed(container_id, site_host)
+    }
+
+    /// Builds the anti-fingerprinting JS preamble for `(container_id, site_host)` based on its
+    /// effective [`FingerprintLevel`] (`None` when `Level0Off`).
+    #[must_use]
+    pub fn fingerprint_js_for_context(
+        &self,
+        container_id: &ContainerId,
+        site_host: &str,
+    ) -> Option<String> {
+        let level = self.effective_fingerprint_level(site_host);
+        let seed = self.farbling_seed_for_context(container_id, site_host);
+        FingerprintDefense::build_fingerprint_js(level, seed)
+    }
+
+    /// Sanitizes outbound HTTP request headers according to the effective [`FingerprintLevel`]
+    /// for `site_host`.
+    pub fn sanitize_fingerprint_headers(
+        &self,
+        site_host: &str,
+        headers: &mut Vec<(String, String)>,
+    ) {
+        let level = self.effective_fingerprint_level(site_host);
+        FingerprintDefense::sanitize_request_headers(level, headers);
     }
 
     /// Attaches an optional Tier-1/Tier-2 [`MlContentFilter`] escalation hook invoked only
@@ -703,6 +780,40 @@ impl PrivacyBroker {
             };
             self.telemetry.record_event(event.clone());
             return PrivacyDecision::Blocked { event };
+        }
+
+        // Layer 1A.5: Controllable Fingerprint Resistance known `fp_scripts` blocking (Level 1+)
+        let fp_level = self.effective_fingerprint_level(&site_host);
+        if fp_level >= FingerprintLevel::Level1Passive {
+            let is_third_party = policy::is_third_party_host(&request_host, &site_host);
+            if let Some(matched_sig) =
+                self.fingerprint
+                    .match_fp_script(&req.url, req.resource_kind, is_third_party)
+            {
+                let latency_us = started.elapsed().as_micros() as u64;
+                self.telemetry
+                    .total_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                self.telemetry
+                    .blocked_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                self.telemetry
+                    .total_eval_us
+                    .fetch_add(latency_us, Ordering::Relaxed);
+
+                let event = PrivacyFilterEvent {
+                    timestamp_ms: now_epoch_ms(),
+                    url: req.url.clone(),
+                    source_host: site_host,
+                    resource_kind: req.resource_kind,
+                    decision: PrivacyDecisionKind::BlockedAdblock,
+                    rule: Some(format!("fp-script:{matched_sig}")),
+                    source_list: Some("fingerprint-defense".to_owned()),
+                    latency_us,
+                };
+                self.telemetry.record_event(event.clone());
+                return PrivacyDecision::Blocked { event };
+            }
         }
 
         // Layer 1B: LocalCDN SRI-verified asset substitution

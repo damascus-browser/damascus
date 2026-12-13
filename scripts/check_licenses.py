@@ -24,6 +24,7 @@ FIRST_PARTY_CRATES: Set[str] = {
     "plugin-forge",
     "privacy-broker",
     "servo-host",
+    "userscript-engine",
 }
 
 # Licenses recognized as compatible with combining/distributing under AGPL-3.0-only.

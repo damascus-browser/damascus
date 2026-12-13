@@ -1,0 +1,848 @@
+//! Privileged `GM_*` / `GM.*` Rust IPC handler (`@connect` + SSRF-enforced
+//! `GM_xmlhttpRequest`, `GM_addStyle`, `GM_registerMenuCommand`, `GM_setClipboard`,
+//! `GM_notification`, `GM_info`, KV mutations) and CSP-immune isolated JS world
+//! runtime preamble builder with strict least-privilege grant gating and safe
+//! structured-clone `unsafeWindow` isolation.
+
+use crate::metadata::{GmGrant, ParsedUserscript, UserscriptMetadata};
+use crate::storage::{StorageError, UserscriptStorage};
+use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use url::Url;
+
+#[derive(Debug, Error)]
+pub enum BridgeError {
+    #[error("userscript '{script_id}' was not granted '{grant}'")]
+    GrantDenied { script_id: String, grant: String },
+    #[error("GM_xmlhttpRequest blocked by SSRF protection for target '{url}': {reason}")]
+    SsrfBlocked { url: String, reason: String },
+    #[error("GM_xmlhttpRequest target host '{host}' not permitted by @connect or user consent")]
+    ConnectDenied { host: String, requires_user_consent: bool },
+    #[error("invalid URL '{0}'")]
+    InvalidUrl(String),
+    #[error("unknown @resource name '{0}'")]
+    UnknownResource(String),
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("network transport error: {0}")]
+    Transport(String),
+}
+
+/// Outbound HTTP request submitted by a userscript via `GM_xmlhttpRequest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GmXhrRequest {
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// HTTP response returned to a userscript from `GM_xmlhttpRequest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GmXhrResponse {
+    pub status: u16,
+    pub final_url: String,
+    pub response_headers: BTreeMap<String, String>,
+    pub response_text: String,
+}
+
+/// Registered menu command entry for browser chrome / popup UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredMenuCommand {
+    pub command_id: String,
+    pub script_id: String,
+    pub caption: String,
+    pub access_key: Option<String>,
+}
+
+/// Sanitized desktop/chrome notification emitted by `GM_notification`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GmNotificationEvent {
+    pub script_id: String,
+    pub title: String,
+    pub text: String,
+    pub silent: bool,
+}
+
+/// Typed privileged IPC calls from an isolated userscript world to the Rust broker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum GmBridgeRequest {
+    GetValue {
+        key: String,
+        default_value: Option<serde_json::Value>,
+    },
+    SetValue {
+        key: String,
+        value: serde_json::Value,
+    },
+    DeleteValue {
+        key: String,
+    },
+    ListValues,
+    XmlHttpRequest {
+        page_origin: String,
+        request: GmXhrRequest,
+    },
+    AddStyle {
+        css: String,
+    },
+    RegisterMenuCommand {
+        caption: String,
+        access_key: Option<String>,
+    },
+    UnregisterMenuCommand {
+        command_id: String,
+    },
+    SetClipboard {
+        data: String,
+        mime_type: Option<String>,
+    },
+    Notification {
+        title: String,
+        text: String,
+        silent: bool,
+    },
+    GetResourceText {
+        name: String,
+    },
+    GetResourceUrl {
+        name: String,
+    },
+    GetInfo,
+}
+
+/// Typed response returned to the isolated userscript world / browser shell.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GmBridgeResponse {
+    Value {
+        value: serde_json::Value,
+    },
+    Bool {
+        ok: bool,
+    },
+    Keys {
+        keys: Vec<String>,
+    },
+    Xhr(GmXhrResponse),
+    StyleInjected {
+        css: String,
+    },
+    MenuCommandRegistered {
+        command_id: String,
+    },
+    ClipboardWritten {
+        bytes: usize,
+    },
+    NotificationQueued(GmNotificationEvent),
+    ResourceText {
+        text: String,
+    },
+    ResourceUrl {
+        data_url: String,
+    },
+    Info(serde_json::Value),
+}
+
+/// Security policy governing `GM_xmlhttpRequest` SSRF & `@connect` checks.
+#[derive(Debug, Clone, Default)]
+pub struct GmBridgePolicy {
+    /// Per-script user-approved hosts (required for `@connect *` or undeclared hosts).
+    pub user_approved_hosts: BTreeMap<String, BTreeSet<String>>,
+    /// Strictly `false` in production; may be enabled only by loopback unit tests.
+    pub allow_loopback_for_testing: bool,
+}
+
+impl GmBridgePolicy {
+    pub fn approve_host(&mut self, script_id: impl Into<String>, host: impl Into<String>) {
+        self.user_approved_hosts
+            .entry(script_id.into())
+            .or_default()
+            .insert(host.into().to_ascii_lowercase());
+    }
+}
+
+/// Validates a `GM_xmlhttpRequest` destination against SSRF hard blocks and `@connect`.
+pub fn validate_connect_target(
+    target_url: &str,
+    page_origin: &str,
+    meta: &UserscriptMetadata,
+    policy: &GmBridgePolicy,
+) -> std::result::Result<Url, BridgeError> {
+    let parsed = Url::parse(target_url).map_err(|_| BridgeError::InvalidUrl(target_url.to_owned()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(BridgeError::SsrfBlocked {
+            url: target_url.to_owned(),
+            reason: format!("disallowed scheme '{}'", parsed.scheme()),
+        });
+    }
+
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| BridgeError::InvalidUrl(target_url.to_owned()))?
+        .to_ascii_lowercase();
+    let host_unbracketed = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&raw_host);
+
+    // 1. Hard SSRF blocks (cloud metadata, loopback, RFC1918, link-local, CGNAT, ULA).
+    let is_cloud_metadata = host_unbracketed == "169.254.169.254"
+        || host_unbracketed == "metadata.google.internal"
+        || host_unbracketed.starts_with("fd00:ec2");
+    if is_cloud_metadata {
+        return Err(BridgeError::SsrfBlocked {
+            url: target_url.to_owned(),
+            reason: format!("cloud metadata host '{raw_host}' is permanently blocked"),
+        });
+    }
+
+    let is_local_name = host_unbracketed == "localhost"
+        || host_unbracketed.ends_with(".localhost")
+        || host_unbracketed.ends_with(".local");
+    if is_local_name && !policy.allow_loopback_for_testing {
+        return Err(BridgeError::SsrfBlocked {
+            url: target_url.to_owned(),
+            reason: format!("loopback/local host '{raw_host}' is blocked by SSRF policy"),
+        });
+    }
+
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        let is_loopback = ip.is_loopback()
+            || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
+        if is_loopback {
+            if !policy.allow_loopback_for_testing {
+                return Err(BridgeError::SsrfBlocked {
+                    url: target_url.to_owned(),
+                    reason: format!("loopback IP '{raw_host}' is blocked by SSRF policy"),
+                });
+            }
+        } else if is_forbidden_non_loopback_ip(ip) {
+            return Err(BridgeError::SsrfBlocked {
+                url: target_url.to_owned(),
+                reason: format!("private/link-local/non-global IP '{raw_host}' is blocked by SSRF policy"),
+            });
+        }
+    }
+
+    // 2. Enforce `@connect` rules + explicit user consent.
+    let approved_for_script = policy.user_approved_hosts.get(&meta.script_id);
+    if approved_for_script.is_some_and(|set| set.contains(host_unbracketed)) {
+        return Ok(parsed);
+    }
+
+    let page_host = Url::parse(page_origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+
+    let mut has_wildcard = false;
+    for rule in &meta.connects {
+        let r = rule.trim().to_ascii_lowercase();
+        if r == "*" {
+            has_wildcard = true;
+            continue;
+        }
+        if r == "self" {
+            if page_host.as_deref() == Some(host_unbracketed) {
+                return Ok(parsed);
+            }
+            continue;
+        }
+        if host_unbracketed == r
+            || (host_unbracketed.ends_with(&r)
+                && host_unbracketed
+                    .as_bytes()
+                    .get(host_unbracketed.len() - r.len() - 1)
+                    == Some(&b'.'))
+        {
+            return Ok(parsed);
+        }
+    }
+
+    // Even `@connect *` fails closed until the user explicitly approves the target host!
+    Err(BridgeError::ConnectDenied {
+        host: host_unbracketed.to_owned(),
+        requires_user_consent: has_wildcard || meta.connects.is_empty(),
+    })
+}
+
+fn is_forbidden_non_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_non_loopback_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_non_loopback_v4(mapped);
+            }
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+fn is_forbidden_non_loopback_v4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat
+}
+
+/// Stateful Rust-side `GM_*` IPC bridge handler wired to [`UserscriptStorage`].
+pub struct GmBridge {
+    storage: Arc<Mutex<UserscriptStorage>>,
+    policy: Arc<Mutex<GmBridgePolicy>>,
+    menu_commands: Arc<Mutex<Vec<RegisteredMenuCommand>>>,
+    clipboard_log: Arc<Mutex<Vec<String>>>,
+    notifications: Arc<Mutex<Vec<GmNotificationEvent>>>,
+}
+
+impl std::fmt::Debug for GmBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GmBridge").finish()
+    }
+}
+
+impl GmBridge {
+    #[must_use]
+    pub fn new(storage: Arc<Mutex<UserscriptStorage>>, policy: GmBridgePolicy) -> Self {
+        Self {
+            storage,
+            policy: Arc::new(Mutex::new(policy)),
+            menu_commands: Arc::new(Mutex::new(Vec::new())),
+            clipboard_log: Arc::new(Mutex::new(Vec::new())),
+            notifications: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn approve_connect_host(&self, script_id: &str, host: &str) {
+        if let Ok(mut p) = self.policy.lock() {
+            p.approve_host(script_id, host);
+        }
+    }
+
+    #[must_use]
+    pub fn menu_commands(&self) -> Vec<RegisteredMenuCommand> {
+        self.menu_commands
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn clipboard_history(&self) -> Vec<String> {
+        self.clipboard_log
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn notifications(&self) -> Vec<GmNotificationEvent> {
+        self.notifications
+            .lock()
+            .map(|n| n.clone())
+            .unwrap_or_default()
+    }
+
+    /// Dispatches a privileged `GM_*` IPC request after verifying the script's `@grant`s.
+    pub async fn handle(
+        &self,
+        meta: &UserscriptMetadata,
+        req: GmBridgeRequest,
+    ) -> std::result::Result<GmBridgeResponse, BridgeError> {
+        match req {
+            GmBridgeRequest::GetValue { key, default_value } => {
+                require_grant(meta, &GmGrant::GetValue)?;
+                let val = self
+                    .storage
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
+                    .gm_get_value(&meta.script_id, &key)?;
+                Ok(GmBridgeResponse::Value {
+                    value: val
+                        .or(default_value)
+                        .unwrap_or(serde_json::Value::Null),
+                })
+            }
+            GmBridgeRequest::SetValue { key, value } => {
+                require_grant(meta, &GmGrant::SetValue)?;
+                self.storage
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
+                    .gm_set_value(&meta.script_id, &key, &value)?;
+                Ok(GmBridgeResponse::Bool { ok: true })
+            }
+            GmBridgeRequest::DeleteValue { key } => {
+                require_grant(meta, &GmGrant::DeleteValue)?;
+                let ok = self
+                    .storage
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
+                    .gm_delete_value(&meta.script_id, &key)?;
+                Ok(GmBridgeResponse::Bool { ok })
+            }
+            GmBridgeRequest::ListValues => {
+                require_grant(meta, &GmGrant::ListValues)?;
+                let keys = self
+                    .storage
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
+                    .gm_list_values(&meta.script_id)?;
+                Ok(GmBridgeResponse::Keys { keys })
+            }
+            GmBridgeRequest::XmlHttpRequest {
+                page_origin,
+                request,
+            } => {
+                require_grant(meta, &GmGrant::XmlHttpRequest)?;
+                let policy_snapshot = self
+                    .policy
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("policy mutex poisoned".to_owned()))?
+                    .clone();
+                let validated_url =
+                    validate_connect_target(&request.url, &page_origin, meta, &policy_snapshot)?;
+                let resp = execute_http_request(&validated_url, &request)
+                    .await
+                    .map_err(|e| BridgeError::Transport(e.to_string()))?;
+                Ok(GmBridgeResponse::Xhr(resp))
+            }
+            GmBridgeRequest::AddStyle { css } => {
+                require_grant(meta, &GmGrant::AddStyle)?;
+                Ok(GmBridgeResponse::StyleInjected { css })
+            }
+            GmBridgeRequest::RegisterMenuCommand {
+                caption,
+                access_key,
+            } => {
+                require_grant(meta, &GmGrant::RegisterMenuCommand)?;
+                let mut cmds = self
+                    .menu_commands
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("menu mutex poisoned".to_owned()))?;
+                let command_id = format!("{}-cmd-{}", meta.script_id, cmds.len() + 1);
+                cmds.push(RegisteredMenuCommand {
+                    command_id: command_id.clone(),
+                    script_id: meta.script_id.clone(),
+                    caption,
+                    access_key,
+                });
+                Ok(GmBridgeResponse::MenuCommandRegistered { command_id })
+            }
+            GmBridgeRequest::UnregisterMenuCommand { command_id } => {
+                require_grant(meta, &GmGrant::UnregisterMenuCommand)?;
+                let mut cmds = self
+                    .menu_commands
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("menu mutex poisoned".to_owned()))?;
+                let before = cmds.len();
+                cmds.retain(|c| !(c.script_id == meta.script_id && c.command_id == command_id));
+                Ok(GmBridgeResponse::Bool {
+                    ok: cmds.len() < before,
+                })
+            }
+            GmBridgeRequest::SetClipboard { data, mime_type: _ } => {
+                require_grant(meta, &GmGrant::SetClipboard)?;
+                let len = data.len();
+                self.clipboard_log
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("clipboard mutex poisoned".to_owned()))?
+                    .push(data);
+                Ok(GmBridgeResponse::ClipboardWritten { bytes: len })
+            }
+            GmBridgeRequest::Notification {
+                title,
+                text,
+                silent,
+            } => {
+                require_grant(meta, &GmGrant::Notification)?;
+                let ev = GmNotificationEvent {
+                    script_id: meta.script_id.clone(),
+                    title,
+                    text,
+                    silent,
+                };
+                self.notifications
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("notifications mutex poisoned".to_owned()))?
+                    .push(ev.clone());
+                Ok(GmBridgeResponse::NotificationQueued(ev))
+            }
+            GmBridgeRequest::GetResourceText { name } => {
+                require_grant(meta, &GmGrant::GetResourceText)?;
+                let decl = meta
+                    .resources
+                    .iter()
+                    .find(|r| r.name == name)
+                    .ok_or_else(|| BridgeError::UnknownResource(name.clone()))?;
+                let asset = self
+                    .storage
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
+                    .get_verified_asset(&decl.url, decl.expected_sha256.as_deref())?
+                    .ok_or(BridgeError::UnknownResource(name))?;
+                let text = String::from_utf8_lossy(&asset.bytes).into_owned();
+                Ok(GmBridgeResponse::ResourceText { text })
+            }
+            GmBridgeRequest::GetResourceUrl { name } => {
+                require_grant(meta, &GmGrant::GetResourceUrl)?;
+                let decl = meta
+                    .resources
+                    .iter()
+                    .find(|r| r.name == name)
+                    .ok_or_else(|| BridgeError::UnknownResource(name.clone()))?;
+                let asset = self
+                    .storage
+                    .lock()
+                    .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
+                    .get_verified_asset(&decl.url, decl.expected_sha256.as_deref())?
+                    .ok_or(BridgeError::UnknownResource(name))?;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&asset.bytes);
+                Ok(GmBridgeResponse::ResourceUrl {
+                    data_url: format!("data:{};base64,{encoded}", asset.content_type),
+                })
+            }
+            GmBridgeRequest::GetInfo => Ok(GmBridgeResponse::Info(build_gm_info_json(meta))),
+        }
+    }
+}
+
+fn require_grant(
+    meta: &UserscriptMetadata,
+    grant: &GmGrant,
+) -> std::result::Result<(), BridgeError> {
+    if meta.has_grant(grant) {
+        Ok(())
+    } else {
+        Err(BridgeError::GrantDenied {
+            script_id: meta.script_id.clone(),
+            grant: grant.canonical_name(),
+        })
+    }
+}
+
+/// Builds the standard `GM_info` metadata JSON object.
+#[must_use]
+pub fn build_gm_info_json(meta: &UserscriptMetadata) -> serde_json::Value {
+    let grants: Vec<String> = meta.grants.iter().map(GmGrant::canonical_name).collect();
+    serde_json::json!({
+        "scriptHandler": "RustBrowserUserscriptEngine",
+        "version": env!("CARGO_PKG_VERSION"),
+        "script": {
+            "id": meta.script_id,
+            "name": meta.name,
+            "namespace": meta.namespace,
+            "version": meta.version,
+            "description": meta.description,
+            "author": meta.author,
+            "matches": meta.matches,
+            "includes": meta.includes,
+            "excludes": meta.excludes,
+            "runAt": meta.run_at.as_str(),
+            "grants": grants,
+            "noframes": meta.noframes,
+        }
+    })
+}
+
+/// Output of compiling a CSP-immune isolated JS world execution bundle for a userscript.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IsolatedWorldBundle {
+    pub script_id: String,
+    pub run_at: crate::metadata::RunAt,
+    pub granted_apis: Vec<String>,
+    pub syntax_warnings: Vec<String>,
+    pub js_source: String,
+}
+
+/// Builds a CSP-immune isolated JS world preamble + preloaded `@require` libraries +
+/// synchronous `document-start` KV snapshot + strict least-privilege `GM_*`/`GM.*`
+/// bindings + safe structured-clone `unsafeWindow` proxy.
+///
+/// Untrusted page scripts can NEVER invoke privileged `GM_*` functions because the
+/// IPC bridge closure stays strictly inside the isolated lexical scope and is never
+/// attached to `window`, `globalThis`, or `unsafeWindow`.
+pub fn build_isolated_world_bundle(
+    script: &ParsedUserscript,
+    kv_snapshot: &BTreeMap<String, serde_json::Value>,
+    required_sources: &[String],
+    resource_texts: &BTreeMap<String, String>,
+) -> Result<IsolatedWorldBundle> {
+    let meta = &script.metadata;
+
+    // Validate JS syntax via `oxc_parser` so broken scripts report diagnostics cleanly.
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, &script.body_source, SourceType::script()).parse();
+    let syntax_warnings: Vec<String> = parsed.diagnostics.iter().map(ToString::to_string).collect();
+
+    let kv_json = serde_json::to_string(kv_snapshot)?;
+    let info_json = serde_json::to_string(&build_gm_info_json(meta))?;
+    let res_json = serde_json::to_string(resource_texts)?;
+    let script_id_json = serde_json::to_string(&meta.script_id)?;
+
+    let mut granted_apis = Vec::new();
+    let mut bindings = String::new();
+    let mut gm_obj_entries = Vec::new();
+
+    // `GM_info` is always read-only and safe.
+    bindings.push_str(&format!("  const GM_info = Object.freeze({info_json});\n"));
+    gm_obj_entries.push("info: GM_info".to_owned());
+
+    if meta.has_grant(&GmGrant::GetValue) {
+        granted_apis.push("GM_getValue".to_owned());
+        bindings.push_str(
+            "  const GM_getValue = (key, defVal) => (Object.prototype.hasOwnProperty.call(__kv, key) ? structuredClone(__kv[key]) : defVal);\n",
+        );
+        gm_obj_entries.push("getValue: async (k, d) => GM_getValue(k, d)".to_owned());
+    }
+    if meta.has_grant(&GmGrant::SetValue) {
+        granted_apis.push("GM_setValue".to_owned());
+        bindings.push_str(
+            "  const GM_setValue = (key, value) => { __kv[String(key)] = structuredClone(value); __ipc({ op: 'set_value', key: String(key), value }); };\n",
+        );
+        gm_obj_entries.push("setValue: async (k, v) => GM_setValue(k, v)".to_owned());
+    }
+    if meta.has_grant(&GmGrant::DeleteValue) {
+        granted_apis.push("GM_deleteValue".to_owned());
+        bindings.push_str(
+            "  const GM_deleteValue = (key) => { delete __kv[String(key)]; __ipc({ op: 'delete_value', key: String(key) }); };\n",
+        );
+        gm_obj_entries.push("deleteValue: async (k) => GM_deleteValue(k)".to_owned());
+    }
+    if meta.has_grant(&GmGrant::ListValues) {
+        granted_apis.push("GM_listValues".to_owned());
+        bindings.push_str("  const GM_listValues = () => Object.keys(__kv);\n");
+        gm_obj_entries.push("listValues: async () => GM_listValues()".to_owned());
+    }
+    if meta.has_grant(&GmGrant::XmlHttpRequest) {
+        granted_apis.push("GM_xmlhttpRequest".to_owned());
+        bindings.push_str(
+            "  const GM_xmlhttpRequest = (details) => __ipc({ op: 'xml_http_request', page_origin: location.origin, request: details });\n",
+        );
+        gm_obj_entries.push("xmlHttpRequest: (d) => GM_xmlhttpRequest(d)".to_owned());
+    }
+    if meta.has_grant(&GmGrant::AddStyle) {
+        granted_apis.push("GM_addStyle".to_owned());
+        bindings.push_str(
+            "  const GM_addStyle = (css) => __ipc({ op: 'add_style', css: String(css) });\n",
+        );
+        gm_obj_entries.push("addStyle: async (c) => GM_addStyle(c)".to_owned());
+    }
+    if meta.has_grant(&GmGrant::RegisterMenuCommand) {
+        granted_apis.push("GM_registerMenuCommand".to_owned());
+        bindings.push_str(
+            "  const GM_registerMenuCommand = (caption, _fn, accessKey) => __ipc({ op: 'register_menu_command', caption: String(caption), access_key: accessKey ?? null });\n",
+        );
+        gm_obj_entries.push("registerMenuCommand: (c, f, a) => GM_registerMenuCommand(c, f, a)".to_owned());
+    }
+    if meta.has_grant(&GmGrant::SetClipboard) {
+        granted_apis.push("GM_setClipboard".to_owned());
+        bindings.push_str(
+            "  const GM_setClipboard = (data, mimeType) => __ipc({ op: 'set_clipboard', data: String(data), mime_type: mimeType ?? null });\n",
+        );
+        gm_obj_entries.push("setClipboard: async (d, m) => GM_setClipboard(d, m)".to_owned());
+    }
+    if meta.has_grant(&GmGrant::Notification) {
+        granted_apis.push("GM_notification".to_owned());
+        bindings.push_str(
+            "  const GM_notification = (opts) => __ipc({ op: 'notification', title: String(opts?.title ?? GM_info.script.name), text: String(opts?.text ?? opts ?? ''), silent: Boolean(opts?.silent) });\n",
+        );
+        gm_obj_entries.push("notification: (o) => GM_notification(o)".to_owned());
+    }
+    if meta.has_grant(&GmGrant::GetResourceText) {
+        granted_apis.push("GM_getResourceText".to_owned());
+        bindings.push_str(
+            "  const GM_getResourceText = (name) => (Object.prototype.hasOwnProperty.call(__res, name) ? __res[name] : null);\n",
+        );
+        gm_obj_entries.push("getResourceText: async (n) => GM_getResourceText(n)".to_owned());
+    }
+    if meta.has_grant(&GmGrant::GetResourceUrl) {
+        granted_apis.push("GM_getResourceURL".to_owned());
+        bindings.push_str(
+            "  const GM_getResourceURL = (name) => __ipc({ op: 'get_resource_url', name: String(name) });\n",
+        );
+        gm_obj_entries.push("getResourceUrl: (n) => GM_getResourceURL(n)".to_owned());
+    }
+
+    // Safe structured-clone `unsafeWindow` bridge: NEVER exposes GM_* closures to page JS!
+    let unsafe_window_binding = if meta.has_grant(&GmGrant::UnsafeWindow) {
+        granted_apis.push("unsafeWindow".to_owned());
+        "  const unsafeWindow = new Proxy(Object.create(null), {\n\
+             get(_t, prop) {\n\
+               if (typeof prop === 'string' && prop.startsWith('GM')) return undefined;\n\
+               const raw = globalThis[prop];\n\
+               if (typeof raw === 'function') return undefined;\n\
+               try { return structuredClone(raw); } catch { return undefined; }\n\
+             },\n\
+             set(_t, prop, val) {\n\
+               if (typeof prop === 'string' && (prop.startsWith('GM') || prop === '__rbGmIpc')) return false;\n\
+               try { globalThis[prop] = structuredClone(val); return true; } catch { return false; }\n\
+             }\n\
+           });\n"
+    } else {
+        "  const unsafeWindow = undefined;\n"
+    };
+
+    let mut requires_concat = String::new();
+    for (idx, req_src) in required_sources.iter().enumerate() {
+        requires_concat.push_str(&format!("  /* @require #{idx} */\n{req_src}\n"));
+    }
+
+    let js_source = format!(
+        "/* rust-browser isolated userscript world: {script_id} */\n\
+         (function(__rbHostDispatch) {{\n\
+           'use strict';\n\
+           const __scriptId = {script_id_json};\n\
+           const __kv = Object.assign(Object.create(null), {kv_json});\n\
+           const __res = Object.freeze(Object.assign(Object.create(null), {res_json}));\n\
+           const __ipc = (payload) => typeof __rbHostDispatch === 'function' ? __rbHostDispatch(__scriptId, payload) : Promise.resolve(null);\n\
+         {bindings}\
+           const GM = Object.freeze({{ {gm_entries} }});\n\
+         {unsafe_window_binding}\
+         {requires_concat}\
+           /* === UserScript Body === */\n\
+         {body}\n\
+         }})(typeof __rbPrivateUserscriptDispatch === 'function' ? __rbPrivateUserscriptDispatch : undefined);\n",
+        script_id = meta.script_id,
+        gm_entries = gm_obj_entries.join(", "),
+        body = script.body_source,
+    );
+
+    Ok(IsolatedWorldBundle {
+        script_id: meta.script_id.clone(),
+        run_at: meta.run_at,
+        granted_apis,
+        syntax_warnings,
+        js_source,
+    })
+}
+
+async fn execute_http_request(url: &Url, req: &GmXhrRequest) -> Result<GmXhrResponse> {
+    let scheme = url.scheme();
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("missing host"))?
+        .to_owned();
+    let connect_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host)
+        .to_owned();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("missing port"))?;
+    let mut path_and_query = url.path().to_owned();
+    if let Some(q) = url.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(q);
+    }
+
+    let method = req.method.trim().to_ascii_uppercase();
+    let method = if method.is_empty() {
+        "GET".to_owned()
+    } else {
+        method
+    };
+    let body_bytes = req.body.as_deref().unwrap_or("").as_bytes();
+    let mut head = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n"
+    );
+    if !body_bytes.is_empty() {
+        head.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    for (k, v) in &req.headers {
+        // Guard against CRLF header injection.
+        if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
+            continue;
+        }
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+
+    // Coalesce headers + body into a single write_all to avoid macOS loopback TCP RST races.
+    let mut wire = Vec::with_capacity(head.len() + body_bytes.len());
+    wire.extend_from_slice(head.as_bytes());
+    wire.extend_from_slice(body_bytes);
+
+    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(15_000).clamp(250, 60_000));
+
+    let raw_resp = tokio::time::timeout(timeout, async {
+        let tcp = TcpStream::connect((connect_host.as_str(), port))
+            .await
+            .with_context(|| format!("connecting to {host}:{port}"))?;
+        let mut buf = Vec::new();
+        if scheme == "https" {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let server_name = rustls::pki_types::ServerName::try_from(connect_host.clone())
+                .map_err(|_| anyhow!("invalid TLS server name '{host}'"))?;
+            let mut tls = connector.connect(server_name, tcp).await?;
+            tls.write_all(&wire).await?;
+            tls.flush().await?;
+            tls.read_to_end(&mut buf).await?;
+        } else {
+            let mut stream = tcp;
+            stream.write_all(&wire).await?;
+            stream.flush().await?;
+            stream.read_to_end(&mut buf).await?;
+        }
+        Ok::<Vec<u8>, anyhow::Error>(buf)
+    })
+    .await
+    .context("GM_xmlhttpRequest timed out")??;
+
+    let mut headers_buf = [httparse::EMPTY_HEADER; 64];
+    let mut resp = httparse::Response::new(&mut headers_buf);
+    let body_offset = match resp.parse(&raw_resp)? {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => anyhow::bail!("truncated HTTP response"),
+    };
+    let status = resp.code.unwrap_or(500);
+    let mut response_headers = BTreeMap::new();
+    for h in resp.headers {
+        response_headers.insert(
+            h.name.to_ascii_lowercase(),
+            String::from_utf8_lossy(h.value).into_owned(),
+        );
+    }
+    let response_text = String::from_utf8_lossy(&raw_resp[body_offset..]).into_owned();
+
+    Ok(GmXhrResponse {
+        status,
+        final_url: url.to_string(),
+        response_headers,
+        response_text,
+    })
+}

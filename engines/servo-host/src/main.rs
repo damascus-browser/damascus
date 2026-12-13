@@ -112,7 +112,22 @@ where
     }))
 }
 
+fn ensure_default_gstreamer_plugin_path() {
+    let missing = env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0")
+        .is_none_or(|v| v.to_string_lossy().trim().is_empty());
+    if missing
+        && let Some(default_path) = option_env!("SERVO_HOST_DEFAULT_GST_PLUGIN_PATH")
+        && !default_path.trim().is_empty()
+    {
+        // SAFETY: Called once at the very start of `main()` before spawning any threads.
+        unsafe {
+            env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", default_path);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    ensure_default_gstreamer_plugin_path();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     tracing_subscriber::fmt()

@@ -10,6 +10,7 @@ members = [
     "crates/agent-control",
     "crates/ml-filter",
     "crates/plugin-forge",
+    "crates/userscript-engine",
 ]
 # Isolated engine package with its own Cargo.lock so `servo 0.9.0` (freetype-sys 0.23,
 # unicode-properties 0.1.5) never conflicts with `gpui 0.3.0` (freetype-sys 0.20,
@@ -38,6 +39,7 @@ credential-keepassxc = { path = "crates/credential-keepassxc" }
 agent-control = { path = "crates/agent-control" }
 ml-filter = { path = "crates/ml-filter" }
 plugin-forge = { path = "crates/plugin-forge" }
+userscript-engine = { path = "crates/userscript-engine" }
 
 # UI Shell (Official GPUI 0.3.0 — no fork; `runtime_shaders` compiles Metal shaders at runtime without needing Xcode's optional MetalToolchain component)
 gpui = "0.3.0"
@@ -96,3 +98,4 @@ oxc_parser = "0.162"
 oxc_span = "0.162"
 wasmtime = { version = "51.0", default-features = false, features = ["cranelift", "runtime", "std", "component-model", "wat", "wit-parser"] }
 wat = "1.264"
+regex = "1"

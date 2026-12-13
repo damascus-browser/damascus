@@ -9,14 +9,16 @@ use anyhow::{Context, Result, anyhow};
 use browser_core::{
     ContainerId, ContextMenuActionKind, ContextMenuPayload, CookieRecord, DomAxSnapshot,
     DrmDetectionInfo, DrmHandoffTarget, DrmTrigger, EngineBackend, EngineError,
-    EngineKind, FindInPageQuery, FindInPageResult, InputEvent, InterceptAction, MediaCommand,
-    MediaPlaybackState, MouseButton, NavigationState, NetworkEntry, NetworkInterceptRule,
-    PrivacyDecisionKind, RenderedFrameMeta, ResolvedTheme, ResourceKind, RgbaColor,
-    SettledResult, StorageSnapshot, TabId, TabMediaState, ViewportSize, WaitSettledOptions,
-    normalize_address_input,
+    EngineKind, FindInPageQuery, FindInPageResult, FingerprintLevel, InputEvent, InterceptAction,
+    MediaCommand, MediaPlaybackState, MouseButton, NavigationState, NetworkEntry,
+    NetworkInterceptRule, PrivacyDecisionKind, RenderedFrameMeta, ResolvedTheme, ResourceKind,
+    RgbaColor, SettledResult, StorageSnapshot, TabId, TabMediaState, ViewportSize,
+    WaitSettledOptions, normalize_address_input,
 };
 use browser_ipc::privacy_channel::{PrivacyBrokerClient, PrivacyResponse};
-use browser_ipc::{EngineControlChannel, EngineToShell, ShellToEngine};
+use browser_ipc::{
+    EngineControlChannel, EngineToShell, FingerprintConfig, ShellToEngine, UserscriptPayload,
+};
 use content_security_policy::Destination;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use dpi::PhysicalSize;
@@ -158,6 +160,10 @@ struct TabWebViewState {
     applied_cosmetic_css: String,
     applied_cosmetic_scriptlets: Vec<String>,
     mute_script: Option<Rc<UserScript>>,
+    fingerprint_config: Option<FingerprintConfig>,
+    fingerprint_script: Option<Rc<UserScript>>,
+    userscript_payloads: Vec<UserscriptPayload>,
+    userscript_handles: Vec<Rc<UserScript>>,
 }
 
 impl TabWebViewState {
@@ -2002,6 +2008,10 @@ impl WebViewDelegate for EngineWebViewDelegate {
             applied_cosmetic_css: String::new(),
             applied_cosmetic_scriptlets: Vec::new(),
             mute_script: None,
+            fingerprint_config: None,
+            fingerprint_script: None,
+            userscript_payloads: Vec::new(),
+            userscript_handles: Vec::new(),
         };
 
         self.shared
@@ -2317,6 +2327,22 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     devtools_bridge.apply_preferences(&mut preferences);
     preferences.dom_intersection_observer_enabled = true;
     preferences.dom_adoptedstylesheet_enabled = true;
+    preferences.dom_async_clipboard_enabled = true;
+    preferences.dom_credential_management_enabled = true;
+    preferences.dom_permissions_enabled = true;
+    preferences.dom_storage_manager_api_enabled = true;
+    preferences.dom_serviceworker_enabled = true;
+    preferences.dom_webrtc_enabled = false;
+    preferences.dom_webrtc_transceiver_enabled = false;
+    preferences.dom_worklet_enabled = true;
+    preferences.dom_notification_enabled = true;
+    preferences.dom_exec_command_enabled = true;
+    preferences.dom_composition_event_enabled = true;
+    preferences.dom_entries_api_enabled = true;
+    preferences.dom_wakelock_enabled = true;
+    preferences.dom_sanitizer_enabled = true;
+    preferences.mathml_core_enabled = true;
+    preferences.viewport_meta_enabled = true;
     preferences.largest_contentful_paint_enabled = false;
     preferences.dom_web_animations_enabled = true;
     preferences.dom_visual_viewport_enabled = true;
@@ -2329,22 +2355,25 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.layout_css_aspect_ratio_enabled = true;
     preferences.layout_css_backdrop_filter_enabled = true;
     preferences.layout_css_columns_enabled = true;
+    preferences.layout_css_ellipse_corners_enabled = true;
     preferences.layout_css_font_variations_enabled = true;
+    preferences.layout_css_webkit_text_fill_color_enabled = true;
+    preferences.layout_css_writing_mode_enabled = true;
     preferences.media_glvideo_enabled = true;
-    preferences.dom_webgpu_enabled = false;
+    preferences.dom_webgpu_enabled = true;
     preferences.dom_webgl2_enabled = true;
     preferences.network_use_webpki_roots = true;
     preferences.network_http_disk_cache = http_disk_cache_path;
     preferences.network_http_disk_cache_size = http_disk_cache_size;
 
-    // M4 performance & memory tuning
+    // M4/Pass-4 performance & memory tuning
     preferences.js_mem_gc_per_zone_enabled = true;
     preferences.js_mem_gc_compacting_enabled = false;
-    preferences.js_mem_gc_incremental_enabled = true;
-    preferences.js_mem_gc_urgent_threshold_mb = 32;
+    preferences.js_mem_gc_incremental_enabled = false;
+    preferences.js_mem_gc_urgent_threshold_mb = 64;
     preferences.js_mem_gc_high_frequency_low_limit_mb = 128;
     preferences.js_mem_gc_high_frequency_high_limit_mb = 512;
-    preferences.js_mem_gc_malloc_threshold_base_mb = 64;
+    preferences.js_mem_gc_malloc_threshold_base_mb = 96;
     preferences.js_mem_gc_empty_chunk_count_min = 0;
     preferences.js_baseline_jit_unsafe_eager_compilation_enabled = false;
     preferences.js_ion_unsafe_eager_compilation_enabled = false;
@@ -2355,7 +2384,8 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         .map(|n| n.get() as u64)
         .unwrap_or(3)
         .clamp(2, 4);
-    preferences.layout_parallelism_job_size_minimum = 16;
+    preferences.layout_parallelism_job_count_minimum = 16;
+    preferences.layout_parallelism_job_size_minimum = 128;
     preferences.thread_pool_canvas_workers = 4;
     preferences.thread_pool_webrender_workers_max = 6;
     preferences.network_http_cache_size = 16384;
@@ -2367,6 +2397,17 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         .preferences(preferences)
         .event_loop_waker(Box::new(waker.clone()))
         .build();
+
+    // Enable modern Stylo 0.25 CSS selector & styling features that are already implemented in Stylo
+    // but not yet mapped by Servo 0.9's top-level `Preferences` struct.
+    stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.contain.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.overscroll-behavior.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.scroll-behavior.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
 
     if config.sandbox {
         let sandbox_cfg = browser_ipc::sandbox::SandboxConfig {
@@ -3468,8 +3509,97 @@ fn handle_control_command(
                 wv.set_accessibility_active(active);
             }
         }
+        ShellToEngine::SetFingerprintConfig(cfg) => {
+            let live_eval = {
+                let mut tabs = shared.tabs.borrow_mut();
+                let Some(tab) = tabs.get_mut(&cfg.tab_id) else {
+                    return true;
+                };
+                if let (Some(ucm), Some(old_script)) = (&tab.ucm, tab.fingerprint_script.take()) {
+                    ucm.remove_script(old_script);
+                }
+                let script_js = if cfg.level == FingerprintLevel::Level0Off {
+                    None
+                } else {
+                    cfg.script_js
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                };
+                if let (Some(ucm), Some(js)) = (&tab.ucm, &script_js) {
+                    let handle = Rc::new(UserScript::from(js.clone()));
+                    ucm.add_script(handle.clone());
+                    tab.fingerprint_script = Some(handle);
+                }
+                tab.fingerprint_config = Some(cfg);
+                script_js.and_then(|js| tab.webview.clone().map(|wv| (wv, js)))
+            };
+            if let Some((wv, js)) = live_eval {
+                wv.evaluate_javascript(js, |_| {});
+            }
+        }
+        ShellToEngine::SetUserscripts(bundle) => {
+            let live_scripts = {
+                let mut tabs = shared.tabs.borrow_mut();
+                let Some(tab) = tabs.get_mut(&bundle.tab_id) else {
+                    return true;
+                };
+                if let Some(ucm) = &tab.ucm {
+                    for old in tab.userscript_handles.drain(..) {
+                        ucm.remove_script(old);
+                    }
+                } else {
+                    tab.userscript_handles.clear();
+                }
+                let mut wrapped_list = Vec::with_capacity(bundle.scripts.len());
+                for payload in &bundle.scripts {
+                    if payload.source_js.trim().is_empty() {
+                        continue;
+                    }
+                    let wrapped = wrap_userscript_for_ucm(payload);
+                    if let Some(ucm) = &tab.ucm {
+                        let handle = Rc::new(UserScript::from(wrapped.clone()));
+                        ucm.add_script(handle.clone());
+                        tab.userscript_handles.push(handle);
+                    }
+                    wrapped_list.push(wrapped);
+                }
+                tab.userscript_payloads = bundle.scripts;
+                tab.webview.clone().map(|wv| (wv, wrapped_list))
+            };
+            if let Some((wv, scripts)) = live_scripts {
+                for js in scripts {
+                    wv.evaluate_javascript(js, |_| {});
+                }
+            }
+        }
     }
     true
+}
+
+fn wrap_userscript_for_ucm(payload: &UserscriptPayload) -> String {
+    let mut body = payload.source_js.clone();
+    if payload.run_at.eq_ignore_ascii_case("document-end")
+        || payload.run_at.eq_ignore_ascii_case("document-idle")
+    {
+        body = format!(
+            "(() => {{\n\
+               const __run = () => {{\n{body}\n}};\n\
+               if (typeof document !== 'undefined' && document.readyState === 'loading') {{\n\
+                 document.addEventListener('DOMContentLoaded', __run, {{ once: true }});\n\
+               }} else {{\n\
+                 __run();\n\
+               }}\n\
+             }})();"
+        );
+    }
+    if payload.no_frames {
+        format!(
+            "if (typeof window === 'undefined' || window.top === window.self) {{\n{body}\n}}"
+        )
+    } else {
+        body
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3545,6 +3675,10 @@ fn create_or_replace_tab(
         applied_cosmetic_css: String::new(),
         applied_cosmetic_scriptlets: Vec::new(),
         mute_script: None,
+        fingerprint_config: None,
+        fingerprint_script: None,
+        userscript_payloads: Vec::new(),
+        userscript_handles: Vec::new(),
     };
 
     if let Some(old_tab) = shared.tabs.borrow_mut().insert(tab_id, tab_state)
@@ -3612,9 +3746,10 @@ fn build_webview_for_tab(
 
     let ucm = Rc::new(UserContentManager::new(servo));
     let combined_bootstrap_script = format!(
-        "{};\n{};\n{};\n{};\n{}",
+        "{};\n{};\n{};\n{};\n{};\n{}",
         build_eme_hook_script(&eme_nonce),
         build_compat_document_all_script(),
+        build_w3c_standards_compat_script(),
         dom_bridge::build_dom_bridge_userscript(&bridge_nonce),
         form_detector::build_form_detector_userscript(&autofill_nonce),
         form_detector::build_webauthn_hook_script(&webauthn_nonce),
@@ -3640,6 +3775,25 @@ fn build_webview_for_tab(
             tab.applied_cosmetic_css.clear();
             tab.applied_cosmetic_scriptlets.clear();
             tab.mute_script = mute_script;
+            tab.fingerprint_script = None;
+            if let Some(ref fp_cfg) = tab.fingerprint_config
+                && fp_cfg.level != FingerprintLevel::Level0Off
+                && let Some(ref js) = fp_cfg.script_js
+                && !js.trim().is_empty()
+            {
+                let handle = Rc::new(UserScript::from(js.clone()));
+                ucm.add_script(handle.clone());
+                tab.fingerprint_script = Some(handle);
+            }
+            tab.userscript_handles.clear();
+            for payload in &tab.userscript_payloads {
+                if payload.source_js.trim().is_empty() {
+                    continue;
+                }
+                let handle = Rc::new(UserScript::from(wrap_userscript_for_ucm(payload)));
+                ucm.add_script(handle.clone());
+                tab.userscript_handles.push(handle);
+            }
             tab.suspended = false;
             tab.constellation_ready = false;
             tab.pending_navigation = None;
@@ -4851,6 +5005,116 @@ fn build_compat_document_all_script() -> &'static str {
                     return proxy;\
                 },\
             });\
+        } catch (_) {}\
+    })();"
+}
+
+/// Installs general, standards-compliant W3C WebIDL APIs not yet exposed natively by Servo 0.9.0:
+/// - `Element.prototype.checkVisibility(options)` (CSSOM View)
+/// - `HTMLImageElement.prototype.loading` (WHATWG HTML lazy-loading attribute reflection)
+/// - `window.requestIdleCallback` / `cancelIdleCallback` (W3C Cooperative Scheduling)
+/// - `SVGGraphicsElement.prototype.getBBox()` (SVG 2 geometry bounding box)
+#[must_use]
+fn build_w3c_standards_compat_script() -> &'static str {
+    "(() => {\
+        try {\
+            if (typeof Element !== 'undefined' && Element.prototype && typeof Element.prototype.checkVisibility !== 'function') {\
+                Element.prototype.checkVisibility = function(opts) {\
+                    if (!this.isConnected) return false;\
+                    const o = opts || {};\
+                    const checkOp = !!(o.opacityProperty || o.checkOpacity);\
+                    const checkVis = !!(o.visibilityProperty || o.checkVisibilityCSS);\
+                    let cur = this;\
+                    while (cur && cur.nodeType === 1) {\
+                        const cs = window.getComputedStyle ? window.getComputedStyle(cur) : null;\
+                        if (cs) {\
+                            if (cs.display === 'none') return false;\
+                            if (cur !== this && cs.contentVisibility === 'hidden') return false;\
+                            if (checkOp && parseFloat(cs.opacity) === 0) return false;\
+                        }\
+                        cur = cur.parentElement;\
+                    }\
+                    if (checkVis && window.getComputedStyle) {\
+                        const cs = window.getComputedStyle(this);\
+                        if (cs && (cs.visibility === 'hidden' || cs.visibility === 'collapse')) return false;\
+                    }\
+                    return true;\
+                };\
+            }\
+            if (typeof HTMLImageElement !== 'undefined' && HTMLImageElement.prototype && !('loading' in HTMLImageElement.prototype)) {\
+                Object.defineProperty(HTMLImageElement.prototype, 'loading', {\
+                    configurable: true,\
+                    enumerable: true,\
+                    get() {\
+                        const v = this.getAttribute('loading');\
+                        return (v && v.toLowerCase() === 'lazy') ? 'lazy' : 'eager';\
+                    },\
+                    set(v) { this.setAttribute('loading', String(v)); }\
+                });\
+            }\
+            if (typeof window !== 'undefined' && typeof window.requestIdleCallback !== 'function') {\
+                let nextIdleId = 1;\
+                const idleTimers = new Map();\
+                window.requestIdleCallback = function(cb, opts) {\
+                    if (typeof cb !== 'function') throw new TypeError('Callback must be a function');\
+                    const id = nextIdleId++;\
+                    const timeout = (opts && typeof opts.timeout === 'number' && opts.timeout >= 0) ? opts.timeout : 0;\
+                    const scheduledAt = performance.now();\
+                    const handle = setTimeout(() => {\
+                        idleTimers.delete(id);\
+                        const start = performance.now();\
+                        const didTimeout = timeout > 0 && (start - scheduledAt) >= timeout;\
+                        cb({\
+                            didTimeout,\
+                            timeRemaining: () => Math.max(0, 50 - (performance.now() - start))\
+                        });\
+                    }, 1);\
+                    idleTimers.set(id, handle);\
+                    return id;\
+                };\
+                window.cancelIdleCallback = function(id) {\
+                    const h = idleTimers.get(id);\
+                    if (h !== undefined) { clearTimeout(h); idleTimers.delete(id); }\
+                };\
+            }\
+            const svgProto = (typeof SVGGraphicsElement !== 'undefined' && SVGGraphicsElement.prototype)\
+                || (typeof SVGElement !== 'undefined' && SVGElement.prototype);\
+            if (svgProto && typeof svgProto.getBBox !== 'function') {\
+                const numAttr = (el, k) => {\
+                    const v = el.getAttribute && el.getAttribute(k);\
+                    const n = v == null ? NaN : parseFloat(v);\
+                    return Number.isFinite(n) ? n : 0;\
+                };\
+                const makeRect = (x, y, w, h) => typeof DOMRect === 'function'\
+                    ? new DOMRect(x, y, w, h)\
+                    : { x, y, width: w, height: h, top: y, left: x, right: x + w, bottom: y + h };\
+                svgProto.getBBox = function() {\
+                    const tag = String(this.localName || this.tagName || '').toLowerCase();\
+                    if (tag === 'rect' || tag === 'image' || tag === 'foreignobject' || tag === 'use') {\
+                        return makeRect(numAttr(this, 'x'), numAttr(this, 'y'), numAttr(this, 'width'), numAttr(this, 'height'));\
+                    }\
+                    if (tag === 'circle') {\
+                        const cx = numAttr(this, 'cx'), cy = numAttr(this, 'cy'), r = Math.max(0, numAttr(this, 'r'));\
+                        return makeRect(cx - r, cy - r, r * 2, r * 2);\
+                    }\
+                    if (tag === 'ellipse') {\
+                        const cx = numAttr(this, 'cx'), cy = numAttr(this, 'cy');\
+                        const rx = Math.max(0, numAttr(this, 'rx')), ry = Math.max(0, numAttr(this, 'ry'));\
+                        return makeRect(cx - rx, cy - ry, rx * 2, ry * 2);\
+                    }\
+                    if (tag === 'line') {\
+                        const x1 = numAttr(this, 'x1'), y1 = numAttr(this, 'y1'), x2 = numAttr(this, 'x2'), y2 = numAttr(this, 'y2');\
+                        return makeRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));\
+                    }\
+                    if (typeof this.getBoundingClientRect === 'function') {\
+                        const r = this.getBoundingClientRect();\
+                        const owner = this.ownerSVGElement;\
+                        const o = owner && owner.getBoundingClientRect ? owner.getBoundingClientRect() : { left: 0, top: 0 };\
+                        return makeRect(r.left - o.left, r.top - o.top, r.width, r.height);\
+                    }\
+                    return makeRect(0, 0, 0, 0);\
+                };\
+            }\
         } catch (_) {}\
     })();"
 }

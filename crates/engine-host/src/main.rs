@@ -509,6 +509,9 @@ fn main() -> Result<()> {
                             info: None,
                         });
                     }
+                    ShellToEngine::SetFingerprintConfig(_) | ShellToEngine::SetUserscripts(_) => {
+                        // Test renderer does not execute JS; acknowledge cleanly.
+                    }
                     ShellToEngine::Shutdown => {
                         info!(pid, "engine-host shutting down cleanly");
                         let active = renderer.active_tab_id();

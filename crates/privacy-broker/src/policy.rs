@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use browser_core::ContainerId;
+use browser_core::{ContainerId, FingerprintLevel, FingerprintPolicy};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -195,6 +195,9 @@ pub struct PrivacyPolicy {
     pub default_tier: PrivacyTier,
     pub domain_overrides: BTreeMap<String, PrivacyTier>,
     pub custom_lists: Vec<FilterListSource>,
+    /// Controllable fingerprint resistance levels (`0`–`4`), global default + per-domain overrides.
+    #[serde(default)]
+    pub fingerprint: FingerprintPolicy,
 }
 
 impl Default for PrivacyPolicy {
@@ -203,6 +206,7 @@ impl Default for PrivacyPolicy {
             default_tier: PrivacyTier::Strict,
             domain_overrides: BTreeMap::new(),
             custom_lists: Vec::new(),
+            fingerprint: FingerprintPolicy::default(),
         }
     }
 }
@@ -264,6 +268,27 @@ impl PrivacyPolicy {
                 _ => return None,
             }
         }
+    }
+
+    /// Resolves the effective [`FingerprintLevel`] for `host` (per-domain override or global default).
+    #[must_use]
+    pub fn effective_fingerprint_level(&self, host: &str) -> FingerprintLevel {
+        self.fingerprint.effective_level(host)
+    }
+
+    /// Sets the global default [`FingerprintLevel`] (`0`–`4`).
+    pub fn set_fingerprint_level(&mut self, level: FingerprintLevel) {
+        self.fingerprint.default_level = level;
+    }
+
+    /// Sets a per-domain [`FingerprintLevel`] override (`0`–`4`) matching exact host & subdomains.
+    pub fn set_fingerprint_domain_override(&mut self, domain: &str, level: FingerprintLevel) {
+        self.fingerprint.set_domain_override(domain, level);
+    }
+
+    /// Clears a per-domain [`FingerprintLevel`] override if present.
+    pub fn clear_fingerprint_domain_override(&mut self, domain: &str) -> Option<FingerprintLevel> {
+        self.fingerprint.clear_domain_override(domain)
     }
 
     /// Returns all active filter list sources for `host` (preset + enabled custom lists).

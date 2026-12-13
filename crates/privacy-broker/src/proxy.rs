@@ -805,9 +805,15 @@ async fn handle_client(
         }
 
         let client_wants_keep_alive = client_requests_keep_alive(&req.headers);
-        let keep_open =
-            handle_plain_http(&mut client, req, &state, container_id, client_wants_keep_alive)
-                .await?;
+        let keep_open = handle_plain_http(
+            &mut client,
+            &mut client_buf,
+            req,
+            &state,
+            container_id,
+            client_wants_keep_alive,
+        )
+        .await?;
         if !keep_open {
             let _ = client.shutdown().await;
             return Ok(());
@@ -967,8 +973,28 @@ async fn handle_connect(
     Ok(())
 }
 
+fn is_websocket_upgrade_request(method: &str, headers: &[(String, String)]) -> bool {
+    if !method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    let has_ws_upgrade = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("upgrade")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+    });
+    if !has_ws_upgrade {
+        return false;
+    }
+    headers.iter().any(|(k, v)| {
+        (k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("proxy-connection"))
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+    })
+}
+
 async fn handle_plain_http(
     client: &mut TcpStream,
+    client_buf: &mut Vec<u8>,
     req: ParsedHttpRequest,
     state: &Arc<ProxyState>,
     container_id: ContainerId,
@@ -1104,17 +1130,20 @@ async fn handle_plain_http(
         .and_then(|u| u.host_str().map(normalize_host))
         .unwrap_or_else(|| target_host.clone());
 
-    let (preset, policy_gen) = {
+    let (preset, policy_gen, fp_level) = {
         let guard = state
             .broker
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tier = guard.effective_tier_for_context(&site_host, &target_host, &container_id);
-        (TierPreset::for_tier(tier), guard.policy_generation())
+        let fp_level = guard.effective_fingerprint_level(&site_host);
+        (TierPreset::for_tier(tier), guard.policy_generation(), fp_level)
     };
 
+    let is_ws_upgrade = is_websocket_upgrade_request(&req.method, &req.headers);
     let is_head = req.method.eq_ignore_ascii_case("HEAD");
-    let hot_cache_key = if !container_id.is_ephemeral()
+    let hot_cache_key = if !is_ws_upgrade
+        && !container_id.is_ephemeral()
         && request_allows_hot_cache(&req.method, &req.headers)
     {
         Some(HotCacheKey {
@@ -1165,9 +1194,18 @@ async fn handle_plain_http(
         path_and_query.push_str(q);
     }
 
+    // Apply Controllable Fingerprint Resistance outbound header sanitization (zero overhead at Level 0).
+    let mut outbound_headers = req.headers;
+    if fp_level != browser_core::FingerprintLevel::Level0Off {
+        crate::fingerprint::FingerprintDefense::sanitize_request_headers(
+            fp_level,
+            &mut outbound_headers,
+        );
+    }
+
     let mut out_head = format!("{} {} HTTP/1.1\r\n", req.method, path_and_query);
     let mut has_host = false;
-    for (k, v) in &req.headers {
+    for (k, v) in &outbound_headers {
         let lower = k.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -1177,13 +1215,13 @@ async fn handle_plain_http(
                 | "keep-alive"
                 | "te"
                 | "trailer"
-                | "upgrade"
                 | "sec-gpc"
                 | "dnt"
-        ) {
+        ) || (!is_ws_upgrade && lower == "upgrade")
+        {
             continue;
         }
-        if preset.html_filtering && lower == "accept-encoding" {
+        if !is_ws_upgrade && preset.html_filtering && lower == "accept-encoding" {
             // Request plain identity encoding so lol_html can rewrite text/html directly.
             continue;
         }
@@ -1221,14 +1259,20 @@ async fn handle_plain_http(
     if preset.dnt_header {
         out_head.push_str("DNT: 1\r\n");
     }
-    if preset.html_filtering {
+    if !is_ws_upgrade && preset.html_filtering {
         out_head.push_str("Accept-Encoding: identity\r\n");
     }
-    out_head.push_str("Connection: keep-alive\r\n\r\n");
+    if is_ws_upgrade {
+        out_head.push_str("Connection: Upgrade\r\n\r\n");
+    } else {
+        out_head.push_str("Connection: keep-alive\r\n\r\n");
+    }
 
     let mut upstream = None;
     let mut from_pool = false;
-    if let Some(pooled) = state.pool.take(&container_id, &target_host, target_port) {
+    if !is_ws_upgrade
+        && let Some(pooled) = state.pool.take(&container_id, &target_host, target_port)
+    {
         upstream = Some(pooled);
         from_pool = true;
     }
@@ -1320,6 +1364,30 @@ async fn handle_plain_http(
 
     if strip_yellowlist {
         resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"));
+    }
+
+    if is_ws_upgrade && status_code == 101 {
+        let mut upgrade_head = format!("HTTP/1.1 101 {reason}\r\n");
+        for (k, v) in &resp_headers {
+            upgrade_head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        upgrade_head.push_str("\r\n");
+        client.write_all(upgrade_head.as_bytes()).await?;
+        if !leftover.is_empty() {
+            client.write_all(&leftover).await?;
+        }
+        if !client_buf.is_empty() {
+            let buffered = std::mem::take(client_buf);
+            upstream.write_all(&buffered).await?;
+        }
+        let _ = tokio::io::copy_bidirectional_with_sizes(
+            client,
+            &mut upstream,
+            CONNECT_TUNNEL_BUF_BYTES,
+            CONNECT_TUNNEL_BUF_BYTES,
+        )
+        .await;
+        return Ok(false);
     }
 
     let upstream_keep_alive = response_allows_keep_alive(http_version, &resp_headers);
@@ -2214,6 +2282,11 @@ fn build_request_url(target: &str, headers: &[(String, String)]) -> Result<Strin
 }
 
 fn infer_resource_kind(headers: &[(String, String)], url: &Url) -> ResourceKind {
+    if header_value(headers, "upgrade")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("websocket"))
+    {
+        return ResourceKind::WebSocket;
+    }
     if let Some(dest) = header_value(headers, "sec-fetch-dest") {
         return match dest.to_ascii_lowercase().as_str() {
             "document" => ResourceKind::Document,
@@ -2867,6 +2940,108 @@ mod tests {
         let work_after_bump = fetch(port_a, "/asset.css").await;
         assert_ne!(work_after_bump, work_first);
         assert_eq!(upstream_hits.load(Ordering::Relaxed), 9);
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn proxy_tunnels_websocket_upgrade_and_blocks_sinkholed_ws_host() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    assert!(
+                        req.to_ascii_lowercase().contains("upgrade: websocket"),
+                        "expected Upgrade: websocket forwarded upstream, got:\n{req}"
+                    );
+                    assert!(
+                        req.to_ascii_lowercase().contains("connection: upgrade"),
+                        "expected Connection: Upgrade forwarded upstream, got:\n{req}"
+                    );
+                    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Echo raw WebSocket payload bytes back until client closes.
+                    let mut frame_buf = [0u8; 1024];
+                    if let Ok(m) = sock.read(&mut frame_buf).await
+                        && m > 0
+                    {
+                        let _ = sock.write_all(&frame_buf[..m]).await;
+                    }
+                });
+            }
+        });
+
+        let mock = MockDnsLookup::new();
+        mock.add_ip("ws.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST), 120);
+        mock.add_ip("tracker-ws.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST), 120);
+        let mut broker = PrivacyBroker::default();
+        broker.set_dns_uncloaker(DnsUncloaker::with_mock(mock));
+        broker
+            .sinkhole_mut()
+            .load_list("test-block", "tracker-ws.example.test\n");
+        let broker = Arc::new(RwLock::new(broker));
+
+        let (_proxy, proxy_addr, shutdown_tx) =
+            PrivacyBrokerProxy::start_handle(broker).await.unwrap();
+
+        // 1. Blocked host must be rejected with 403 before WebSocket upgrade.
+        let mut blocked = TcpStream::connect(proxy_addr).await.unwrap();
+        let blocked_req = format!(
+            "GET http://tracker-ws.example.test:{}/ws HTTP/1.1\r\nHost: tracker-ws.example.test:{}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        blocked.write_all(blocked_req.as_bytes()).await.unwrap();
+        let mut blocked_resp = Vec::new();
+        blocked.read_to_end(&mut blocked_resp).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&blocked_resp).starts_with("HTTP/1.1 403 Forbidden"),
+            "sinkholed WS host must be blocked"
+        );
+
+        // 2. Allowed host must receive 101 Switching Protocols and tunnel bidirectional frames.
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let ws_req = format!(
+            "GET http://ws.example.test:{}/ws HTTP/1.1\r\nHost: ws.example.test:{}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        client.write_all(ws_req.as_bytes()).await.unwrap();
+
+        let mut hs_buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !hs_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut chunk))
+                .await
+                .expect("timed out waiting for 101 handshake")
+                .unwrap();
+            assert!(n > 0, "unexpected EOF before 101 Switching Protocols");
+            hs_buf.extend_from_slice(&chunk[..n]);
+        }
+        let hs_str = String::from_utf8_lossy(&hs_buf);
+        assert!(
+            hs_str.starts_with("HTTP/1.1 101 Switching Protocols"),
+            "expected 101 response, got:\n{hs_str}"
+        );
+
+        let payload = b"\x81\x04ping";
+        client.write_all(payload).await.unwrap();
+        let mut echoed = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut echoed))
+            .await
+            .expect("timed out waiting for tunneled WS echo")
+            .unwrap();
+        assert_eq!(echoed.as_slice(), payload);
 
         let _ = shutdown_tx.send(());
     }
