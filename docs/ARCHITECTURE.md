@@ -1,20 +1,38 @@
 # Architecture — Profile C+ Rust Browser
 
-**Status:** Approved Baseline (Profile C+: Servo-First, GPUI Shell, Privacy-Native, Extension-Free)
+**Status:** Active Baseline (Profile C+: Servo-First, GPUI Shell, Privacy-Native, Extension-Free, MCP-First)
+**License:** `AGPL-3.0-only` (all first-party crates, verified by `scripts/check_licenses.py` alongside `LICENSE` and `THIRD_PARTY_NOTICES.md`)
 **Primary Targets:** macOS (Apple Silicon & Intel) and Linux (Wayland primary, X11 fallback). Windows is non-blocking/secondary.
 **Target Team Scope:** 1–2 systems engineers.
 
 ---
 
-## 1. Architectural Thesis
+## 1. Architectural Thesis & Core Requirements
 
-This browser is built around a single coherent principle: **own the browser core, network/privacy pipeline, UI chrome, credential/WebAuthn broker, and extensibility runtime in Rust, and delegate only web-standards rendering to Servo (`v0.9+`).**
+This browser is built around a single coherent principle: **own the browser core, network/privacy pipeline, UI chrome, credential/WebAuthn broker, AI agent control plane, and extensibility runtime in Rust, and delegate only web-standards rendering to Servo (`v0.9+`).**
+
+Two non-negotiable core requirements govern every milestone:
+- **North Star Performance (≥5% Ahead of Safari, Firefox & Chrome):** Beat all three mainstream browsers by at least 5% across Memory, Load Time, Latency, and Speed/Rendering on standardized workloads, guarded by an automated 4-browser benchmark harness and targeted WPT / BrowserBench compliance checks (see §1.1 and [docs/BENCHMARKS.md](BENCHMARKS.md)).
+- **Full MCP Controllability & Inspectability:** The browser is natively controllable and inspectable over a local `0600` Unix-socket MCP server (Standard & Compact/Pi modes) with full tab/group/navigation/input control, DOM/AXTree snapshots with stable `[eN]` refs, network/console/storage/privacy inspection, screenshots/Set-of-Mark overlays, deterministic `wait_settled`, and sink HITL (see §10).
 
 Three deliberate eliminations make this architecture achievable for a small team without collapsing under multi-engine FFI or proprietary compatibility debt:
 
 1. **No Firefox/Chrome WebExtensions runtime:** Built-in Rust privacy modules, native userscript/plugin capabilities, and direct open-source vault integration eliminate the multi-year ~70%-ceiling WebExtensions tax (as demonstrated by Kagi Orion).
 2. **No proprietary 1Password integration:** Direct integration with **KeePassXC** (open Unix socket + NaCl protocol) and pure-Rust **WebAuthn/Passkeys (`passkey-rs` + `authenticator-rs`)** eliminates closed-source MV2 shims, Apple/1Password binary allowlist gates, and CLI biometric popup storms.
 3. **No in-tab `WKWebView` or custom CEF fork:** Third-party macOS `WKWebView` cannot reliably play Netflix/Spotify FairPlay DRM (`S7361-1253`) and breaks uniform network filtering; custom CEF forks impose a perpetual Chromium build-farm and CVE tax. Keeping **Servo** as the sole rendering engine guarantees a **100% uniform Rust Network & Privacy Broker** and pure GPU viewport compositing inside **GPUI**.
+
+### 1.1 North Star Performance Targets (≥5% Ahead of Safari, Firefox & Chrome)
+
+**Quantitative Goal:** Beat **Safari**, **Firefox**, and **Chrome** by **at least 5%** across four primary axes on standardized macOS (Apple Silicon) and Linux workloads, verified continuously via an automated 4-browser benchmark harness + targeted WPT / BrowserBench compliance checks so optimizations never regress web standards:
+
+| Axis | Primary Metrics | Architectural Levers |
+| :--- | :--- | :--- |
+| **Memory** | Total process-tree RSS / physical footprint at idle, 1 tab, 10 tabs, and 25 tabs | Lean GPUI Rust shell, native `adblock-rust` + HaGeZi FST (~5–15 MB vs. 100–300 MB JS extensions), ephemeral dropped-`Store` Wasm plugins, idle tab parking/suspension, lazy-loaded/evicted Tier-2 ML |
+| **Load Time** | Cold & warm navigation → FCP, LCP, DOMContentLoaded, and `load` across local fixtures & real sites | Pre-TCP DNS sinkhole (`hickory-dns` + HaGeZi FST) + `adblock-rust` + LocalCDN cutting 30–60% third-party bloat, Happy Eyeballs (RFC 8305), persistent HTTP/DNS disk cache, omnibox frecency preconnect |
+| **Latency** | Input-to-paint (keystroke, click, scroll, tab switch, omnibox dropdown) p50 / p95 / p99; IPC round-trip | 120Hz Metal GPUI chrome, zero-copy `32BGRA` `IOSurface`/`DMA-BUF` (`readbacks=0`), `CVDisplayLink` vsync pacing + triple-buffered `IOSurfaceIsInUse()`, direct Mach-port IPC |
+| **Speed / Rendering** | 120Hz scroll frame time / dropped frames, Speedometer / BrowserBench / real-site interaction throughput, media decode | Tuned `--release` LTO builds (`browser-shell` + `servo-host`), parallel Stylo + WebRender GPU compositing, hardware video decode (VideoToolbox / VA-API), flamegraph-guided hot-path tuning |
+
+*Engineering Reality:* Because Servo shares SpiderMonkey/Stylo/WebRender lineage with Firefox, beating Firefox by ≥5% comes directly from leaner Rust shell/IPC overhead and native privacy stripping; beating **Safari** (deep Apple OS integration/JSC) and **Chrome** (V8) across every workload—especially JS-heavy SPAs—requires continuous flamegraph profiling, eliminating unnecessary proxy/IPC copies, and gating every milestone on the 4-browser regression harness. See [docs/BENCHMARKS.md](BENCHMARKS.md) for current measured Pass 1 results.
 
 ---
 
@@ -161,15 +179,25 @@ See [ADR 0006](adr/0006-layered-system1-ml-filtering.md) for full benchmarks and
 
 ---
 
-## 10. DevTools & First-Class AI Agent Control Plane
+## 10. Full MCP Controllability, Inspectability & Split-Plane DevTools
 
+**Hard Core Requirement:** Full native programmatic control and live introspection via **Model Context Protocol (MCP)** is a first-class architectural pillar—not an afterthought wrapper—serving coding/browser agents (**Claude Code, Antigravity, Pi Agent Harness, GPT**) and our own automated benchmark/regression tooling.
+
+- **Native Agent Control Plane (`crates/agent-control`):**
+  - **Transport & Auth:** Local **Unix domain socket (`0600`)** with short-lived, capability-scoped bearer tokens (never bound to unauthenticated localhost TCP by default).
+  - **Dual MCP Modes + Standards:** Exposes **Native MCP** in both **Standard Mode** (~12–18 granular typed tools) and **Compact/Pi Mode** (2–3 meta-tools costing ~250 context tokens), alongside **WebDriver BiDi** and W3C **WebMCP**.
+  - **Full Controllability Surface:**
+    - *Lifecycle & Organization:* Window/tab/container creation, tab-group management, activation, close, mute, zoom, and isolated **ephemeral agent tabs** with a live human-takeover banner.
+    - *Navigation & Input:* URL navigation, history back/forward/reload, deterministic **`wait_settled`** hydration/network-idle waits, pointer click/move/hover, keyboard/IME text entry, scroll, and element-targeted actions via stable `[eN]` refs.
+    - *Trusted Credential Fill:* Agent requests fill by origin/label while raw passwords/TOTP stay strictly inside `CredentialProvider` and never enter LLM context.
+  - **Full Inspectability Surface:**
+    - *DOM & Semantic Accessibility:* Compact **AXTree + semantic DOM snapshots** and incremental diffs with stable `[eN]` element refs and bounding boxes.
+    - *Visual Capture:* Zero-copy viewport screenshots and compositor-native **Set-of-Mark** labeled overlays.
+    - *Runtime Telemetry:* Structured ring buffers for **Network** requests/timings/Privacy Broker verdicts, **Console/JS exceptions**, **Storage/Cookies/Containers**, and **Performance/FPS** telemetry.
+  - **Prompt-Injection & Action Security:** Session-level taint tracking, explicit **capability sink HITL** prompts for sensitive actions (form submission, downloads, credential fill, cross-origin navigation), and Tier-2 **`Laya Guard`** screening.
 - **Split-Plane DevTools:**
   - **Unified Rust Shell Panels (GPUI):** Network Waterfall (correlated with HaGeZi/`adblock-rust`/ML filter decisions), Console/Exceptions ring buffer, Storage/Container inspector, Semantic AXTree inspector, and Agent Flight-Recorder/Replay.
   - **Docked Engine-Native Deep Inspector:** **Firefox DevTools over RDP** (Servo's native remote debugging protocol) for JS stepping, CSS cascade/grid overlays, and performance profiling.
-- **Agent Control Plane (Claude Code, Antigravity, Pi Agent Harness, GPT):**
-  - Local **Unix domain socket (`0600`)** with short-lived, capability-scoped auth tokens (never bound to unauthenticated TCP localhost by default).
-  - Speaks **Native MCP** (both **Standard Mode** ~12–18 typed tools AND **Compact/Pi Mode** 2–3 meta-tools costing ~250 context tokens), **WebDriver BiDi**, and W3C **WebMCP**.
-  - **Agent-Native Primitives:** Compact semantic AXTree snapshots + incremental diffs with stable `[eN]` element refs; compositor-native **Set-of-Mark** bounding-box overlays; deterministic `wait_settled` hydration waits; isolated ephemeral agent tabs with a live human-takeover banner; **trusted credential fill** (agent requests fill by site/label while raw passwords/TOTP stay strictly inside `CredentialProvider` and never enter LLM context); and **session taint tracking + capability sink HITL + `Laya Guard`** against prompt injection.
 
 ---
 
@@ -183,22 +211,29 @@ See [ADR 0007](adr/0007-deferred-web3-wallets.md). Zero Web3 code, dependencies,
 
 ```text
 rust-browser/
-├── Cargo.toml                         # Workspace root (resolver = "2", Rust 2024, excludes engines/servo-host)
+├── Cargo.toml                         # Workspace root (AGPL-3.0-only, resolver = "2", Rust 2024, excludes engines/servo-host)
+├── LICENSE                            # GNU Affero General Public License v3.0 (AGPL-3.0-only)
+├── THIRD_PARTY_NOTICES.md             # Audited third-party crate license attributions
 ├── flake.nix                          # Reproducible devShell: Rust 1.100.1 (fenix, needed by gpui-macros 0.3.0) + pkgs.cargo
 ├── docs/
 │   ├── ARCHITECTURE.md                # This document
-│   ├── ROADMAP.md                     # Milestone 0 spikes & Milestones 1–3
+│   ├── BENCHMARKS.md                  # Repeatable release benchmark methodology & measured baseline results
+│   ├── ROADMAP.md                     # Completed Pass 1, Pass 2 (MCP + 4-browser >=5% perf), & Milestones 3–5
 │   └── adr/                           # Architecture Decision Records (0001–0007)
+├── scripts/
+│   ├── check_licenses.py              # Enforces AGPL-3.0-only first-party & compatible third-party licenses
+│   ├── bench_vs_firefox.py            # Automated release benchmark harness (expanding to 4-browser Safari/Firefox/Chrome)
+│   └── scenarios/                     # Reproducible dark/light daily-driver, local bench, and YouTube UX scenarios
 ├── crates/
-│   ├── browser-core/                  # Shared domain types: tabs, containers, profiles, URL policy, EngineBackend trait
-│   ├── browser-ipc/                   # Typed IPC framing, Mach-port IOSurface / Linux SCM_RIGHTS DMA-BUF handoff
-│   ├── browser-shell/                 # Official GPUI 0.3.0 (runtime_shaders) app, chrome, popovers, NativeView presenter
+│   ├── browser-core/                  # Shared domain types: tabs, groups, containers, profiles, telemetry, EngineBackend trait
+│   ├── browser-ipc/                   # Typed IPC framing, Mach-port IOSurface, macOS Seatbelt SBPL sandbox, Linux DMA-BUF stub
+│   ├── browser-shell/                 # Official GPUI 0.3.0 (runtime_shaders) app, chrome, SQLite storage, downloads, NativeView
 │   ├── engine-host/                   # Out-of-process sandboxed renderer daemon (fast 32BGRA IOSurface test renderer)
-│   ├── privacy-broker/                # hickory-dns + HaGeZi FST + CNAME uncloaking + adblock-rust + lol-html + LocalCDN + ClearURLs
+│   ├── privacy-broker/                # hickory-dns + HaGeZi FST + CNAME uncloaking + PrivacyBrokerProxy + adblock + ClearURLs
 │   ├── credential-keepassxc/          # CredentialProvider trait, KeePassXC Unix socket/NaCl client, WebAuthnRouter (passkey-rs)
-│   ├── agent-control/                 # [M2] Unix-socket MCP (Standard & Compact/Pi), BiDi, AXTree diffs, taint/sink HITL
-│   ├── plugin-forge/                  # [M3] Ephemeral Wasmtime+WIT+Wizer-QuickJS host, oxc transpiler, CaMeL 2-pass Forge
-│   └── ml-filter/                     # [M3] Tier 1 (AdFlush GBDT + Model2Vec/Ettin + FTRL) & lazy Tier 2 (Laya / Laya Guard)
+│   ├── agent-control/                 # [Pass 2] Full Unix-socket MCP (Standard & Compact/Pi), BiDi, AXTree diffs, taint/sink HITL
+│   ├── plugin-forge/                  # [Pass 4] Ephemeral Wasmtime+WIT+Wizer-QuickJS host, oxc transpiler, CaMeL 2-pass Forge
+│   └── ml-filter/                     # [Pass 4] Tier 1 (AdFlush GBDT + Model2Vec/Ettin + FTRL) & lazy Tier 2 (Laya / Laya Guard)
 └── engines/
     └── servo-host/                    # Isolated Cargo package (own Cargo.lock) hosting servo 0.9.0 over browser-core/browser-ipc
 ```
