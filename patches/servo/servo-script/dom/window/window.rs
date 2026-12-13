@@ -36,7 +36,7 @@ use js::context::{JSContext, NoGC};
 use js::conversions::ToJSValConvertible;
 use js::glue::DumpJSStack;
 use js::jsapi::{
-    GCReason, GetObjectRealmOrNull, JSContext as RawJSContext, JSObject, SetRealmPrincipals,
+    GCReason, GetObjectRealmOrNull, Heap, JSContext as RawJSContext, JSObject, SetRealmPrincipals,
 };
 use js::jsval::{NullValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
@@ -453,6 +453,19 @@ pub(crate) struct Window {
     #[no_trace]
     #[conditional_malloc_size_of]
     user_scripts: Rc<Vec<UserScript>>,
+
+    /// Lazily created isolated SpiderMonkey global (`NewCompartmentAndZone`) for userscripts.
+    #[ignore_malloc_size_of = "mozjs"]
+    isolated_userscript_global: DomRefCell<Option<Box<Heap<*mut JSObject>>>>,
+
+    /// Compartment-private `{ invoke, resolve }` harness held strictly in Rust (never on `window`).
+    #[ignore_malloc_size_of = "mozjs"]
+    isolated_userscript_harness: DomRefCell<Option<Box<Heap<*mut JSObject>>>>,
+
+    /// RAII cleanup guard removing the isolated global pointer from the thread-local lookup table.
+    #[no_trace]
+    #[ignore_malloc_size_of = "small guard"]
+    isolated_userscript_guard: DomRefCell<Option<crate::dom::userscripts::IsolatedGlobalGuard>>,
 
     /// Window's GL context from application
     #[no_trace]
@@ -891,6 +904,24 @@ impl Window {
 
     pub(crate) fn userscripts(&self) -> &[UserScript] {
         &self.user_scripts
+    }
+
+    pub(crate) fn isolated_userscript_global(
+        &self,
+    ) -> &DomRefCell<Option<Box<Heap<*mut JSObject>>>> {
+        &self.isolated_userscript_global
+    }
+
+    pub(crate) fn isolated_userscript_harness(
+        &self,
+    ) -> &DomRefCell<Option<Box<Heap<*mut JSObject>>>> {
+        &self.isolated_userscript_harness
+    }
+
+    pub(crate) fn isolated_userscript_guard(
+        &self,
+    ) -> &DomRefCell<Option<crate::dom::userscripts::IsolatedGlobalGuard>> {
+        &self.isolated_userscript_guard
     }
 
     pub(crate) fn get_player_context(&self) -> WindowGLContext {
@@ -4318,6 +4349,9 @@ impl Window {
             exists_mut_observer: Cell::new(false),
             paint_api,
             user_scripts,
+            isolated_userscript_global: DomRefCell::new(None),
+            isolated_userscript_harness: DomRefCell::new(None),
+            isolated_userscript_guard: DomRefCell::new(None),
             player_context,
             throttled: Cell::new(false),
             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),

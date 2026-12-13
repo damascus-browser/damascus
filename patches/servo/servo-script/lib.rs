@@ -61,5 +61,9 @@ pub(crate) use crate::dom::bindings::inheritance::HasParent;
 pub(crate) use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 pub use crate::dom::html::form_controls::input_type::submit_input_type::DEFAULT_SUBMIT_VALUE as HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
 pub use crate::dom::serviceworker::serviceworker_manager::ServiceWorkerManager;
+pub use crate::dom::userscripts::{
+    GM_FLUSH_SENTINEL, ISOLATED_USERSCRIPT_PREFIX, SUBFRAME_ONLY_PREFIX, UserscriptGmCall,
+    UserscriptGmReply, enqueue_gm_reply, set_gm_request_handler,
+};
 pub use crate::engine::handle::JSEngineSetup;
 pub use crate::engine::init::init;

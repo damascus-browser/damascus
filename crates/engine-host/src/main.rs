@@ -516,7 +516,9 @@ fn main() -> Result<()> {
                             info: None,
                         });
                     }
-                    ShellToEngine::SetFingerprintConfig(_) | ShellToEngine::SetUserscripts(_) => {
+                    ShellToEngine::SetFingerprintConfig(_)
+                    | ShellToEngine::SetUserscripts(_)
+                    | ShellToEngine::UserscriptGmResponse { .. } => {
                         // Test renderer does not execute JS; acknowledge cleanly.
                     }
                     ShellToEngine::Shutdown => {

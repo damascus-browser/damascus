@@ -4657,6 +4657,31 @@ impl ScriptThread {
             return;
         };
 
+        if script == crate::dom::userscripts::GM_FLUSH_SENTINEL {
+            crate::dom::userscripts::flush_gm_replies(cx, &window);
+            let _ = self.senders.pipeline_to_constellation_sender.send((
+                webview_id,
+                pipeline_id,
+                ScriptToConstellationMessage::FinishJavaScriptEvaluation(
+                    evaluation_id,
+                    Ok(embedder_traits::JSValue::Undefined),
+                ),
+            ));
+            return;
+        }
+        if script.starts_with(crate::dom::userscripts::ISOLATED_USERSCRIPT_PREFIX) {
+            crate::dom::userscripts::execute_isolated_userscript(cx, &window, &script);
+            let _ = self.senders.pipeline_to_constellation_sender.send((
+                webview_id,
+                pipeline_id,
+                ScriptToConstellationMessage::FinishJavaScriptEvaluation(
+                    evaluation_id,
+                    Ok(embedder_traits::JSValue::Undefined),
+                ),
+            ));
+            return;
+        }
+
         let global_scope = window.as_global_scope();
         let mut realm = enter_auto_realm(cx, global_scope);
         let cx = &mut realm.current_realm();

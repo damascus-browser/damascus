@@ -44,7 +44,7 @@ pub(crate) enum ActiveOverlay {
     AutofillPopover,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum PaletteCommandKind {
     ReopenClosedTab,
     NewPrivateTab,
@@ -64,10 +64,15 @@ enum PaletteCommandKind {
     CloseGroup(browser_core::TabGroupId),
     MoveIntoFirstGroup(browser_core::TabGroupId),
     ParkBackgroundTab(TabId),
+    UserscriptMenuCommand {
+        script_id: String,
+        command_id: String,
+        caption: String,
+    },
 }
 
 struct PaletteCommand {
-    id: &'static str,
+    id: String,
     label: String,
     kind: PaletteCommandKind,
 }
@@ -97,28 +102,32 @@ pub(crate) fn format_byte_size(bytes: u64) -> String {
 }
 
 pub(crate) fn palette_action_row(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     label: impl Into<String>,
     selected: bool,
     p: ChromePalette,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
+    let mut row = div()
         .id(id)
         .h(px(30.0))
         .px(px(10.0))
         .rounded(px(6.0))
         .bg(if selected { p.accent_soft } else { p.pill_bg })
         .hover(|s| s.bg(p.pill_hover_bg))
-        .border_1()
-        .border_color(if selected { p.accent } else { p.border })
         .flex()
         .items_center()
         .text_xs()
         .text_color(p.text_primary)
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, on_click)
-        .child(label.into())
+        .child(label.into());
+    row = if selected {
+        row.border_2().border_color(p.accent)
+    } else {
+        row.border_1().border_color(p.border)
+    };
+    row
 }
 
 impl BrowserWindow {
@@ -282,29 +291,29 @@ impl BrowserWindow {
         let mut cmds = Vec::new();
         if self.tabs.closed_tab_count() > 0 {
             cmds.push(PaletteCommand {
-                id: "palette-reopen-tab",
+                id: "palette-reopen-tab".to_owned(),
                 label: "Tabs: Reopen Closed Tab".to_owned(),
                 kind: PaletteCommandKind::ReopenClosedTab,
             });
         }
         cmds.extend([
             PaletteCommand {
-                id: "palette-private-tab",
+                id: "palette-private-tab".to_owned(),
                 label: "Tabs: New Private Tab (Ephemeral)".to_owned(),
                 kind: PaletteCommandKind::NewPrivateTab,
             },
             PaletteCommand {
-                id: "nav-work-tab",
+                id: "nav-work-tab".to_owned(),
                 label: "Tabs: New Work Container Tab".to_owned(),
                 kind: PaletteCommandKind::NewWorkTab,
             },
             PaletteCommand {
-                id: "group-create",
+                id: "group-create".to_owned(),
                 label: "Tab Group: Create Group From Active Tab".to_owned(),
                 kind: PaletteCommandKind::CreateTabGroup,
             },
             PaletteCommand {
-                id: "tab-pin",
+                id: "tab-pin".to_owned(),
                 label: if active_tab.pinned {
                     "Tabs: Unpin Active Tab".to_owned()
                 } else {
@@ -313,7 +322,7 @@ impl BrowserWindow {
                 kind: PaletteCommandKind::TogglePinActiveTab,
             },
             PaletteCommand {
-                id: "tab-mute",
+                id: "tab-mute".to_owned(),
                 label: if active_tab.muted {
                     "Audio: Unmute Active Tab".to_owned()
                 } else {
@@ -322,17 +331,17 @@ impl BrowserWindow {
                 kind: PaletteCommandKind::ToggleMuteActiveTab,
             },
             PaletteCommand {
-                id: "palette-theme",
+                id: "palette-theme".to_owned(),
                 label: "View: Toggle Dark / Light Appearance".to_owned(),
                 kind: PaletteCommandKind::ToggleTheme,
             },
             PaletteCommand {
-                id: "palette-shield",
+                id: "palette-shield".to_owned(),
                 label: "Privacy: Open Privacy Shield".to_owned(),
                 kind: PaletteCommandKind::TogglePrivacyShield,
             },
             PaletteCommand {
-                id: "palette-forge-plugin",
+                id: "palette-forge-plugin".to_owned(),
                 label: if self.forge_ui.safe_mode {
                     "Plugins: Open Plugin Forge (Safe Mode)".to_owned()
                 } else {
@@ -341,7 +350,7 @@ impl BrowserWindow {
                 kind: PaletteCommandKind::OpenForge,
             },
             PaletteCommand {
-                id: "palette-userscripts",
+                id: "palette-userscripts".to_owned(),
                 label: if self.userscript_ui.safe_mode {
                     "Userscripts: Open Userscripts (Safe Mode)".to_owned()
                 } else {
@@ -350,7 +359,7 @@ impl BrowserWindow {
                 kind: PaletteCommandKind::OpenUserscripts,
             },
             PaletteCommand {
-                id: "palette-devtools",
+                id: "palette-devtools".to_owned(),
                 label: if cfg!(target_os = "macos") {
                     "View: Toggle Developer Tools (⌘⌥I)".to_owned()
                 } else {
@@ -359,12 +368,12 @@ impl BrowserWindow {
                 kind: PaletteCommandKind::ToggleDevTools,
             },
             PaletteCommand {
-                id: "palette-open-html",
+                id: "palette-open-html".to_owned(),
                 label: "File: Open Local File…".to_owned(),
                 kind: PaletteCommandKind::OpenLocalFile,
             },
             PaletteCommand {
-                id: "palette-save-session",
+                id: "palette-save-session".to_owned(),
                 label: "File: Save Session…".to_owned(),
                 kind: PaletteCommandKind::SaveSession,
             },
@@ -372,23 +381,23 @@ impl BrowserWindow {
 
         if let Some(gid) = active_tab.group_id {
             cmds.push(PaletteCommand {
-                id: "group-color",
+                id: "group-color".to_owned(),
                 label: "Tab Group: Cycle Group Color".to_owned(),
                 kind: PaletteCommandKind::CycleGroupColor(gid),
             });
             cmds.push(PaletteCommand {
-                id: "group-ungroup",
+                id: "group-ungroup".to_owned(),
                 label: "Tab Group: Remove Tab From Group".to_owned(),
                 kind: PaletteCommandKind::UngroupActiveTab,
             });
             cmds.push(PaletteCommand {
-                id: "group-close",
+                id: "group-close".to_owned(),
                 label: "Tab Group: Close Entire Group".to_owned(),
                 kind: PaletteCommandKind::CloseGroup(gid),
             });
         } else if let Some(first_gid) = self.tabs.groups().first().map(|g| g.id) {
             cmds.push(PaletteCommand {
-                id: "group-move-into",
+                id: "group-move-into".to_owned(),
                 label: "Tab Group: Move Tab Into First Group".to_owned(),
                 kind: PaletteCommandKind::MoveIntoFirstGroup(first_gid),
             });
@@ -401,10 +410,35 @@ impl BrowserWindow {
             .find(|t| t.id != active_id && t.lifecycle != TabLifecycleState::Parked)
         {
             cmds.push(PaletteCommand {
-                id: "tab-park-bg",
+                id: "tab-park-bg".to_owned(),
                 label: "Memory: Park Background Tab".to_owned(),
                 kind: PaletteCommandKind::ParkBackgroundTab(bg_tab.id),
             });
+        }
+
+        if !self.userscript_ui.safe_mode {
+            for (idx, reg_cmd) in self
+                .userscript_ui
+                .registered_menu_commands
+                .iter()
+                .enumerate()
+            {
+                let suffix = reg_cmd
+                    .access_key
+                    .as_deref()
+                    .filter(|k| !k.is_empty())
+                    .map(|k| format!(" ({k})"))
+                    .unwrap_or_default();
+                cmds.push(PaletteCommand {
+                    id: format!("gm-menu-cmd-{idx}"),
+                    label: format!("Userscript: {}{suffix}", reg_cmd.caption),
+                    kind: PaletteCommandKind::UserscriptMenuCommand {
+                        script_id: reg_cmd.script_id.clone(),
+                        command_id: reg_cmd.command_id.clone(),
+                        caption: reg_cmd.caption.clone(),
+                    },
+                });
+            }
         }
 
         cmds
@@ -528,6 +562,32 @@ impl BrowserWindow {
                 self.toggle_park_tab_by_id(bg_id, cx);
                 self.close_transient_popovers();
             }
+            PaletteCommandKind::UserscriptMenuCommand {
+                script_id,
+                command_id,
+                caption,
+            } => {
+                self.status_note = format!("Triggered userscript command: {caption}");
+                if let Some(sup) = &self.supervisor {
+                    let event_js = format!(
+                        "window.dispatchEvent(new CustomEvent('rust-browser-gm-menu-command', {{ detail: {{ scriptId: {}, commandId: {} }} }}));",
+                        serde_json::to_string(&script_id).unwrap_or_else(|_| "\"\"".to_owned()),
+                        serde_json::to_string(&command_id).unwrap_or_else(|_| "\"\"".to_owned()),
+                    );
+                    let req_id = self.pending_rpcs.alloc_id();
+                    sup.send_to_tab(
+                        active_id,
+                        browser_ipc::ShellToEngine::EvalJs {
+                            request_id: req_id,
+                            tab_id: active_id,
+                            script: event_js,
+                            await_promise: false,
+                        },
+                    );
+                }
+                self.close_transient_popovers();
+                cx.notify();
+            }
         }
     }
 
@@ -558,7 +618,7 @@ impl BrowserWindow {
             let active_tab = self.tabs.active_tab().clone();
             let cmds = self.build_palette_commands(&active_tab);
             if let Some(cmd) = cmds.get(selected_index) {
-                self.execute_palette_command(cmd.kind, window, cx);
+                self.execute_palette_command(cmd.kind.clone(), window, cx);
             }
         }
     }
@@ -668,6 +728,7 @@ impl BrowserWindow {
                     p,
                     top_chrome_offset,
                     win_w,
+                    win_h,
                     max_popover_h,
                     cx,
                 ));
@@ -828,6 +889,7 @@ impl BrowserWindow {
         p: ChromePalette,
         top_chrome_offset: f32,
         win_w: f32,
+        win_h: f32,
         max_popover_h: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -850,6 +912,7 @@ impl BrowserWindow {
             })
             .unwrap_or((FingerprintLevel::Level2BalancedFarbling, false));
 
+        let compact_height = win_h <= 640.0;
         let pop_w = 372.0_f32.min((win_w - 28.0).max(260.0));
         let mut popover = div()
             .id("privacy-shield-popover")
@@ -860,7 +923,9 @@ impl BrowserWindow {
             .w(px(pop_w))
             .max_h(px(max_popover_h))
             .overflow_y_scroll()
-            .p(px(14.0))
+            .px(px(14.0))
+            .pt(px(if compact_height { 10.0 } else { 14.0 }))
+            .pb(px(14.0))
             .rounded(px(12.0))
             .bg(p.overlay_bg)
             .border_1()
@@ -868,7 +933,7 @@ impl BrowserWindow {
             .shadow_lg()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(if compact_height { 7.0 } else { 10.0 }))
             .child(
                 div()
                     .flex()
@@ -1075,6 +1140,8 @@ impl BrowserWindow {
                     )),
             );
 
+        // Cap inline recent filter events on short (600px) windows so no row is clipped at the scroll cutline.
+        let max_inline_events = if compact_height { 2 } else { 6 };
         let mut events_box = div().flex().flex_col().gap(px(4.0));
         if recent_events.is_empty() {
             events_box = events_box.child(
@@ -1084,7 +1151,7 @@ impl BrowserWindow {
                     .child("No blocked trackers or filter events on this page yet."),
             );
         } else {
-            for ev in recent_events.into_iter().rev() {
+            for ev in recent_events.into_iter().rev().take(max_inline_events) {
                 let rule_txt = ev.rule.unwrap_or_else(|| "allow".to_owned());
                 events_box = events_box.child(
                     div()
@@ -1168,14 +1235,14 @@ impl BrowserWindow {
             );
 
         for (idx, cmd) in cmds.into_iter().enumerate() {
-            let kind = cmd.kind;
+            let kind = cmd.kind.clone();
             palette = palette.child(palette_action_row(
-                cmd.id,
+                gpui::SharedString::from(cmd.id),
                 cmd.label,
                 idx == selected_index,
                 p,
                 cx.listener(move |this, _, window, cx| {
-                    this.execute_palette_command(kind, window, cx);
+                    this.execute_palette_command(kind.clone(), window, cx);
                 }),
             ));
         }

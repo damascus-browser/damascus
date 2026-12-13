@@ -10,8 +10,10 @@ use browser_ipc::UserscriptPayload;
 use gpui::{AnyElement, App, MouseButton, MouseDownEvent, Window, deferred, div, prelude::*, px};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use userscript_engine::{
-    CompiledScriptMatcher, UserscriptInstallDiff, UserscriptRegistry, UserscriptStorage,
+    CompiledScriptMatcher, GmBridge, GmBridgePolicy, GmBridgeRequest, RegisteredMenuCommand,
+    UserscriptInstallDiff, UserscriptMetadata, UserscriptRegistry, UserscriptStorage,
     build_isolated_world_bundle,
 };
 
@@ -37,12 +39,14 @@ pub struct UserscriptPanelState {
     db_path: PathBuf,
     storage_path: PathBuf,
     registry: Option<UserscriptRegistry>,
-    storage: Option<UserscriptStorage>,
+    storage: Option<Arc<Mutex<UserscriptStorage>>>,
+    gm_bridge: Option<Arc<GmBridge>>,
     compiled_cache: Vec<CachedCompiledUserscript>,
     cache_dirty: bool,
     pub pending_diff: Option<UserscriptInstallDiff>,
     pub pending_source: Option<String>,
     pub installed_summaries: Vec<(String, String, String, bool)>,
+    pub registered_menu_commands: Vec<RegisteredMenuCommand>,
     pub status_message: String,
 }
 
@@ -62,11 +66,13 @@ impl UserscriptPanelState {
             storage_path: profile_dir.join("userscripts_kv.sqlite"),
             registry: None,
             storage: None,
+            gm_bridge: None,
             compiled_cache: Vec::new(),
             cache_dirty: true,
             pending_diff: None,
             pending_source: None,
             installed_summaries: Vec::new(),
+            registered_menu_commands: Vec::new(),
             status_message,
         }
     }
@@ -84,14 +90,99 @@ impl UserscriptPanelState {
             .ok_or_else(|| anyhow::anyhow!("userscript registry uninitialized"))
     }
 
-    fn ensure_storage(&mut self) -> Result<&UserscriptStorage> {
+    fn ensure_storage(&mut self) -> Result<Arc<Mutex<UserscriptStorage>>> {
         if self.storage.is_none() {
             let st = UserscriptStorage::open(&self.storage_path)?;
-            self.storage = Some(st);
+            self.storage = Some(Arc::new(Mutex::new(st)));
         }
         self.storage
             .as_ref()
+            .map(Arc::clone)
             .ok_or_else(|| anyhow::anyhow!("userscript storage uninitialized"))
+    }
+
+    fn ensure_gm_bridge(&mut self) -> Result<Arc<GmBridge>> {
+        if self.gm_bridge.is_none() {
+            let storage = self.ensure_storage()?;
+            let bridge = GmBridge::new(storage, GmBridgePolicy::default());
+            self.gm_bridge = Some(Arc::new(bridge));
+        }
+        self.gm_bridge
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| anyhow::anyhow!("userscript GM bridge uninitialized"))
+    }
+
+    /// Marks the compiled-userscript cache dirty so updated KV snapshots rebuild on next navigation.
+    pub fn mark_cache_dirty(&mut self) {
+        self.cache_dirty = true;
+    }
+
+    /// Synchronizes registered `GM_registerMenuCommand` entries into UI state for `Cmd+Shift+P`.
+    pub fn refresh_menu_commands(&mut self) {
+        if let Some(ref bridge) = self.gm_bridge {
+            self.registered_menu_commands = bridge.menu_commands();
+        }
+    }
+
+    /// Parses an incoming engine `UserscriptGmRequest` (`op`, `payload_json`) into a typed
+    /// [`GmBridgeRequest`], enforcing the trusted `page_origin` on `xml_http_request`.
+    pub fn parse_gm_request(
+        op: &str,
+        payload_json: &str,
+        page_origin: &str,
+    ) -> std::result::Result<GmBridgeRequest, String> {
+        let mut val: serde_json::Value = if payload_json.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(payload_json)
+                .map_err(|e| format!("invalid GM_* payload JSON: {e}"))?
+        };
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| "GM_* payload must be a JSON object".to_owned())?;
+        if !obj.contains_key("op") && !op.trim().is_empty() {
+            obj.insert("op".to_owned(), serde_json::Value::String(op.to_owned()));
+        }
+        if obj.get("op").and_then(serde_json::Value::as_str) == Some("xml_http_request") {
+            // Always bind `page_origin` from the trusted browser tab URL (never script-spoofable).
+            obj.insert(
+                "page_origin".to_owned(),
+                serde_json::Value::String(page_origin.to_owned()),
+            );
+        }
+        serde_json::from_value::<GmBridgeRequest>(val)
+            .map_err(|e| format!("unsupported or malformed GM_* request '{op}': {e}"))
+    }
+
+    /// Validates a live `GM_*` IPC request against `--safe-mode`, installed/enabled script state,
+    /// and payload schema, returning the [`GmBridge`], verified [`UserscriptMetadata`], and typed
+    /// [`GmBridgeRequest`] ready for async off-UI-thread execution on Tokio.
+    pub fn prepare_gm_dispatch(
+        &mut self,
+        script_id: &str,
+        op: &str,
+        payload_json: &str,
+        page_origin: &str,
+    ) -> std::result::Result<(Arc<GmBridge>, UserscriptMetadata, GmBridgeRequest), String> {
+        if self.safe_mode {
+            return Err("Safe Mode is active: all userscript GM_* APIs are disabled".to_owned());
+        }
+        let req = Self::parse_gm_request(op, payload_json, page_origin)?;
+        let reg = self
+            .ensure_registry()
+            .map_err(|e| format!("userscript registry unavailable: {e}"))?;
+        let installed = reg
+            .list_installed()
+            .map_err(|e| format!("failed to list installed userscripts: {e}"))?;
+        let entry = installed
+            .into_iter()
+            .find(|s| s.script_id == script_id && s.enabled)
+            .ok_or_else(|| format!("userscript '{script_id}' is not installed or is disabled"))?;
+        let bridge = self
+            .ensure_gm_bridge()
+            .map_err(|e| format!("userscript GM bridge unavailable: {e}"))?;
+        Ok((bridge, entry.parsed.metadata, req))
     }
 
     /// Opens or closes the Userscripts overlay from trusted chrome (`Cmd+Shift+P -> Userscripts`).
@@ -219,28 +310,29 @@ impl UserscriptPanelState {
         if installed.is_empty() {
             return;
         }
-        let _ = self.ensure_storage();
+        let storage_arc = self.ensure_storage().ok();
         for entry in installed.into_iter().filter(|e| e.enabled) {
             let Ok(matcher) = CompiledScriptMatcher::compile(&entry.parsed.metadata) else {
                 continue;
             };
-            let kv_snapshot = self
-                .storage
+            let kv_snapshot = storage_arc
                 .as_ref()
-                .and_then(|st| st.export_sync_snapshot(&entry.script_id).ok())
+                .and_then(|st| {
+                    st.lock()
+                        .ok()
+                        .and_then(|g| g.export_sync_snapshot(&entry.script_id).ok())
+                })
                 .unwrap_or_default();
             let mut required_sources = Vec::with_capacity(entry.parsed.metadata.requires.len());
             let mut require_missing = false;
             for req in &entry.parsed.metadata.requires {
-                match self
-                    .storage
-                    .as_ref()
-                    .and_then(|st| {
-                        st.get_verified_asset(&req.url, req.expected_sha256.as_deref())
+                match storage_arc.as_ref().and_then(|st| {
+                    st.lock().ok().and_then(|g| {
+                        g.get_verified_asset(&req.url, req.expected_sha256.as_deref())
                             .ok()
                             .flatten()
                     })
-                {
+                }) {
                     Some(asset) => {
                         if let Ok(text) = String::from_utf8(asset.bytes) {
                             required_sources.push(text);
@@ -260,10 +352,12 @@ impl UserscriptPanelState {
             }
             let mut resources = BTreeMap::new();
             for res in &entry.parsed.metadata.resources {
-                if let Some(asset) = self.storage.as_ref().and_then(|st| {
-                    st.get_verified_asset(&res.url, res.expected_sha256.as_deref())
-                        .ok()
-                        .flatten()
+                if let Some(asset) = storage_arc.as_ref().and_then(|st| {
+                    st.lock().ok().and_then(|g| {
+                        g.get_verified_asset(&res.url, res.expected_sha256.as_deref())
+                            .ok()
+                            .flatten()
+                    })
                 }) && let Ok(text) = String::from_utf8(asset.bytes)
                 {
                     resources.insert(res.name.clone(), text);
@@ -652,5 +746,121 @@ mod tests {
             .preview_sample_for_origin("https://docs.rs")
             .expect("preview still works in safe mode");
         assert!(safe_ui.approve_pending_install().is_err());
+    }
+
+    #[test]
+    fn gm_ipc_dispatch_enforces_grants_ssrf_kv_menu_and_safe_mode() {
+        let dir = tempdir().expect("tempdir");
+        let mut ui = UserscriptPanelState::new(dir.path().to_path_buf(), false);
+        let script = "// ==UserScript==\n\
+                      // @name         Pass6 GM IPC Test\n\
+                      // @namespace    https://rust-browser.local/test\n\
+                      // @version      1.0.0\n\
+                      // @match        https://example.org/*\n\
+                      // @grant        GM_getValue\n\
+                      // @grant        GM_setValue\n\
+                      // @grant        GM_listValues\n\
+                      // @grant        GM_addStyle\n\
+                      // @grant        GM_registerMenuCommand\n\
+                      // @grant        GM_xmlhttpRequest\n\
+                      // @connect      api.example.org\n\
+                      // ==/UserScript==\n\
+                      GM_addStyle('body { opacity: 1; }');\n";
+        let diff = ui.preview_userscript_source(script).expect("preview");
+        let script_id = diff.script_id.clone();
+        ui.approve_pending_install().expect("install");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        // 1. Persistent SQLite KV set/get/list roundtrip
+        let (bridge, meta, req) = ui
+            .prepare_gm_dispatch(
+                &script_id,
+                "set_value",
+                r#"{"key":"theme","value":"solarized"}"#,
+                "https://example.org",
+            )
+            .expect("prepare set_value");
+        let resp = rt.block_on(bridge.handle(&meta, req)).expect("set_value ok");
+        assert!(matches!(resp, userscript_engine::GmBridgeResponse::Bool { ok: true }));
+
+        let (bridge, meta, req) = ui
+            .prepare_gm_dispatch(
+                &script_id,
+                "get_value",
+                r#"{"key":"theme","default_value":null}"#,
+                "https://example.org",
+            )
+            .expect("prepare get_value");
+        let resp = rt.block_on(bridge.handle(&meta, req)).expect("get_value ok");
+        assert!(matches!(
+            resp,
+            userscript_engine::GmBridgeResponse::Value { value } if value == "solarized"
+        ));
+
+        // 2. GM_registerMenuCommand surfaces into registered_menu_commands
+        let (bridge, meta, req) = ui
+            .prepare_gm_dispatch(
+                &script_id,
+                "register_menu_command",
+                r#"{"caption":"Toggle Zen Reader","access_key":"z"}"#,
+                "https://example.org",
+            )
+            .expect("prepare register_menu_command");
+        let resp = rt.block_on(bridge.handle(&meta, req)).expect("register ok");
+        assert!(matches!(
+            resp,
+            userscript_engine::GmBridgeResponse::MenuCommandRegistered { .. }
+        ));
+        ui.refresh_menu_commands();
+        assert_eq!(ui.registered_menu_commands.len(), 1);
+        assert_eq!(ui.registered_menu_commands[0].caption, "Toggle Zen Reader");
+
+        // 3. Un-granted GM_setClipboard is denied by GmBridge
+        let (bridge, meta, req) = ui
+            .prepare_gm_dispatch(
+                &script_id,
+                "set_clipboard",
+                r#"{"data":"secret","mime_type":"text/plain"}"#,
+                "https://example.org",
+            )
+            .expect("prepare set_clipboard");
+        assert!(rt.block_on(bridge.handle(&meta, req)).is_err());
+
+        // 4. SSRF cloud metadata + undeclared @connect host are blocked fail-closed
+        let (bridge, meta, req) = ui
+            .prepare_gm_dispatch(
+                &script_id,
+                "xml_http_request",
+                r#"{"request":{"method":"GET","url":"http://169.254.169.254/latest/meta-data/"}}"#,
+                "https://example.org",
+            )
+            .expect("prepare ssrf xhr");
+        assert!(rt.block_on(bridge.handle(&meta, req)).is_err());
+
+        let (bridge, meta, req) = ui
+            .prepare_gm_dispatch(
+                &script_id,
+                "xml_http_request",
+                r#"{"request":{"method":"GET","url":"https://evil.invalid/exfil"}}"#,
+                "https://example.org",
+            )
+            .expect("prepare undeclared connect xhr");
+        assert!(rt.block_on(bridge.handle(&meta, req)).is_err());
+
+        // 5. Safe Mode rejects ALL GM_* dispatches fail-closed
+        ui.set_safe_mode(true);
+        let safe_err = ui
+            .prepare_gm_dispatch(
+                &script_id,
+                "get_value",
+                r#"{"key":"theme"}"#,
+                "https://example.org",
+            )
+            .expect_err("safe mode must block GM_*");
+        assert!(safe_err.contains("Safe Mode"));
     }
 }

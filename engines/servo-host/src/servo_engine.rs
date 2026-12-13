@@ -94,6 +94,7 @@ enum WakeMsg {
         load_id: u64,
         response: Option<PrivacyResponse>,
     },
+    UserscriptGmRequest(script::UserscriptGmCall),
 }
 
 struct PrivacyEvalJob {
@@ -2078,15 +2079,17 @@ impl WebViewDelegate for EngineWebViewDelegate {
         if let Some(servo) = self.servo.upgrade() {
             let child_ucm = Rc::new(UserContentManager::new(&servo));
             let combined_bootstrap_script = format!(
-                "{};\n{};\n{};\n{};\n{};\n{}",
+                "{};\n{};\n{};\n{};\n{}",
                 build_eme_hook_script(&eme_nonce),
                 build_compat_document_all_script(),
                 build_w3c_standards_compat_script(),
-                dom_bridge::build_dom_bridge_subframe_userscript(&bridge_nonce),
                 form_detector::build_form_detector_userscript(&autofill_nonce),
                 form_detector::build_webauthn_hook_script(&webauthn_nonce),
             );
             child_ucm.add_script(Rc::new(UserScript::from(combined_bootstrap_script)));
+            child_ucm.add_script(Rc::new(UserScript::from(
+                dom_bridge::build_dom_bridge_subframe_userscript(&bridge_nonce),
+            )));
             if default_muted {
                 let script = Rc::new(UserScript::from(build_mute_script(true)));
                 child_ucm.add_script(script.clone());
@@ -2531,9 +2534,9 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.layout_threads = std::thread::available_parallelism()
         .map(|n| n.get() as u64)
         .unwrap_or(3)
-        .clamp(2, 4);
-    preferences.layout_parallelism_job_count_minimum = 16;
-    preferences.layout_parallelism_job_size_minimum = 128;
+        .clamp(2, 6);
+    preferences.layout_parallelism_job_count_minimum = 8;
+    preferences.layout_parallelism_job_size_minimum = 32;
     preferences.thread_pool_canvas_workers = 4;
     preferences.thread_pool_webrender_workers_max = 6;
     preferences.network_http_cache_size = 16384;
@@ -2617,6 +2620,12 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         shared: shared.clone(),
         servo: Rc::downgrade(&servo),
     });
+
+    // Register native isolated-compartment `GM_*` host request callback (never exposed to page JS).
+    let gm_wake_tx = wake_tx.clone();
+    script::set_gm_request_handler(Box::new(move |call| {
+        let _ = gm_wake_tx.try_send(WakeMsg::UserscriptGmRequest(call));
+    }));
 
     // Forward incoming `ShellToEngine` IPC commands onto the unified wake channel.
     let ipc_wake_tx = wake_tx.clone();
@@ -2744,6 +2753,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         let mut pending_resizes: HashMap<TabId, ViewportSize> = HashMap::new();
         let mut control_msgs = Vec::new();
         let mut privacy_results = Vec::new();
+        let mut gm_requests = Vec::new();
 
         for msg in first_msg.into_iter().chain(wake_rx.try_iter()) {
             match msg {
@@ -2768,11 +2778,18 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
                 WakeMsg::PrivacyResult { load_id, response } => {
                     privacy_results.push((load_id, response));
                 }
+                WakeMsg::UserscriptGmRequest(call) => {
+                    gm_requests.push(call);
+                }
             }
         }
 
         for (load_id, response) in privacy_results {
             shared.resolve_privacy_result(load_id, response);
+        }
+
+        for call in gm_requests {
+            forward_userscript_gm_request(&shared, call);
         }
 
         for cmd in control_msgs {
@@ -2830,6 +2847,10 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
                 }
                 WakeMsg::ControlClosed => {
                     running = false;
+                }
+                WakeMsg::UserscriptGmRequest(call) => {
+                    forward_userscript_gm_request(&shared, call);
+                    needs_spin = true;
                 }
             }
         }
@@ -3775,17 +3796,97 @@ fn handle_control_command(
                 }
             }
         }
+        ShellToEngine::UserscriptGmResponse {
+            request_id,
+            tab_id,
+            ok,
+            result_json,
+            error,
+        } => {
+            let webview = shared
+                .tabs
+                .borrow()
+                .get(&tab_id)
+                .and_then(|t| t.webview.clone());
+            if let Some(wv) = webview {
+                script::enqueue_gm_reply(
+                    wv.id(),
+                    script::UserscriptGmReply {
+                        request_id,
+                        ok,
+                        result_json,
+                        error,
+                    },
+                );
+                wv.evaluate_javascript(script::GM_FLUSH_SENTINEL, |_| {});
+            }
+        }
     }
     true
 }
 
+fn forward_userscript_gm_request(shared: &Rc<SharedEngineState>, call: script::UserscriptGmCall) {
+    let Some(tab_id) = shared.tab_id_for_webview(call.webview_id) else {
+        return;
+    };
+    let (script_installed, webview) = {
+        let tabs = shared.tabs.borrow();
+        match tabs.get(&tab_id) {
+            Some(tab) => (
+                tab.userscript_payloads
+                    .iter()
+                    .any(|p| p.script_id == call.script_id),
+                tab.webview.clone(),
+            ),
+            None => (false, None),
+        }
+    };
+    if !script_installed {
+        if let Some(wv) = webview {
+            script::enqueue_gm_reply(
+                wv.id(),
+                script::UserscriptGmReply {
+                    request_id: call.request_id,
+                    ok: false,
+                    result_json: String::new(),
+                    error: Some(format!(
+                        "userscript '{}' is not installed on tab {}",
+                        call.script_id, tab_id
+                    )),
+                },
+            );
+            wv.evaluate_javascript(script::GM_FLUSH_SENTINEL, |_| {});
+        }
+        return;
+    }
+    shared.emit(EngineToShell::UserscriptGmRequest {
+        request_id: call.request_id,
+        tab_id,
+        script_id: call.script_id,
+        op: call.op,
+        payload_json: call.payload_json,
+    });
+}
+
 fn wrap_userscript_for_ucm(payload: &UserscriptPayload) -> String {
+    if !payload.inject_into.eq_ignore_ascii_case("page") {
+        // Route into the per-Window isolated SpiderMonkey compartment
+        // (`CompartmentSpecifier::NewCompartmentAndZone`) where the native `GM_*` host
+        // dispatcher is passed strictly as a lexical argument and never exposed to page JS.
+        let meta = serde_json::json!({
+            "script_id": payload.script_id,
+            "run_at": payload.run_at,
+            "no_frames": payload.no_frames,
+        });
+        return format!(
+            "{}{meta} */\n{}",
+            script::ISOLATED_USERSCRIPT_PREFIX, payload.source_js
+        );
+    }
+
+    // Explicit `@inject-into page` scripts run in page realm fail-closed with zero `GM_*` access.
     let trimmed_start = payload.source_js.trim_start();
     let trimmed_end = payload.source_js.trim_end();
-    // `userscript_engine::build_isolated_world_bundle` emits a self-contained closure factory
-    // `(function(__rbHostDispatch, __rbSessionNonce) { ... })` so no dispatcher is ever exposed
-    // on `globalThis`. Until an isolated SpiderMonkey compartment supplies a native host
-    // dispatcher, invoke the factory fail-closed with `(undefined, undefined)`.
     let mut body = if trimmed_start.starts_with("/* rust-browser isolated userscript world:")
         && trimmed_end.ends_with("})")
     {
@@ -3961,15 +4062,17 @@ fn build_webview_for_tab(
 
     let ucm = Rc::new(UserContentManager::new(servo));
     let combined_bootstrap_script = format!(
-        "{};\n{};\n{};\n{};\n{};\n{}",
+        "{};\n{};\n{};\n{};\n{}",
         build_eme_hook_script(&eme_nonce),
         build_compat_document_all_script(),
         build_w3c_standards_compat_script(),
-        dom_bridge::build_dom_bridge_subframe_userscript(&bridge_nonce),
         form_detector::build_form_detector_userscript(&autofill_nonce),
         form_detector::build_webauthn_hook_script(&webauthn_nonce),
     );
     ucm.add_script(Rc::new(UserScript::from(combined_bootstrap_script)));
+    ucm.add_script(Rc::new(UserScript::from(
+        dom_bridge::build_dom_bridge_subframe_userscript(&bridge_nonce),
+    )));
 
     let mute_script = if muted {
         let script = Rc::new(UserScript::from(build_mute_script(true)));
@@ -6393,48 +6496,41 @@ mod tests {
     }
 
     #[test]
-    fn wrap_userscript_for_ucm_invokes_isolated_world_factory_fail_closed() {
+    fn wrap_userscript_for_ucm_routes_content_to_isolated_compartment_and_page_fail_closed() {
         let factory_js = "/* rust-browser isolated userscript world: demo-script */\n\
             (function(__rbHostDispatch, __rbSessionNonce) {\n\
               'use strict';\n\
               document.title = 'ran';\n\
             })\n";
-        let start_payload = UserscriptPayload {
+        let content_payload = UserscriptPayload {
             script_id: "demo-script".to_owned(),
             name: "Demo".to_owned(),
             run_at: "document-start".to_owned(),
-            inject_into: "content".to_owned(),
-            no_frames: false,
-            source_js: factory_js.to_owned(),
-        };
-        let wrapped_start = wrap_userscript_for_ucm(&start_payload);
-        assert!(
-            wrapped_start.ends_with("})(undefined, undefined);"),
-            "expected fail-closed factory invocation, got:\n{wrapped_start}"
-        );
-        assert!(!wrapped_start.contains("__rbPrivateUserscriptDispatch"));
-
-        let end_payload = UserscriptPayload {
-            script_id: "demo-script".to_owned(),
-            name: "Demo".to_owned(),
-            run_at: "document-end".to_owned(),
             inject_into: "content".to_owned(),
             no_frames: true,
             source_js: factory_js.to_owned(),
         };
-        let wrapped_end = wrap_userscript_for_ucm(&end_payload);
-        assert!(wrapped_end.contains("})(undefined, undefined);"));
-        assert!(wrapped_end.contains("DOMContentLoaded"));
-        assert!(wrapped_end.contains("window.top === window.self"));
+        let wrapped_content = wrap_userscript_for_ucm(&content_payload);
+        assert!(
+            wrapped_content.starts_with(script::ISOLATED_USERSCRIPT_PREFIX),
+            "expected isolated compartment sentinel header, got:\n{wrapped_content}"
+        );
+        assert!(wrapped_content.contains("\"script_id\":\"demo-script\""));
+        assert!(wrapped_content.contains("\"no_frames\":true"));
+        assert!(!wrapped_content.contains("__rbPrivateUserscriptDispatch"));
 
-        let plain_payload = UserscriptPayload {
-            script_id: "plain".to_owned(),
-            name: "Plain".to_owned(),
-            run_at: "document-start".to_owned(),
-            inject_into: "content".to_owned(),
-            no_frames: false,
-            source_js: "console.log('plain');".to_owned(),
+        let page_payload = UserscriptPayload {
+            script_id: "demo-page".to_owned(),
+            name: "Demo Page".to_owned(),
+            run_at: "document-end".to_owned(),
+            inject_into: "page".to_owned(),
+            no_frames: true,
+            source_js: factory_js.to_owned(),
         };
-        assert_eq!(wrap_userscript_for_ucm(&plain_payload), "console.log('plain');");
+        let wrapped_page = wrap_userscript_for_ucm(&page_payload);
+        assert!(wrapped_page.contains("})(undefined, undefined);"));
+        assert!(wrapped_page.contains("DOMContentLoaded"));
+        assert!(wrapped_page.contains("window.top === window.self"));
+        assert!(!wrapped_page.contains("__rbPrivateUserscriptDispatch"));
     }
 }

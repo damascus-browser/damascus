@@ -11,7 +11,9 @@ use browser_core::{
     Modifiers, MouseButton, ResolvedTheme, SnapshotDiffOp, TabId, ViewportSize,
     WaitSettledOptions, WebAuthnCeremonyResponse, WebAuthnKind,
 };
-use browser_ipc::{EngineControlServer, EngineToShell, ShellToEngine};
+use browser_ipc::{
+    EngineControlServer, EngineToShell, ShellToEngine, UserscriptPayload, UserscriptsBundle,
+};
 use serde_json::{Value, json};
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -1250,6 +1252,208 @@ fn pass2_wait_settled_and_thenable_hijack_resistance() {
     };
     let parsed: Value = serde_json::from_str(&hijack_res).expect("parse normalObject JSON");
     assert_eq!(parsed["normalObject"], 123);
+
+    shutdown_and_assert_clean(host);
+}
+
+#[test]
+fn pass6_isolated_spidermonkey_compartment_userscript_gm_ipc_and_adversarial_page() {
+    // Adversarial page that aggressively pollutes JS intrinsics before userscripts run and
+    // scans `window` / `globalThis` for any leaked GM_* or host-dispatcher globals.
+    let server = TestHttpServer::start(|path| match path {
+        "/adversarial" => HttpResponseSpec::html(
+            "<!DOCTYPE html><html><head><title>Adversarial Page</title>\
+             <script>\
+               window.__origStringify = JSON.stringify;\
+               Object.prototype.polluted = 'pwned';\
+               Promise.prototype.then = function() { throw new Error('page-promise-hijack'); };\
+               window.Promise = function() { throw new Error('page-promise-ctor-hijack'); };\
+               window.structuredClone = function() { return 'HIJACKED'; };\
+               window.JSON = { stringify: () => 'HIJACKED', parse: () => 'HIJACKED' };\
+             </script>\
+             </head><body><div id='app'>hello</div></body></html>",
+        ),
+        _ => HttpResponseSpec::not_found(),
+    });
+
+    let host = spawn_servo_host_headless();
+    let page_url = server.url("/adversarial");
+    let tab_id = init_tab(&host, &page_url);
+    wait_nav_complete(&host, tab_id, "/adversarial");
+
+    // Emit an isolated userscript factory matching `userscript_engine::build_isolated_world_bundle`.
+    let userscript_source = r#"/* rust-browser isolated userscript world: isolated-e2e */
+(function(__rbHostDispatch, __rbSessionNonce) {
+  'use strict';
+  const __hasOwn = Object.prototype.hasOwnProperty;
+  const __clone = (v) => JSON.parse(JSON.stringify(v));
+  const __scriptId = "isolated-e2e";
+  const __kv = Object.assign(Object.create(null), { "seed_key": "hello-isolated" });
+  const __ipc = (payload) => __rbHostDispatch(__scriptId, __rbSessionNonce, payload);
+  const GM_getValue = (key, defVal) => (__hasOwn.call(__kv, key) ? __clone(__kv[key]) : defVal);
+  const GM_setValue = (key, value) => {
+    __kv[String(key)] = __clone(value);
+    return __ipc({ op: 'set_value', key: String(key), value });
+  };
+  const GM_addStyle = (css) => __ipc({ op: 'add_style', css: String(css) });
+  const GM_xmlhttpRequest = (details) => __ipc({
+    op: 'xml_http_request',
+    page_origin: location.origin,
+    request: details
+  });
+
+  // 1. Verify isolated compartment has its own pristine Object.prototype & Promise (not polluted by page!)
+  const protoIsolated = (Object.prototype.polluted === undefined) && (({}).polluted === undefined);
+  document.body.setAttribute('data-proto-isolated', String(protoIsolated));
+  document.body.setAttribute('data-gm-get', String(GM_getValue('seed_key', 'missing')));
+
+  // 2. Exercise GM_setValue, GM_addStyle, and GM_xmlhttpRequest end-to-end via native IPC bridge.
+  GM_setValue('updated_key', 'from-compartment').then(() => {
+    document.body.setAttribute('data-gm-set-done', 'true');
+  });
+  GM_addStyle('body { color: rgb(12, 34, 56); }').then(() => {
+    document.body.setAttribute('data-gm-style-done', 'true');
+  });
+  GM_xmlhttpRequest({
+    method: 'GET',
+    url: 'https://api.example/data',
+    onload: (resp) => {
+      document.body.setAttribute('data-gm-xhr', String(resp.responseText || ''));
+    },
+  });
+})"#;
+
+    host.shell
+        .tx
+        .send(ShellToEngine::SetUserscripts(UserscriptsBundle {
+            tab_id,
+            scripts: vec![UserscriptPayload {
+                script_id: "isolated-e2e".to_owned(),
+                name: "Isolated E2E".to_owned(),
+                run_at: "document-start".to_owned(),
+                inject_into: "content".to_owned(),
+                no_frames: true,
+                source_js: userscript_source.to_owned(),
+            }],
+        }))
+        .expect("send SetUserscripts");
+
+    // Act as the trusted shell GmBridge responder: verify all 3 outbound GM IPC ops arrive
+    // with the authentic `script_id` and reply cleanly over `ShellToEngine::UserscriptGmResponse`.
+    let mut seen_ops = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while seen_ops.len() < 3 && Instant::now() < deadline {
+        if let Some(EngineToShell::UserscriptGmRequest {
+            request_id,
+            tab_id: req_tab,
+            script_id,
+            op,
+            payload_json,
+        }) = wait_for_event(&host.shell, Duration::from_secs(4), |m| {
+            matches!(m, EngineToShell::UserscriptGmRequest { .. })
+        }) {
+            assert_eq!(req_tab, tab_id);
+            assert_eq!(script_id, "isolated-e2e");
+            let payload: Value = serde_json::from_str(&payload_json).expect("valid payload_json");
+            let result_json = match op.as_str() {
+                "set_value" => {
+                    assert_eq!(payload["key"], "updated_key");
+                    assert_eq!(payload["value"], "from-compartment");
+                    json!({ "kind": "bool", "ok": true }).to_string()
+                }
+                "add_style" => {
+                    let css = payload["css"].as_str().expect("css string");
+                    assert!(css.contains("rgb(12, 34, 56)"));
+                    json!({ "kind": "style_injected", "css": css }).to_string()
+                }
+                "xml_http_request" => {
+                    assert_eq!(payload["request"]["url"], "https://api.example/data");
+                    json!({
+                        "kind": "xhr",
+                        "status": 200,
+                        "final_url": "https://api.example/data",
+                        "response_headers": { "content-type": "text/plain" },
+                        "response_text": "secret-api-42"
+                    })
+                    .to_string()
+                }
+                other => panic!("unexpected GM op: {other}"),
+            };
+            seen_ops.push(op);
+            host.shell
+                .tx
+                .send(ShellToEngine::UserscriptGmResponse {
+                    request_id,
+                    tab_id,
+                    ok: true,
+                    result_json,
+                    error: None,
+                })
+                .expect("send UserscriptGmResponse");
+        }
+    }
+    assert!(seen_ops.iter().any(|o| o == "set_value"), "missing set_value in {seen_ops:?}");
+    assert!(seen_ops.iter().any(|o| o == "add_style"), "missing add_style in {seen_ops:?}");
+    assert!(
+        seen_ops.iter().any(|o| o == "xml_http_request"),
+        "missing xml_http_request in {seen_ops:?}"
+    );
+
+    // Poll until all isolated-compartment GM_* Promise callbacks and injected <style> settle.
+    let settle_deadline = Instant::now() + Duration::from_secs(8);
+    let mut seq = 60u64;
+    let mut final_probe = String::new();
+    while Instant::now() < settle_deadline {
+        seq += 1;
+        final_probe = eval_js(
+            &host,
+            seq,
+            tab_id,
+            "(() => {\
+               const leaked = Reflect.ownKeys(globalThis)\
+                 .map(String)\
+                 .filter((k) => k.startsWith('GM') || k.includes('__rb') || k.includes('Userscript') || k.includes('HostDispatch'));\
+               const styles = Array.from(document.querySelectorAll('style[data-rb-userscript-style]')).map((s) => s.textContent).join('|');\
+               return window.__origStringify({\
+                 protoIsolated: document.body.getAttribute('data-proto-isolated'),\
+                 gmGet: document.body.getAttribute('data-gm-get'),\
+                 gmSetDone: document.body.getAttribute('data-gm-set-done'),\
+                 gmStyleDone: document.body.getAttribute('data-gm-style-done'),\
+                 gmXhr: document.body.getAttribute('data-gm-xhr'),\
+                 styles,\
+                 leaked,\
+                 pagePolluted: Object.prototype.polluted\
+               });\
+             })()",
+        );
+        if final_probe.contains("secret-api-42")
+            && final_probe.contains("rgb(12, 34, 56)")
+            && final_probe.contains("\"gmSetDone\":\"true\"")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // `eval_js` returns a JSON-encoded string when JS returns a string; unwrap once.
+    let probe_str: String = serde_json::from_str(&final_probe).unwrap_or(final_probe.clone());
+    let probe: Value = serde_json::from_str(&probe_str)
+        .unwrap_or_else(|e| panic!("failed to parse probe JSON ({e}): {probe_str}"));
+    assert_eq!(probe["protoIsolated"], "true", "compartment Object.prototype was polluted: {probe}");
+    assert_eq!(probe["pagePolluted"], "pwned", "page Object.prototype pollution must stay on page");
+    assert_eq!(probe["gmGet"], "hello-isolated");
+    assert_eq!(probe["gmSetDone"], "true");
+    assert_eq!(probe["gmStyleDone"], "true");
+    assert_eq!(probe["gmXhr"], "secret-api-42");
+    assert!(
+        probe["styles"].as_str().unwrap_or_default().contains("rgb(12, 34, 56)"),
+        "expected GM_addStyle <style> in DOM: {probe}"
+    );
+    assert_eq!(
+        probe["leaked"].as_array().map(Vec::len),
+        Some(0),
+        "adversarial page discovered leaked userscript globals: {probe}"
+    );
 
     shutdown_and_assert_clean(host);
 }

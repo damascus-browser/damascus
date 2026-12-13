@@ -462,6 +462,229 @@ def _build_4browser_fixtures() -> Dict[str, Tuple[bytes, str]]:
 </html>
 """
 
+    workloads_html = b"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>General Multi-Workload DOM &amp; Layout Suite</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 12px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0; }
+    .dash { display: flex; gap: 12px; width: 1120px; }
+    .dash.collapsed .sidebar { width: 64px; }
+    .dash.narrow { width: 820px; }
+    .sidebar { width: 220px; flex-shrink: 0; display: flex; flex-direction: column; gap: 6px; background: #1e293b; padding: 10px; border-radius: 8px; }
+    .main-grid { flex: 1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .dcard { display: flex; flex-direction: column; gap: 6px; padding: 10px; background: #1e293b; border: 1px solid #334155; border-radius: 8px; }
+    .dcard-hdr { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
+    .dcard-bars { display: flex; gap: 4px; align-items: flex-end; height: 28px; }
+    .dbar { flex: 1; background: #38bdf8; border-radius: 2px; }
+    #tbl-wrap { margin-top: 12px; max-height: 260px; overflow: auto; border: 1px solid #334155; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    td { padding: 4px 8px; border-bottom: 1px solid #1e293b; }
+    #style-grid { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; margin-top: 12px; }
+    .swatch { height: 18px; border-radius: 4px; background: #1e293b; color: #e2e8f0; font-size: 10px; text-align: center; }
+    #shadow-host { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <div id="dash" class="dash">
+    <aside id="sidebar" class="sidebar"></aside>
+    <section id="main-grid" class="main-grid"></section>
+  </div>
+  <div id="tbl-wrap"><table><tbody id="feed-body"></tbody></table></div>
+  <div id="style-grid"></div>
+  <div id="shadow-host"></div>
+  <script>
+    // 1. Deep Flexbox/Grid Dashboard Reflow (3-column nested Grid + Flexbox + sidebar/width reflows)
+    function benchDashboardReflow() {
+      const dash = document.getElementById('dash');
+      const sidebar = document.getElementById('sidebar');
+      const grid = document.getElementById('main-grid');
+      sidebar.textContent = '';
+      grid.textContent = '';
+      for (let i = 0; i < 16; i++) {
+        const nav = document.createElement('div');
+        nav.textContent = 'Section ' + i;
+        sidebar.appendChild(nav);
+      }
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < 96; i++) {
+        const card = document.createElement('article');
+        card.className = 'dcard';
+        const hdr = document.createElement('div');
+        hdr.className = 'dcard-hdr';
+        const title = document.createElement('span');
+        title.textContent = 'Metric #' + i;
+        const val = document.createElement('strong');
+        val.textContent = String((i * 17) % 100) + '%';
+        hdr.appendChild(title);
+        hdr.appendChild(val);
+        const bars = document.createElement('div');
+        bars.className = 'dcard-bars';
+        for (let b = 0; b < 4; b++) {
+          const bar = document.createElement('span');
+          bar.className = 'dbar';
+          bar.style.height = (6 + ((i + b * 5) % 22)) + 'px';
+          bars.appendChild(bar);
+        }
+        card.appendChild(hdr);
+        card.appendChild(bars);
+        frag.appendChild(card);
+      }
+      grid.appendChild(frag);
+      void dash.offsetHeight;
+      const t0 = performance.now();
+      let sink = 0;
+      for (let c = 0; c < 24; c++) {
+        dash.classList.toggle('collapsed');
+        if (c % 2 === 0) dash.classList.toggle('narrow');
+        const idx = c % grid.children.length;
+        grid.children[idx].firstChild.lastChild.textContent = String(50 + c) + '%';
+        sink += dash.offsetHeight + grid.lastChild.offsetTop;
+      }
+      const ms = performance.now() - t0;
+      return { ms: ms, sink: sink };
+    }
+
+    // 2. Large Table / Feed Incremental Append (500 rows streamed in 10 batches + virtual scroll updates)
+    function benchTableFeedAppend() {
+      const wrap = document.getElementById('tbl-wrap');
+      const tbody = document.getElementById('feed-body');
+      tbody.textContent = '';
+      const t0 = performance.now();
+      let sink = 0;
+      for (let batch = 0; batch < 10; batch++) {
+        const frag = document.createDocumentFragment();
+        for (let r = 0; r < 50; r++) {
+          const id = batch * 50 + r;
+          const tr = document.createElement('tr');
+          for (let col = 0; col < 5; col++) {
+            const td = document.createElement('td');
+            td.textContent = col === 0 ? ('#' + id) : ('row-' + id + '-c' + col);
+            tr.appendChild(td);
+          }
+          frag.appendChild(tr);
+        }
+        tbody.appendChild(frag);
+        wrap.scrollTop = batch * 120;
+        sink += tbody.offsetHeight;
+      }
+      for (let u = 0; u < 12; u++) {
+        wrap.scrollTop = (u * 180) % 1200;
+        const row = tbody.children[(u * 37) % tbody.children.length];
+        row.children[2].textContent = 'updated-' + u;
+        sink += row.offsetHeight;
+      }
+      const ms = performance.now() - t0;
+      return { ms: ms, sink: sink };
+    }
+
+    // 3. Non-Geometric Style Mutation (color, opacity, backgroundColor, ARIA/data attributes only)
+    function benchNonGeoStyleMutation() {
+      const container = document.getElementById('style-grid');
+      container.textContent = '';
+      const nodes = [];
+      for (let i = 0; i < 200; i++) {
+        const el = document.createElement('div');
+        el.className = 'swatch';
+        el.textContent = String(i);
+        el.setAttribute('aria-selected', 'false');
+        container.appendChild(el);
+        nodes.push(el);
+      }
+      void container.offsetHeight;
+      const palette = ['#0ea5e9', '#10b981', '#f59e0b', '#8b5cf6'];
+      const t0 = performance.now();
+      let sink = 0;
+      for (let iter = 0; iter < 30; iter++) {
+        const col = palette[iter & 3];
+        const fg = (iter & 1) ? '#ffffff' : '#0f172a';
+        const op = (iter & 1) ? '0.92' : '0.78';
+        const sel = (iter & 1) ? 'true' : 'false';
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          el.style.backgroundColor = col;
+          el.style.color = fg;
+          el.style.opacity = op;
+          el.setAttribute('aria-selected', sel);
+        }
+        sink += getComputedStyle(nodes[iter % nodes.length]).opacity.length;
+      }
+      const ms = performance.now() - t0;
+      return { ms: ms, sink: sink };
+    }
+
+    // 4. Shadow DOM / Web Components Churn (Custom Elements + ShadowRoot mount/update/unmount)
+    if (!customElements.get('x-feed-card')) {
+      class FeedCard extends HTMLElement {
+        constructor() {
+          super();
+          const root = this.attachShadow({ mode: 'open' });
+          const st = document.createElement('style');
+          st.textContent = ':host{display:block;padding:8px;border-radius:6px;background:#1e293b;border:1px solid #334155;} .t{font-weight:600;font-size:12px;} .m{font-size:11px;color:#94a3b8;}';
+          const title = document.createElement('div');
+          title.className = 't';
+          const meta = document.createElement('div');
+          meta.className = 'm';
+          root.appendChild(st);
+          root.appendChild(title);
+          root.appendChild(meta);
+          this._titleEl = title;
+          this._metaEl = meta;
+        }
+        setData(t, m) {
+          this._titleEl.textContent = t;
+          this._metaEl.textContent = m;
+        }
+      }
+      customElements.define('x-feed-card', FeedCard);
+    }
+
+    function benchShadowDomChurn() {
+      const host = document.getElementById('shadow-host');
+      host.textContent = '';
+      const t0 = performance.now();
+      let sink = 0;
+      for (let cycle = 0; cycle < 8; cycle++) {
+        const frag = document.createDocumentFragment();
+        const cards = [];
+        for (let i = 0; i < 60; i++) {
+          const card = document.createElement('x-feed-card');
+          card.setData('Component #' + i, 'cycle ' + cycle);
+          frag.appendChild(card);
+          cards.push(card);
+        }
+        host.appendChild(frag);
+        sink += host.offsetHeight;
+        for (let i = 0; i < cards.length; i += 2) {
+          cards[i].setData('Updated #' + i, 'live ' + cycle);
+        }
+        sink += host.offsetHeight;
+        host.textContent = '';
+      }
+      const ms = performance.now() - t0;
+      return { ms: ms, sink: sink };
+    }
+
+    window.runGeneralWorkloadsSuite = function() {
+      const d = benchDashboardReflow();
+      const t = benchTableFeedAppend();
+      const s = benchNonGeoStyleMutation();
+      const sh = benchShadowDomChurn();
+      return {
+        dashboard_reflow_ms: d.ms,
+        table_feed_append_ms: t.ms,
+        non_geo_style_ms: s.ms,
+        shadow_dom_churn_ms: sh.ms,
+        checksum: d.sink + t.sink + s.sink + sh.sink
+      };
+    };
+  </script>
+</body>
+</html>
+"""
+
     assets: Dict[str, Tuple[bytes, str]] = {
         "/warmup.html": (warmup_html, "text/html; charset=utf-8"),
         "/bench.html": (bench_html, "text/html; charset=utf-8"),
@@ -469,6 +692,7 @@ def _build_4browser_fixtures() -> Dict[str, Tuple[bytes, str]]:
         "/latency.html": (latency_html, "text/html; charset=utf-8"),
         "/speedometer3.html": (speedometer_html, "text/html; charset=utf-8"),
         "/motionmark.html": (motionmark_html, "text/html; charset=utf-8"),
+        "/workloads.html": (workloads_html, "text/html; charset=utf-8"),
         "/tab.html": (tab_html, "text/html; charset=utf-8"),
         "/assets/base.css": (
             (
@@ -627,6 +851,36 @@ def pick_ephemeral_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def compute_general_geomean_ms(workloads: Dict[str, float]) -> float:
+    """Computes the geometric mean (ms, lower is better) across all 5 general DOM/Layout workloads."""
+    vals = [
+        float(workloads.get(k, 0.0))
+        for k in (
+            "wl_dashboard_reflow_ms",
+            "wl_table_feed_append_ms",
+            "wl_non_geo_style_ms",
+            "wl_shadow_dom_churn_ms",
+            "wl_multi_asset_warm_ms",
+        )
+    ]
+    if any(v <= 0.0 for v in vals):
+        return 0.0
+    return math.exp(sum(math.log(v) for v in vals) / len(vals))
+
+
+def extract_workload_metrics(raw: Any, warm_load_ms: float) -> Dict[str, float]:
+    d = raw if isinstance(raw, dict) else {}
+    out = {
+        "wl_dashboard_reflow_ms": float(d.get("dashboard_reflow_ms", 0.0)),
+        "wl_table_feed_append_ms": float(d.get("table_feed_append_ms", 0.0)),
+        "wl_non_geo_style_ms": float(d.get("non_geo_style_ms", 0.0)),
+        "wl_shadow_dom_churn_ms": float(d.get("shadow_dom_churn_ms", 0.0)),
+        "wl_multi_asset_warm_ms": float(warm_load_ms),
+    }
+    out["wl_geomean_ms"] = compute_general_geomean_ms(out)
+    return out
 
 
 def advantage_pct(rb_val: float, comp_val: float, lower_is_better: bool) -> float:
@@ -904,6 +1158,7 @@ class WebDriverHttpClient:
 def check_safari_preflight() -> Tuple[bool, str]:
     if not DEFAULT_SAFARI_APP.exists() or not DEFAULT_SAFARIDRIVER.is_file():
         return False, "Safari.app or /usr/bin/safaridriver not installed."
+    safari_was_running = bool(find_process_pids_by_name("/Applications/Safari.app/Contents/MacOS/Safari"))
     port = pick_ephemeral_port()
     proc = subprocess.Popen(
         [str(DEFAULT_SAFARIDRIVER), "-p", str(port)],
@@ -921,7 +1176,26 @@ def check_safari_preflight() -> Tuple[bool, str]:
             except OSError:
                 time.sleep(0.05)
         try:
-            client.new_session()
+            try:
+                client.new_session()
+            except Exception as first_exc:
+                if "already paired" in str(first_exc):
+                    subprocess.run(
+                        ["osascript", "-e", 'tell application "Safari" to quit'],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                        check=False,
+                    )
+                    qdl = time.perf_counter() + 4.0
+                    while time.perf_counter() < qdl:
+                        if not find_process_pids_by_name("/Applications/Safari.app/Contents/MacOS/Safari"):
+                            break
+                        time.sleep(0.05)
+                    safari_was_running = False
+                    client.new_session()
+                else:
+                    raise
             client.close_session()
             return True, "safaridriver ready"
         except Exception as exc:
@@ -954,6 +1228,22 @@ def check_safari_preflight() -> Tuple[bool, str]:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=3)
+        if not safari_was_running:
+            try:
+                subprocess.run(
+                    ["osascript", "-e", 'tell application "Safari" to quit'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+            except Exception:
+                pass
+            qdl = time.perf_counter() + 3.0
+            while time.perf_counter() < qdl:
+                if not find_process_pids_by_name("/Applications/Safari.app/Contents/MacOS/Safari"):
+                    break
+                time.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -1271,12 +1561,16 @@ def benchmark_rust_browser(
                 bus.call("act", {"tab_id": active_tab_id, "x": 120.0, "y": 50.0, "action": "Click"})
             _ = (time.perf_counter() - t_act) * 1_000_000.0
 
-        # BrowserBench Speedometer 3.1-class & MotionMark-class suites
+        # BrowserBench Speedometer 3.1-class, MotionMark-class, & 5-workload General DOM/Layout suites
         nav_and_wait_path(f"{base_url}/speedometer3.html", "/speedometer3.html", dom_quiet_ms=100, timeout_ms=10000)
         sp = bus.eval_js(active_tab_id, "window.runSpeedometerSuite(40)") or {}
 
         nav_and_wait_path(f"{base_url}/motionmark.html", "/motionmark.html", dom_quiet_ms=100, timeout_ms=10000)
         mm = bus.eval_js(active_tab_id, "window.runMotionMarkSuite(90)", await_promise=True) or {}
+
+        nav_and_wait_path(f"{base_url}/workloads.html", "/workloads.html", dom_quiet_ms=100, timeout_ms=10000)
+        wl_raw = bus.eval_js(active_tab_id, "window.runGeneralWorkloadsSuite()") or {}
+        wl = extract_workload_metrics(wl_raw, float(warm_m.get("load_ms", 0.0)))
 
         # Multi-tab live RSS: 10 and 25 live tabs
         rss_10 = rss_1
@@ -1316,6 +1610,7 @@ def benchmark_rust_browser(
             "input_p99_us": percentile(lat_floats, 0.99),
             "speedometer_score": float(sp.get("score", 0.0)) if isinstance(sp, dict) else 0.0,
             "motionmark_score": float(mm.get("score", 0.0)) if isinstance(mm, dict) else 0.0,
+            **wl,
             "memory_rss_bytes": {
                 "idle": rss_idle,
                 "tabs_1": rss_1,
@@ -1487,6 +1782,13 @@ def benchmark_chrome(chrome_bin: Path, base_url: str) -> Dict[str, Any]:
             {"expression": "window.runMotionMarkSuite(90)", "awaitPromise": True, "returnByValue": True},
             session_id=sid,
         ).get("result", {}).get("value", {})
+        nav_wait(f"{base_url}/workloads.html")
+        wl_raw = ws.call(
+            "Runtime.evaluate",
+            {"expression": "window.runGeneralWorkloadsSuite()", "returnByValue": True},
+            session_id=sid,
+        ).get("result", {}).get("value", {})
+        wl = extract_workload_metrics(wl_raw, float(warm_m.get("load_ms", 0.0)))
 
         # 10 & 25 live tabs RSS
         for i in range(1, 25):
@@ -1511,6 +1813,7 @@ def benchmark_chrome(chrome_bin: Path, base_url: str) -> Dict[str, Any]:
             "input_p99_us": percentile(lat_floats, 0.99),
             "speedometer_score": float(sp.get("score", 0.0)),
             "motionmark_score": float(mm.get("score", 0.0)),
+            **wl,
             "memory_rss_bytes": {
                 "idle": rss_idle,
                 "tabs_1": rss_1,
@@ -1633,6 +1936,12 @@ user_pref("media.volume_scale", "0.0");
                 "WebDriver:ExecuteAsyncScript",
                 {"script": "const cb = arguments[arguments.length-1]; window.runMotionMarkSuite(90).then(cb);", "args": []},
             ).get("value", {})
+            client.command("WebDriver:Navigate", {"url": f"{base_url}/workloads.html"})
+            wl_raw = client.command(
+                "WebDriver:ExecuteScript",
+                {"script": "return window.runGeneralWorkloadsSuite();", "args": []},
+            ).get("value", {})
+            wl = extract_workload_metrics(wl_raw, float(warm_m.get("load_ms", 0.0)))
 
             rss_10 = rss_1
             for i in range(1, 25):
@@ -1659,6 +1968,7 @@ user_pref("media.volume_scale", "0.0");
                 "input_p99_us": percentile(lat_floats, 0.99),
                 "speedometer_score": float(sp.get("score", 0.0)),
                 "motionmark_score": float(mm.get("score", 0.0)),
+                **wl,
                 "memory_rss_bytes": {
                     "idle": rss_idle,
                     "tabs_1": rss_1,
@@ -1809,6 +2119,10 @@ def benchmark_safari(base_url: str) -> Dict[str, Any]:
         mm = client.execute_async_script(
             "const cb = arguments[arguments.length - 1]; window.runMotionMarkSuite(90).then(cb);"
         ) or {}
+        client.navigate(f"{base_url}/workloads.html")
+        safari_mute()
+        wl_raw = client.execute_script("return window.runGeneralWorkloadsSuite();") or {}
+        wl = extract_workload_metrics(wl_raw, float(warm_m.get("load_ms", 0.0)))
 
         rss_10 = rss_1
         for i in range(1, 25):
@@ -1835,6 +2149,7 @@ def benchmark_safari(base_url: str) -> Dict[str, Any]:
             "input_p99_us": percentile(lat_floats, 0.99),
             "speedometer_score": float(sp.get("score", 0.0)),
             "motionmark_score": float(mm.get("score", 0.0)),
+            **wl,
             "memory_rss_bytes": {
                 "idle": rss_idle,
                 "tabs_1": rss_1,
@@ -1898,6 +2213,12 @@ def aggregate_runs(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
         "input_p99_us",
         "speedometer_score",
         "motionmark_score",
+        "wl_dashboard_reflow_ms",
+        "wl_table_feed_append_ms",
+        "wl_non_geo_style_ms",
+        "wl_shadow_dom_churn_ms",
+        "wl_multi_asset_warm_ms",
+        "wl_geomean_ms",
     ]
     out: Dict[str, Any] = {"runs": len(runs)}
     for k in scalar_keys:
@@ -2019,9 +2340,18 @@ def format_report_table(results: Dict[str, Dict[str, Any]]) -> str:
         ("Input p95 (us)", "input_p95_us", 0),
         ("Speedometer 3.1 (local)", "speedometer_score", 1),
         ("MotionMark (local)", "motionmark_score", 1),
+        ("WL1: Dashboard Reflow (ms)", "wl_dashboard_reflow_ms", 2),
+        ("WL2: Table/Feed Append (ms)", "wl_table_feed_append_ms", 2),
+        ("WL3: Non-Geo Style (ms)", "wl_non_geo_style_ms", 2),
+        ("WL4: Shadow DOM Churn (ms)", "wl_shadow_dom_churn_ms", 2),
+        ("WL5: Multi-Asset Warm (ms)", "wl_multi_asset_warm_ms", 2),
+        ("WL Geomean (5-suite, ms)", "wl_geomean_ms", 2),
     ]
     for label, key, dec in scalar_rows:
-        vals = [cell(b, lambda s, k=key, d=dec: f"{s[k]['median']:.{d}f}") for b in cols]
+        vals = [
+            cell(b, lambda s, k=key, d=dec: f"{s[k]['median']:.{d}f}" if k in s else "N/A")
+            for b in cols
+        ]
         lines.append(f"{label:<28} | " + " | ".join(f"{v:<18}" for v in vals))
 
     for stage in ("idle", "tabs_1", "tabs_10", "tabs_25"):
@@ -2037,10 +2367,31 @@ def self_test_harness() -> int:
     """Validates local fixture server, process-tree RSS measurement, and stats without launching browsers."""
     fixture = FixtureServer(network_rtt_ms=0.0)
     try:
-        for path in ("/warmup.html", "/bench.html", "/anim.html", "/latency.html", "/speedometer3.html", "/motionmark.html", "/tab.html?i=0"):
+        for path in ("/warmup.html", "/bench.html", "/anim.html", "/latency.html", "/speedometer3.html", "/motionmark.html", "/workloads.html", "/tab.html?i=0"):
             with urllib.request.urlopen(f"{fixture.base_url}{path}", timeout=5) as resp:
                 assert resp.status == 200, f"{path} returned {resp.status}"
-                _ = resp.read()
+                body = resp.read()
+                if path == "/workloads.html":
+                    for fn_name in (
+                        b"benchDashboardReflow",
+                        b"benchTableFeedAppend",
+                        b"benchNonGeoStyleMutation",
+                        b"benchShadowDomChurn",
+                        b"runGeneralWorkloadsSuite",
+                    ):
+                        assert fn_name in body, f"missing {fn_name!r} in /workloads.html"
+        wl_sample = extract_workload_metrics(
+            {
+                "dashboard_reflow_ms": 16.0,
+                "table_feed_append_ms": 8.0,
+                "non_geo_style_ms": 4.0,
+                "shadow_dom_churn_ms": 32.0,
+            },
+            warm_load_ms=8.0,
+        )
+        # Geometric mean of (16, 8, 4, 32, 8) = (2^4 * 2^3 * 2^2 * 2^5 * 2^3)^(1/5) = 2^(17/5) = 10.556063...
+        assert abs(wl_sample["wl_geomean_ms"] - (2.0 ** (17.0 / 5.0))) < 1e-6, wl_sample
+        assert compute_general_geomean_ms({"wl_dashboard_reflow_ms": 0.0}) == 0.0
         rss = measure_process_tree_rss_bytes([os.getpid()])
         assert rss > 0, f"expected positive RSS for current pid, got {rss}"
         assert abs(advantage_pct(90.0, 100.0, True) - 10.0) < 1e-6

@@ -23,6 +23,38 @@ use gpui::{AnyElement, Context, MouseButton, deferred, div, prelude::*, px, rgb}
 use privacy_broker::PrivacyTier;
 use std::sync::Arc;
 
+/// Semantic accessibility metadata for primary browser chrome controls.
+///
+/// Note on GPUI `0.3.0` native accessibility hooks: `gpui_platform_macos` initializes
+/// `PlatformWindow::a11y_init` internally, while public `Div` `Styled` element builders do
+/// not yet expose `NSAccessibility` / AT-SPI2 role attributes directly. Keeping this single
+/// declarative table lets keyboard focus, tooltips, and future GPUI a11y element hooks share
+/// identical, audited labels across macOS and Linux.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChromeControlA11y {
+    pub(crate) id: &'static str,
+    pub(crate) role: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) shortcut_macos: &'static str,
+    pub(crate) shortcut_linux: &'static str,
+}
+
+#[allow(dead_code)]
+pub(crate) const CHROME_CONTROL_A11Y: &[ChromeControlA11y] = &[
+    ChromeControlA11y { id: "back-btn", role: "button", label: "Back", shortcut_macos: "⌘[", shortcut_linux: "Alt+Left" },
+    ChromeControlA11y { id: "forward-btn", role: "button", label: "Forward", shortcut_macos: "⌘]", shortcut_linux: "Alt+Right" },
+    ChromeControlA11y { id: "reload-btn", role: "button", label: "Reload Page", shortcut_macos: "⌘R", shortcut_linux: "Ctrl+R" },
+    ChromeControlA11y { id: "omnibox-input", role: "textbox", label: "Address and Search Bar", shortcut_macos: "⌘L", shortcut_linux: "Ctrl+L" },
+    ChromeControlA11y { id: "bookmark-star-btn", role: "button", label: "Bookmark This Tab", shortcut_macos: "⌘D", shortcut_linux: "Ctrl+D" },
+    ChromeControlA11y { id: "bookmarks-bar-btn", role: "button", label: "Show or Hide Bookmarks Bar", shortcut_macos: "⌘⇧B", shortcut_linux: "Ctrl+Shift+B" },
+    ChromeControlA11y { id: "history-btn", role: "button", label: "Show History", shortcut_macos: "⌘Y", shortcut_linux: "Ctrl+H" },
+    ChromeControlA11y { id: "downloads-btn", role: "button", label: "Show Downloads", shortcut_macos: "⌘⇧J", shortcut_linux: "Ctrl+J" },
+    ChromeControlA11y { id: "shield-btn", role: "button", label: "Privacy Shield", shortcut_macos: "⌘,", shortcut_linux: "Ctrl+Shift+E" },
+    ChromeControlA11y { id: "devtools-btn", role: "button", label: "Toggle Developer Tools", shortcut_macos: "⌘⌥I", shortcut_linux: "Ctrl+Shift+I" },
+    ChromeControlA11y { id: "cmd-palette-btn", role: "button", label: "Command Palette", shortcut_macos: "⌘⇧P", shortcut_linux: "Ctrl+Shift+P" },
+];
+
 /// Maps an EME key system string to a clear, user-friendly DRM name.
 fn friendly_drm_name(key_system: &str) -> &'static str {
     let lower = key_system.to_ascii_lowercase();
@@ -773,7 +805,7 @@ impl BrowserWindow {
                             cx.notify();
                         }),
                     )
-                    .child(if compact { "★" } else { "Bookmarks" }),
+                    .child(if compact { "▤" } else { "Bookmarks" }),
             )
             .child(
                 div()

@@ -19,7 +19,7 @@ use browser_core::{
     normalize_address_input,
 };
 use browser_ipc::{EngineToShell, FingerprintConfig, ShellToEngine, UserscriptsBundle};
-use gpui::{Context, PathPromptOptions, SharedString, Window};
+use gpui::{ClipboardItem, Context, PathPromptOptions, SharedString, Window};
 use privacy_broker::PrivacyTier;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -453,6 +453,21 @@ impl BrowserWindow {
                         self.devtools_drawer.set_picked_element(info, is_lock);
                     }
                 }
+                EngineToShell::UserscriptGmRequest {
+                    request_id,
+                    tab_id,
+                    script_id,
+                    op,
+                    payload_json,
+                } => {
+                    self.handle_userscript_gm_request(
+                        request_id,
+                        tab_id,
+                        &script_id,
+                        &op,
+                        &payload_json,
+                    );
+                }
             }
         }
 
@@ -471,6 +486,12 @@ impl BrowserWindow {
         // 6. Drain async Servo RDP results.
         while let Ok(res) = self.devtools_async_rx.try_recv() {
             self.handle_devtools_async_result(res);
+            changed = true;
+        }
+
+        // 7. Drain async userscript GM_* bridge results and reply to the engine.
+        while let Ok(res) = self.gm_async_rx.try_recv() {
+            self.handle_userscript_gm_async_result(res, cx);
             changed = true;
         }
 
@@ -1788,6 +1809,136 @@ impl BrowserWindow {
             self.omnibox.update(cx, |input, cx| {
                 input.sync_url(&url, true, window, cx);
             });
+        }
+    }
+
+    /// Dispatches a live isolated-compartment `GM_*` IPC request off the GPUI UI thread via `GmBridge`.
+    fn handle_userscript_gm_request(
+        &mut self,
+        request_id: u64,
+        tab_id: TabId,
+        script_id: &str,
+        op: &str,
+        payload_json: &str,
+    ) {
+        let page_origin = self
+            .tabs
+            .tab(tab_id)
+            .and_then(|t| Url::parse(&t.nav.url).ok())
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
+
+        match self
+            .userscript_ui
+            .prepare_gm_dispatch(script_id, op, payload_json, &page_origin)
+        {
+            Ok((bridge, meta, req)) => {
+                let clipboard_write = match &req {
+                    userscript_engine::GmBridgeRequest::SetClipboard { data, .. } => {
+                        Some(data.clone())
+                    }
+                    _ => None,
+                };
+                let tx = self.gm_async_tx.clone();
+                let wake_tx = self.supervisor.as_ref().map(EngineSupervisor::wake_tx);
+                let sid = script_id.to_owned();
+                self.tokio_rt.spawn(async move {
+                    let response = bridge.handle(&meta, req).await.map_err(|e| e.to_string());
+                    let _ = tx.send(crate::UserscriptGmAsyncResult {
+                        request_id,
+                        tab_id,
+                        script_id: sid,
+                        clipboard_write,
+                        response,
+                    });
+                    if let Some(wake) = wake_tx {
+                        wake.notify();
+                    }
+                });
+            }
+            Err(err) => {
+                if let Some(sup) = &self.supervisor {
+                    sup.send_to_tab(
+                        tab_id,
+                        ShellToEngine::UserscriptGmResponse {
+                            request_id,
+                            tab_id,
+                            ok: false,
+                            result_json: "null".to_owned(),
+                            error: Some(err),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_userscript_gm_async_result(
+        &mut self,
+        res: crate::UserscriptGmAsyncResult,
+        cx: &mut Context<Self>,
+    ) {
+        let crate::UserscriptGmAsyncResult {
+            request_id,
+            tab_id,
+            script_id: _,
+            clipboard_write,
+            response,
+        } = res;
+        match response {
+            Ok(resp) => {
+                match &resp {
+                    userscript_engine::GmBridgeResponse::StyleInjected { css } => {
+                        if let Some(sup) = &self.supervisor {
+                            sup.update_cosmetic_rules(tab_id, css.clone(), Vec::new());
+                        }
+                    }
+                    userscript_engine::GmBridgeResponse::MenuCommandRegistered { .. } => {
+                        self.userscript_ui.refresh_menu_commands();
+                    }
+                    userscript_engine::GmBridgeResponse::Bool { ok: true } => {
+                        self.userscript_ui.mark_cache_dirty();
+                        self.userscript_ui.refresh_menu_commands();
+                    }
+                    userscript_engine::GmBridgeResponse::ClipboardWritten { .. } => {
+                        if let Some(text) = clipboard_write {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }
+                    userscript_engine::GmBridgeResponse::NotificationQueued(ev) => {
+                        self.status_note = format!("[Userscript] {}: {}", ev.title, ev.text);
+                    }
+                    _ => {}
+                }
+                let result_json =
+                    serde_json::to_string(&resp).unwrap_or_else(|_| "null".to_owned());
+                if let Some(sup) = &self.supervisor {
+                    sup.send_to_tab(
+                        tab_id,
+                        ShellToEngine::UserscriptGmResponse {
+                            request_id,
+                            tab_id,
+                            ok: true,
+                            result_json,
+                            error: None,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                if let Some(sup) = &self.supervisor {
+                    sup.send_to_tab(
+                        tab_id,
+                        ShellToEngine::UserscriptGmResponse {
+                            request_id,
+                            tab_id,
+                            ok: false,
+                            result_json: "null".to_owned(),
+                            error: Some(err),
+                        },
+                    );
+                }
+            }
         }
     }
 

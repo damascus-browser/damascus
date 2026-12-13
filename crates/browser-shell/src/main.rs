@@ -155,6 +155,15 @@ pub(crate) enum AutofillAsyncResult {
     ErrorNote(String),
 }
 
+pub(crate) struct UserscriptGmAsyncResult {
+    pub(crate) request_id: u64,
+    pub(crate) tab_id: TabId,
+    #[allow(dead_code)]
+    pub(crate) script_id: String,
+    pub(crate) clipboard_write: Option<String>,
+    pub(crate) response: std::result::Result<userscript_engine::GmBridgeResponse, String>,
+}
+
 pub(crate) enum DevtoolsAsyncResult {
     RdpConnected {
         session: Box<RdpSessionInfo>,
@@ -258,6 +267,8 @@ pub(crate) struct BrowserWindow {
     // Pass 3/4: Trusted Plugin Forge, Native Userscripts & Layered System-1 ML UI
     pub(crate) forge_ui: forge_ui::ForgePanelState,
     pub(crate) userscript_ui: userscript_ui::UserscriptPanelState,
+    pub(crate) gm_async_tx: mpsc::Sender<UserscriptGmAsyncResult>,
+    pub(crate) gm_async_rx: Receiver<UserscriptGmAsyncResult>,
     pub(crate) ml_ui: ml_ui::MlUiState,
     // M4 Performance & Telemetry
     pub(crate) last_fps_notify_at: Instant,
@@ -781,6 +792,7 @@ impl BrowserWindow {
         let forge_ui = forge_ui::ForgePanelState::new(profile_dir.clone(), cli.safe_mode);
         let userscript_ui =
             userscript_ui::UserscriptPanelState::new(profile_dir.clone(), cli.safe_mode);
+        let (gm_async_tx, gm_async_rx) = mpsc::channel::<UserscriptGmAsyncResult>();
         let ml_ui = ml_ui::MlUiState::new(profile_dir.clone());
         let status_note = if cli.safe_mode {
             format!("{status_note} • Safe Mode (plugins & userscripts disabled)")
@@ -867,6 +879,8 @@ impl BrowserWindow {
             devtools_async_rx,
             forge_ui,
             userscript_ui,
+            gm_async_tx,
+            gm_async_rx,
             ml_ui,
             last_fps_notify_at: Instant::now(),
             last_idle_park_check: Instant::now(),

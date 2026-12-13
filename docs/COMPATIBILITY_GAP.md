@@ -1,6 +1,6 @@
 # Web Standards Completeness Gap Audit (`rust-browser` vs. Safari, Firefox & Chrome)
 
-- **Generated (UTC):** `2026-12-13T17:33:55Z`
+- **Generated (UTC):** `2026-12-13T18:28:01Z`
 - **Command:** `python3 scripts/compat_audit.py` (offline deterministic `http://localhost:<port>`, strictly muted across all 4 browsers)
 - **Total Conformance Probes:** **157** concrete behavioral & capability checks across **14 categories** (`/compat_main.html` + COOP/COEP `/compat_isolated.html`)
 
@@ -8,13 +8,13 @@
 
 | Browser | Pass | Partial | Fail / Timeout | Total | Pass Rate | User-Agent |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **rust-browser (Servo)** | 129 | 4 | 24 | 157 | **82.2%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0` |
+| **rust-browser (Servo)** | 130 | 4 | 23 | 157 | **82.8%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0` |
 | **Safari (WebKit)** | 150 | 1 | 6 | 157 | **95.5%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15` |
 | **Firefox (Gecko)** | 153 | 0 | 4 | 157 | **97.5%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) Gecko/20100101 Firefox/153.0` |
 | **Chrome (Blink)** | 155 | 0 | 2 | 157 | **98.7%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36` |
 
 ### Headline Gap Summary
-- **3-of-3 Incumbent Baseline Parity Gap** (Safari + Firefox + Chrome all `PASS`, `rust-browser` `FAIL`/`PARTIAL`): **23 probes** (**6 P0 Daily-Driver Blockers**, **11 P1 Modern Baseline**, **6 P2 Niche**).
+- **3-of-3 Incumbent Baseline Parity Gap** (Safari + Firefox + Chrome all `PASS`, `rust-browser` `FAIL`/`PARTIAL`): **22 probes** (**6 P0 Daily-Driver Blockers**, **10 P1 Modern Baseline**, **6 P2 Niche**).
 - **2-of-3 Incumbent Gap** (2 of Safari/Firefox/Chrome `PASS`, `rust-browser` `FAIL`/`PARTIAL`): **2 probes** (**0 P0**, **1 P1**).
 
 ## 2. Per-Category Conformance Matrix (`PASS / PARTIAL / FAIL`)
@@ -27,7 +27,7 @@
 | 4. Modern CSS, Color & Animations | 14 | **79%** (11/0/3) | **100%** (14/0/0) | **93%** (13/0/1) | **100%** (14/0/0) |
 | 5. Core Web APIs, Fetch & Streams | 14 | **100%** (14/0/0) | **93%** (13/1/0) | **100%** (14/0/0) | **100%** (14/0/0) |
 | 6. JS Built-ins, Intl & Web Crypto | 11 | **100%** (11/0/0) | **91%** (10/0/1) | **100%** (11/0/0) | **100%** (11/0/0) |
-| 7. Storage, Caching & Offline | 10 | **70%** (7/0/3) | **90%** (9/0/1) | **90%** (9/0/1) | **100%** (10/0/0) |
+| 7. Storage, Caching & Offline | 10 | **80%** (8/0/2) | **90%** (9/0/1) | **90%** (9/0/1) | **100%** (10/0/0) |
 | 8. Workers & Concurrency | 8 | **100%** (8/0/0) | **100%** (8/0/0) | **100%** (8/0/0) | **100%** (8/0/0) |
 | 9. Media, Audio & DRM Surface | 11 | **27%** (3/1/7) | **91%** (10/0/1) | **82%** (9/0/2) | **82%** (9/0/2) |
 | 10. Canvas 2D, SVG & Web Fonts | 9 | **67%** (6/0/3) | **89%** (8/0/1) | **100%** (9/0/0) | **100%** (9/0/0) |
@@ -49,7 +49,7 @@ Missing or failing these APIs directly breaks mainstream daily-driver sites (vid
 | `net.webrtc_datachannel_loopback` | `realtime_networking` | **FAIL** | `RTCPeerConnection missing` | End-to-end WebRTC ICE/SDP/SCTP peer data exchange | 4. Large Engine Epic (multi-quarter, high rebase cost) |
 | `net.media_devices` | `realtime_networking` | **FAIL** | `navigator.mediaDevices missing` | Camera/microphone/screen capture API surface for video calls | 4. Large Engine Epic (multi-quarter, high rebase cost) |
 
-## 4. P1 Modern Baseline Gaps (11 probes — All 3 Incumbents PASS)
+## 4. P1 Modern Baseline Gaps (10 probes — All 3 Incumbents PASS)
 
 Modern Baseline features supported by Safari, Firefox, and Chrome that are missing or partial in `rust-browser`.
 
@@ -58,7 +58,6 @@ Modern Baseline features supported by Safari, Firefox, and Chrome that are missi
 | `html.document_all_annex_b` | `html5_forms_popovers` | **PARTIAL** | `typeof=function falsy=false` | Legacy enterprise & older web scripts checking `if (document.all)` | 2. Small Clean Rust Patch (1-5 days, low rebase risk) |
 | `css.subgrid` | `css_layout` | **FAIL** | `subgrid unsupported` | Aligned card grids & multi-column design systems | 3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk) |
 | `css.container_query_units` | `css_layout` | **FAIL** | `cqw unsupported` | Fluid component typography & sizing (cqw/cqh) | 3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk) |
-| `storage.cookie_store_api` | `storage_offline` | **FAIL** | `got null` | Async cookie management in PWAs & Service Workers | 2. Small Clean Rust Patch (1-5 days, low rebase risk) |
 | `storage.opfs` | `storage_offline` | **FAIL** | `storage.getDirectory missing` | High-speed Origin Private File System (SQLite-WASM, VS Code Web, DuckDB) | 3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk) |
 | `media.webaudio_worklet` | `media_audio_drm` | **PARTIAL** | `AudioContext present, AudioWorkletNode missing` | Low-latency audio DSP & noise suppression (Discord, Meet, Zoom) | 3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk) |
 | `media.webcodecs` | `media_audio_drm` | **FAIL** | `WebCodecs missing` | Browser video editors, low-latency cloud gaming & streaming | 4. Large Engine Epic (multi-quarter, high rebase cost) |
@@ -96,14 +95,14 @@ Features where two major engines already ship support (often Chrome + Firefox or
 | Patchability & Rebase-Cost Bucket | P0 Count | P1 Count | Affected P0 Probes | Engineering / Rebase Reality |
 | :--- | ---: | ---: | :--- | :--- |
 | **1. Trivial / Config (<1 day)** | 1 | 0 | `media.mse_mediasource` | Already implemented or partially gated behind Servo prefs (`dom_webgpu_enabled`, `media-source`, layout/DOM prefs) or minor `servo-host` config wiring. |
-| **2. Small Clean Rust Patch (1-5 days, low rebase risk)** | 0 | 4 | _None_ | Isolated WebIDL/DOM/CSS/JS binding in `components/script` or `components/style` (clean to maintain in `[patch.crates-io]` and upstream to `servo/servo`). |
+| **2. Small Clean Rust Patch (1-5 days, low rebase risk)** | 0 | 3 | _None_ | Isolated WebIDL/DOM/CSS/JS binding in `components/script` or `components/style` (clean to maintain in `[patch.crates-io]` and upstream to `servo/servo`). |
 | **3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)** | 1 | 6 | `css.container_queries` | Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid). |
 | **4. Large Engine Epic (multi-quarter, high rebase cost)** | 3 | 2 | `net.webrtc_peerconnection`, `net.webrtc_datachannel_loopback`, `net.media_devices` | Full standalone browser subsystem (WebRTC, Service Workers/Cache, WebCodecs, View Transitions); too large to carry out-of-tree long-term. |
 | **5. Institutional / Vendor Wall** | 1 | 0 | `media.eme_api_surface` | Commercial DRM attestation (Widevine VMP signing on macOS; FairPlay Apple entitlements). Linux L3 EME needs Servo MSE+EME+CDM host. |
 
 ### Three-Way Engine Strategy Comparison (Measured Data)
 
-Across **157 real behavioral & capability probes**, `rust-browser` (Servo) scores **82.2%** vs. **Safari 95.5%**, **Firefox 97.5%**, and **Chrome 98.7%** (**6 P0 Daily-Driver Blockers** where all 3 incumbents pass + **0 P0** where 2 of 3 pass).
+Across **157 real behavioral & capability probes**, `rust-browser` (Servo) scores **82.8%** vs. **Safari 95.5%**, **Firefox 97.5%**, and **Chrome 98.7%** (**6 P0 Daily-Driver Blockers** where all 3 incumbents pass + **0 P0** where 2 of 3 pass).
 
 | Strategy | P0 Gaps Closed Quickly | Remaining Unclosed Gaps | Rebase / Maintenance Tax | Verdict |
 | :--- | :--- | :--- | :--- | :--- |

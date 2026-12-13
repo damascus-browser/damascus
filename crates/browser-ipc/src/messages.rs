@@ -200,6 +200,14 @@ pub enum ShellToEngine {
     SetFingerprintConfig(FingerprintConfig),
     /// Installs or updates matched isolated-world userscripts for a tab.
     SetUserscripts(UserscriptsBundle),
+    /// Delivers the shell's capability-checked response to a [`EngineToShell::UserscriptGmRequest`].
+    UserscriptGmResponse {
+        request_id: u64,
+        tab_id: TabId,
+        ok: bool,
+        result_json: String,
+        error: Option<String>,
+    },
     /// Requests graceful shutdown of the renderer process.
     Shutdown,
 }
@@ -329,6 +337,14 @@ pub enum EngineToShell {
         request_id: Option<u64>,
         tab_id: TabId,
         info: Option<PickedElementInfo>,
+    },
+    /// Capability-checked `GM_*` host bridge request emitted by an isolated userscript compartment.
+    UserscriptGmRequest {
+        request_id: u64,
+        tab_id: TabId,
+        script_id: String,
+        op: String,
+        payload_json: String,
     },
     /// Acknowledges graceful shutdown before exit.
     ShutdownAck,
@@ -621,11 +637,20 @@ mod tests {
         us_tx.send(bundle.clone()).unwrap();
         assert_eq!(us_rx.recv().unwrap(), bundle);
 
-        // Verify new ShellToEngine variants roundtrip cleanly
+        // Verify new ShellToEngine & EngineToShell variants roundtrip cleanly
         s2e_tx
             .send(ShellToEngine::SetFingerprintConfig(fp_cfg))
             .unwrap();
         s2e_tx.send(ShellToEngine::SetUserscripts(bundle)).unwrap();
+        s2e_tx
+            .send(ShellToEngine::UserscriptGmResponse {
+                request_id: 77,
+                tab_id,
+                ok: true,
+                result_json: "\"stored\"".to_owned(),
+                error: None,
+            })
+            .unwrap();
         assert!(matches!(
             s2e_rx.recv().unwrap(),
             ShellToEngine::SetFingerprintConfig(_)
@@ -633,6 +658,31 @@ mod tests {
         assert!(matches!(
             s2e_rx.recv().unwrap(),
             ShellToEngine::SetUserscripts(_)
+        ));
+        assert!(matches!(
+            s2e_rx.recv().unwrap(),
+            ShellToEngine::UserscriptGmResponse {
+                request_id: 77,
+                ok: true,
+                ..
+            }
+        ));
+
+        e2s_tx
+            .send(EngineToShell::UserscriptGmRequest {
+                request_id: 77,
+                tab_id,
+                script_id: "example-dark".to_owned(),
+                op: "GM_getValue".to_owned(),
+                payload_json: "{\"key\":\"theme\"}".to_owned(),
+            })
+            .unwrap();
+        assert!(matches!(
+            e2s_rx.recv().unwrap(),
+            EngineToShell::UserscriptGmRequest {
+                request_id: 77,
+                ..
+            }
         ));
     }
 }

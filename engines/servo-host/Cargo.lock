@@ -7174,6 +7174,7 @@ dependencies = [
  "serde",
  "serde_json",
  "servo",
+ "servo-script",
  "stylo_static_prefs",
  "surfman",
  "tempfile",

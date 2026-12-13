@@ -1103,7 +1103,8 @@ pub fn build_dom_bridge_userscript(bridge_nonce: &str) -> String {
 pub fn build_dom_bridge_subframe_userscript(bridge_nonce: &str) -> String {
     let full = build_dom_bridge_userscript(bridge_nonce);
     format!(
-        "(() => {{ if (typeof window === 'undefined' || window === window.top || window.__rustBrowserBridge) return; {full} }})();"
+        "{}(() => {{ if (typeof window === 'undefined' || window === window.top || window.__rustBrowserBridge) return; {full} }})();",
+        script::SUBFRAME_ONLY_PREFIX
     )
 }
 

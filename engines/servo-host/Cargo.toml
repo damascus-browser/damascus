@@ -50,6 +50,7 @@ servo = { version = "0.9.0", default-features = false, features = [
     "bundled_freetype",
     "harfrust",
 ] }
+servo-script = { version = "0.9.0", default-features = false }
 stylo_static_prefs = "0.25.0"
 surfman = "0.14.0"
 tempfile = "3"

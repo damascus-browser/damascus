@@ -9,6 +9,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::jsval::UndefinedValue;
 use script_bindings::domstring::TracedDOMString;
+use script_bindings::num::Finite;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::{Dom, DomRoot};
 use servo_base::generic_channel::{GenericCallback, GenericSend};
@@ -16,6 +17,7 @@ use servo_url::ServoUrl;
 use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
 
 use crate::dom::bindings::codegen::Bindings::CacheBinding::CacheMethods;
+use crate::dom::bindings::codegen::Bindings::HeadersBinding::HeadersMethods;
 use crate::dom::bindings::codegen::Bindings::RequestBinding::RequestMethods;
 use crate::dom::bindings::codegen::Bindings::ResponseBinding::ResponseMethods;
 use crate::dom::bindings::codegen::GenericBindings::CacheBinding::CacheQueryOptions;
@@ -23,11 +25,18 @@ use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::str::{ByteString, DOMString};
 use crate::dom::fetch::request::Request;
 use crate::dom::fetch::response::Response;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::{Promise, RootedPromise, TracedPromise};
+
+/// Maximum number of in-memory Cache API entries permitted per origin (`GlobalScope`).
+const MAX_CACHE_ENTRIES_PER_ORIGIN: usize = 512;
+/// Maximum estimated in-memory Cache API byte footprint permitted per origin (`GlobalScope`).
+const MAX_CACHE_BYTES_PER_ORIGIN: usize = 32 * 1024 * 1024;
+/// Minimum per-entry accounting overhead when a response omits `Content-Length`.
+const MIN_CACHE_ENTRY_BYTES: usize = 4096;
 
 /// An in-memory request/response entry stored inside a named Service Worker [`Cache`].
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -35,7 +44,26 @@ use crate::dom::{Promise, RootedPromise, TracedPromise};
 pub(crate) struct CachedCacheEntry {
     pub(crate) url: String,
     pub(crate) method: String,
+    pub(crate) estimated_bytes: usize,
     pub(crate) response: Dom<Response>,
+}
+
+fn estimate_cache_entry_bytes(
+    cx: &mut JSContext,
+    url: &str,
+    method: &str,
+    response: &Response,
+) -> usize {
+    let header_len = response
+        .Headers(cx)
+        .Get(ByteString::new(b"content-length".to_vec()))
+        .ok()
+        .flatten()
+        .and_then(|v| std::str::from_utf8(&v).ok()?.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    url.len()
+        .saturating_add(method.len())
+        .saturating_add(header_len.max(MIN_CACHE_ENTRY_BYTES))
 }
 
 fn resolve_cache_request(
@@ -292,13 +320,38 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
                 return promise;
             },
         };
+        let entry_bytes = estimate_cache_entry_bytes(cx, &req_url, &req_method, &cloned);
         let cache_name = self.name.to_string();
         let mut map = global.cache_entries_mut();
+        let (mut total_entries, mut total_bytes) = (0usize, 0usize);
+        for (name, list) in map.iter() {
+            for e in list {
+                if name == &cache_name && e.url == req_url && e.method.eq_ignore_ascii_case(&req_method) {
+                    continue;
+                }
+                total_entries = total_entries.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(e.estimated_bytes);
+            }
+        }
+        if total_entries.saturating_add(1) > MAX_CACHE_ENTRIES_PER_ORIGIN ||
+            total_bytes.saturating_add(entry_bytes) > MAX_CACHE_BYTES_PER_ORIGIN
+        {
+            drop(map);
+            promise.reject_error(
+                cx,
+                Error::QuotaExceeded {
+                    quota: Some(Finite::wrap(MAX_CACHE_BYTES_PER_ORIGIN as f64)),
+                    requested: Some(Finite::wrap(total_bytes.saturating_add(entry_bytes) as f64)),
+                },
+            );
+            return promise;
+        }
         let entries = map.entry(cache_name).or_default();
         entries.retain(|e| !(e.url == req_url && e.method.eq_ignore_ascii_case(&req_method)));
         entries.push(CachedCacheEntry {
             url: req_url,
             method: req_method,
+            estimated_bytes: entry_bytes,
             response: Dom::from_ref(&*cloned),
         });
         promise.resolve_native(cx, &());
