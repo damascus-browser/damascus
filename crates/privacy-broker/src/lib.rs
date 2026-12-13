@@ -35,7 +35,7 @@ pub use policy::{
     FilterListSource, ListKind, PrivacyPolicy, PrivacyTier, TierPreset, container_partition_key,
     is_eff_yellowlist_domain, is_third_party_host, normalize_host, upgrade_https_only,
 };
-pub use proxy::{IpFamily, PrivacyBrokerProxy};
+pub use proxy::{IpFamily, PrivacyBrokerProxy, is_blocked_cloud_metadata_ip};
 pub use sanitizer::{SanitizeResult, UrlSanitizer};
 pub use sinkhole::{DomainSinkhole, SinkholeVerdict};
 

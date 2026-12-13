@@ -349,4 +349,26 @@ fn potion_int8_binary_pack_roundtrip_and_laya_http_mock_and_guard() {
 
     assert_eq!(res.action, CascadeAction::Block);
     assert_eq!(res.tier2.unwrap().backend_name, "laya-local-http");
+
+    // Verify 12-byte M2V8 OOM DoS header is rejected immediately without allocating 512 MiB.
+    let mut oom_header = Vec::new();
+    oom_header.extend_from_slice(b"M2V8");
+    oom_header.extend_from_slice(&2048u32.to_le_bytes());
+    oom_header.extend_from_slice(&250_000u32.to_le_bytes());
+    assert!(StaticInt8EmbeddingModel::from_potion_int8_bytes("oom", &oom_header).is_err());
+
+    // Verify NaN scale is rejected in M2V8 pack.
+    let mut nan_pack = Vec::new();
+    nan_pack.extend_from_slice(b"M2V8");
+    nan_pack.extend_from_slice(&2u32.to_le_bytes());
+    nan_pack.extend_from_slice(&1u32.to_le_bytes());
+    nan_pack.extend_from_slice(&2u16.to_le_bytes());
+    nan_pack.extend_from_slice(b"ad");
+    nan_pack.extend_from_slice(&f32::NAN.to_le_bytes());
+    nan_pack.extend_from_slice(&[1u8, 2u8]);
+    assert!(StaticInt8EmbeddingModel::from_potion_int8_bytes("nan", &nan_pack).is_err());
+
+    // Verify malformed/truncated FTRL JSON is rejected cleanly on deserialize (no panic).
+    let bad_ftrl = r#"{"alpha":0.85,"beta":1.0,"lambda1":0.02,"lambda2":0.15,"z":[0.0],"n":[0.0],"update_count":1}"#;
+    assert!(serde_json::from_str::<ml_filter::FtrlOnlineResidual>(bad_ftrl).is_err());
 }

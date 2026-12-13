@@ -37,6 +37,7 @@ SIGN_IDENTITY="${APPLE_SIGN_IDENTITY:-}"
 PLIST_SRC="${REPO_ROOT}/packaging/macos/Info.plist"
 SHELL_ENTITLEMENTS="${REPO_ROOT}/packaging/macos/entitlements-shell.plist"
 SERVO_ENTITLEMENTS="${REPO_ROOT}/packaging/macos/entitlements-servo-host.plist"
+SERVO_ENTITLEMENTS_STRICT="${REPO_ROOT}/packaging/macos/entitlements-servo-host-strict.plist"
 
 SHELL_BIN="${REPO_ROOT}/target/release/browser-shell"
 ENGINE_HOST_BIN="${REPO_ROOT}/target/release/engine-host"
@@ -139,13 +140,19 @@ if [[ "${DO_NOTARIZE}" -eq 1 ]]; then
 fi
 
 # 1. Validate XML plists upfront (runs in both normal and --dry-run modes).
-for plist in "${PLIST_SRC}" "${SHELL_ENTITLEMENTS}" "${SERVO_ENTITLEMENTS}"; do
+for plist in "${PLIST_SRC}" "${SHELL_ENTITLEMENTS}" "${SERVO_ENTITLEMENTS}" "${SERVO_ENTITLEMENTS_STRICT}"; do
     if [[ ! -f "${plist}" ]]; then
         echo "error: missing required plist: ${plist}" >&2
         exit 1
     fi
     plutil -lint "${plist}" >/dev/null
 done
+
+# Use strict entitlements (no `disable-library-validation`) when bundling + Team-ID signing!
+ACTIVE_SERVO_ENTITLEMENTS="${SERVO_ENTITLEMENTS}"
+if [[ "${BUNDLE_DYLIBS}" -eq 1 && "${SIGN_MODE}" == "dev-id" ]]; then
+    ACTIVE_SERVO_ENTITLEMENTS="${SERVO_ENTITLEMENTS_STRICT}"
+fi
 
 discover_dev_id() {
     if [[ -n "${SIGN_IDENTITY}" ]]; then
@@ -173,6 +180,8 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "  - ${PLIST_SRC}"
     echo "  - ${SHELL_ENTITLEMENTS}"
     echo "  - ${SERVO_ENTITLEMENTS}"
+    echo "  - ${SERVO_ENTITLEMENTS_STRICT}"
+    echo "[dry-run] Selected servo-host entitlements: ${ACTIVE_SERVO_ENTITLEMENTS}"
     echo "[dry-run] Target app bundle: ${APP_BUNDLE}"
     echo "[dry-run] Planned binaries:"
     for b in "${SHELL_BIN}" "${ENGINE_HOST_BIN}" "${SERVO_HOST_BIN}"; do
@@ -269,12 +278,30 @@ bundle_binary_dylibs() {
     done < <(otool -L "${target}" | tail -n +2 | awk '{print $1}')
 }
 
+strip_external_rpaths_and_set_bundle_rpath() {
+    local target="$1"
+    local new_rpath="$2"
+    local rpath
+    while IFS= read -r rpath; do
+        [[ -z "${rpath}" ]] && continue
+        case "${rpath}" in
+            /nix/store/*|/opt/homebrew/*|/usr/local/*)
+                install_name_tool -delete_rpath "${rpath}" "${target}" 2>/dev/null || true
+                ;;
+        esac
+    done < <(otool -l "${target}" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}')
+    install_name_tool -add_rpath "${new_rpath}" "${target}" 2>/dev/null || true
+}
+
 if [[ "${BUNDLE_DYLIBS}" -eq 1 ]]; then
-    echo "==> Bundling non-system dylibs into Contents/Frameworks/..."
+    echo "==> Bundling non-system dylibs into Contents/Frameworks/ and sanitizing LC_RPATHs..."
     mkdir -p "${FRAMEWORKS_DIR}"
     bundle_binary_dylibs "${MACOS_DIR}/browser-shell" "@executable_path/../Frameworks"
     bundle_binary_dylibs "${HELPERS_DIR}/engine-host" "@executable_path/../Frameworks"
     bundle_binary_dylibs "${HELPERS_DIR}/servo-host" "@executable_path/../Frameworks"
+    strip_external_rpaths_and_set_bundle_rpath "${MACOS_DIR}/browser-shell" "@executable_path/../Frameworks"
+    strip_external_rpaths_and_set_bundle_rpath "${HELPERS_DIR}/engine-host" "@executable_path/../Frameworks"
+    strip_external_rpaths_and_set_bundle_rpath "${HELPERS_DIR}/servo-host" "@executable_path/../Frameworks"
 
     if [[ -n "${GST_PLUGIN_SYSTEM_PATH_1_0:-}" ]]; then
         echo "==> Bundling GStreamer plugins from GST_PLUGIN_SYSTEM_PATH_1_0..."
@@ -348,7 +375,7 @@ if [[ "${SIGN_MODE}" != "none" ]]; then
 
     # 6b. Sign inner helpers with role-scoped entitlements.
     sign_item "${RESOLVED_ID}" "${SHELL_ENTITLEMENTS}" "${HELPERS_DIR}/engine-host"
-    sign_item "${RESOLVED_ID}" "${SERVO_ENTITLEMENTS}" "${HELPERS_DIR}/servo-host"
+    sign_item "${RESOLVED_ID}" "${ACTIVE_SERVO_ENTITLEMENTS}" "${HELPERS_DIR}/servo-host"
 
     # 6c. Sign main shell binary & outer .app bundle (NO JIT entitlements).
     sign_item "${RESOLVED_ID}" "${SHELL_ENTITLEMENTS}" "${MACOS_DIR}/browser-shell"
@@ -366,8 +393,9 @@ fi
 # 7. Optional Apple Notarization + Stapling.
 if [[ "${DO_NOTARIZE}" -eq 1 ]]; then
     echo "==> Packaging zip for Apple Notary Service..."
-    NOTARY_ZIP="$(mktemp -t rustbrowser-notary).zip"
-    trap 'rm -f "${NOTARY_ZIP}"' EXIT
+    NOTARY_TMPDIR="$(mktemp -d -t rustbrowser-notary)"
+    trap 'rm -rf "${NOTARY_TMPDIR}"' EXIT
+    NOTARY_ZIP="${NOTARY_TMPDIR}/RustBrowser.zip"
     ditto -c -k --keepParent "${APP_BUNDLE}" "${NOTARY_ZIP}"
 
     echo "==> Submitting to Apple Notary Service (keychain profile: ${KEYCHAIN_PROFILE})..."

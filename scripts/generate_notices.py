@@ -28,7 +28,7 @@ FIRST_PARTY_CRATES: Set[str] = {
 
 
 def load_metadata(manifest_path: Path | None = None) -> Dict[str, Any]:
-    cmd = ["cargo", "metadata", "--format-version", "1"]
+    cmd = ["cargo", "metadata", "--format-version", "1", "--locked"]
     if manifest_path is not None:
         cmd.extend(["--manifest-path", str(manifest_path)])
     raw = subprocess.check_output(cmd, cwd=REPO_ROOT, text=True)

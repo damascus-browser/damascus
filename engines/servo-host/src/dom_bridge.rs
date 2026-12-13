@@ -183,15 +183,22 @@ impl DomBridgeState {
 
     /// Consumes a `TreeUpdate` from `WebViewDelegate::notify_accessibility_tree_update`
     /// into the per-tab `accesskit_consumer::Tree`.
+    ///
+    /// Isolates `accesskit_consumer` invariant assertions so malformed or out-of-order updates
+    /// emitted during navigation/teardown reset the cached AX tree instead of crashing `servo-host`.
     pub fn push_accesskit_update(&mut self, update: TreeUpdate) {
         self.accesskit_updates_seen = self.accesskit_updates_seen.saturating_add(1);
-        if let Some(tree) = self.accesskit_tree.as_mut() {
-            tree.update_and_process_changes(update, &mut NoOpTreeChangeHandler);
-            return;
-        }
 
-        if update.tree_id == TreeId::ROOT {
-            self.accesskit_tree = Some(ConsumerTree::new(update, true));
+        if let Some(tree) = self.accesskit_tree.as_mut() {
+            let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tree.update_and_process_changes(update, &mut NoOpTreeChangeHandler);
+            }));
+            if applied.is_err() {
+                tracing::warn!(
+                    "accesskit_consumer rejected TreeUpdate; resetting per-tab AX tree"
+                );
+                self.accesskit_tree = None;
+            }
             return;
         }
 
@@ -199,35 +206,57 @@ impl DomBridgeState {
             return;
         }
 
+        if update.tree_id == TreeId::ROOT {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ConsumerTree::new(update, true)
+            })) {
+                Ok(tree) => self.accesskit_tree = Some(tree),
+                Err(_) => {
+                    tracing::warn!("accesskit_consumer rejected initial ROOT TreeUpdate");
+                    self.accesskit_tree = None;
+                }
+            }
+            return;
+        }
+
         // Servo emits WebView subtrees with a non-ROOT `TreeId`. Graft them onto a
         // synthetic `TreeId::ROOT` container with initial focus on `root_id`, then
         // move focus to `graft_id` only after the subtree is populated (matching
         // `servo/tests/accessibility.rs` and satisfying `accesskit_consumer`).
-        let subtree_id = update.tree_id;
-        let root_id = AccessKitNodeId(0);
-        let graft_id = AccessKitNodeId(1);
-        let mut root_node = AccessKitNode::new(AccessKitRole::GenericContainer);
-        root_node.set_children(vec![graft_id]);
-        let mut graft_node = AccessKitNode::new(AccessKitRole::GenericContainer);
-        graft_node.set_tree_id(subtree_id);
-        let root_tree = AccessKitTree::new(root_id);
-        let root_update = TreeUpdate {
-            nodes: vec![(root_id, root_node), (graft_id, graft_node)],
-            tree: Some(root_tree.clone()),
-            tree_id: TreeId::ROOT,
-            focus: root_id,
-        };
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let subtree_id = update.tree_id;
+            let root_id = AccessKitNodeId(0);
+            let graft_id = AccessKitNodeId(1);
+            let mut root_node = AccessKitNode::new(AccessKitRole::GenericContainer);
+            root_node.set_children(vec![graft_id]);
+            let mut graft_node = AccessKitNode::new(AccessKitRole::GenericContainer);
+            graft_node.set_tree_id(subtree_id);
+            let root_tree = AccessKitTree::new(root_id);
+            let root_update = TreeUpdate {
+                nodes: vec![(root_id, root_node), (graft_id, graft_node)],
+                tree: Some(root_tree.clone()),
+                tree_id: TreeId::ROOT,
+                focus: root_id,
+            };
 
-        let mut tree = ConsumerTree::new(root_update, true);
-        tree.update_and_process_changes(update, &mut NoOpTreeChangeHandler);
-        let focus_update = TreeUpdate {
-            nodes: Vec::new(),
-            tree: Some(root_tree),
-            tree_id: TreeId::ROOT,
-            focus: graft_id,
-        };
-        tree.update_and_process_changes(focus_update, &mut NoOpTreeChangeHandler);
-        self.accesskit_tree = Some(tree);
+            let mut tree = ConsumerTree::new(root_update, true);
+            tree.update_and_process_changes(update, &mut NoOpTreeChangeHandler);
+            let focus_update = TreeUpdate {
+                nodes: Vec::new(),
+                tree: Some(root_tree),
+                tree_id: TreeId::ROOT,
+                focus: graft_id,
+            };
+            tree.update_and_process_changes(focus_update, &mut NoOpTreeChangeHandler);
+            tree
+        }));
+        match built {
+            Ok(tree) => self.accesskit_tree = Some(tree),
+            Err(_) => {
+                tracing::warn!("accesskit_consumer rejected grafted subtree TreeUpdate");
+                self.accesskit_tree = None;
+            }
+        }
     }
 
     /// Returns the number of AccessKit updates applied to this tab.
@@ -252,12 +281,7 @@ impl DomBridgeState {
     /// Evaluates `url` against active [`NetworkInterceptRule`]s.
     #[must_use]
     pub fn match_network_intercept(&self, url: &str) -> Option<InterceptAction> {
-        for rule in &self.network_intercepts {
-            if glob_match(&rule.url_pattern, url) {
-                return Some(rule.action);
-            }
-        }
-        None
+        match_network_intercept_rules(&self.network_intercepts, url)
     }
 
     /// Resolves an indexed `[eN]` element reference from the latest snapshot.
@@ -522,31 +546,80 @@ fn fuse_dom_and_ax_trees(
     ax_root: Option<AxNodeSnapshot>,
     refs: &[ElementRef],
 ) -> Option<AxNodeSnapshot> {
+    let ref_index = build_ref_index(refs);
     match (dom_root, ax_root) {
         (Some(mut dom), Some(mut ax)) => {
-            // Enrich DOM nodes with AccessKit states/bounds and ensure both trees carry [eN] refs.
-            enrich_dom_from_ax(&mut dom, &ax);
-            attach_ref_ids(&mut dom, refs);
-            attach_ref_ids(&mut ax, refs);
+            // Enrich DOM nodes with AccessKit states/bounds in O(N + M) and attach [eN] refs in O(N + R).
+            {
+                let ax_index = AxLookupIndex::build(&ax);
+                enrich_dom_from_ax(&mut dom, &ax_index);
+            }
+            attach_ref_ids(&mut dom, &ref_index);
+            attach_ref_ids(&mut ax, &ref_index);
             if dom.children.is_empty() && !ax.children.is_empty() {
                 return Some(ax);
             }
             Some(dom)
         }
         (Some(mut dom), None) => {
-            attach_ref_ids(&mut dom, refs);
+            attach_ref_ids(&mut dom, &ref_index);
             Some(dom)
         }
         (None, Some(mut ax)) => {
-            attach_ref_ids(&mut ax, refs);
+            attach_ref_ids(&mut ax, &ref_index);
             Some(ax)
         }
         (None, None) => None,
     }
 }
 
-fn enrich_dom_from_ax(dom_node: &mut AxNodeSnapshot, ax_root: &AxNodeSnapshot) {
-    if let Some(ax_match) = find_matching_ax_node(ax_root, dom_node) {
+struct AxLookupIndex<'a> {
+    by_key: HashMap<&'a str, &'a AxNodeSnapshot>,
+    by_role_name: HashMap<(String, &'a str), &'a AxNodeSnapshot>,
+}
+
+impl<'a> AxLookupIndex<'a> {
+    fn build(root: &'a AxNodeSnapshot) -> Self {
+        let mut idx = Self {
+            by_key: HashMap::new(),
+            by_role_name: HashMap::new(),
+        };
+        idx.insert_subtree(root);
+        idx
+    }
+
+    fn insert_subtree(&mut self, node: &'a AxNodeSnapshot) {
+        if !node.node_key.is_empty() {
+            self.by_key.entry(node.node_key.as_str()).or_insert(node);
+        }
+        if !node.name.is_empty() {
+            self.by_role_name
+                .entry((node.role.to_ascii_lowercase(), node.name.as_str()))
+                .or_insert(node);
+        }
+        for child in &node.children {
+            self.insert_subtree(child);
+        }
+    }
+
+    fn find(&self, dom_node: &AxNodeSnapshot) -> Option<&'a AxNodeSnapshot> {
+        if !dom_node.node_key.is_empty()
+            && let Some(&matched) = self.by_key.get(dom_node.node_key.as_str())
+        {
+            return Some(matched);
+        }
+        if !dom_node.name.is_empty() {
+            return self
+                .by_role_name
+                .get(&(dom_node.role.to_ascii_lowercase(), dom_node.name.as_str()))
+                .copied();
+        }
+        None
+    }
+}
+
+fn enrich_dom_from_ax(dom_node: &mut AxNodeSnapshot, ax_index: &AxLookupIndex<'_>) {
+    if let Some(ax_match) = ax_index.find(dom_node) {
         for st in &ax_match.states {
             if !dom_node.states.contains(st) {
                 dom_node.states.push(st.clone());
@@ -560,41 +633,32 @@ fn enrich_dom_from_ax(dom_node: &mut AxNodeSnapshot, ax_root: &AxNodeSnapshot) {
         }
     }
     for child in &mut dom_node.children {
-        enrich_dom_from_ax(child, ax_root);
+        enrich_dom_from_ax(child, ax_index);
     }
 }
 
-fn find_matching_ax_node<'a>(
-    ax_node: &'a AxNodeSnapshot,
-    dom_node: &AxNodeSnapshot,
-) -> Option<&'a AxNodeSnapshot> {
-    let key_matches = !dom_node.node_key.is_empty() && ax_node.node_key == dom_node.node_key;
-    let role_name_matches = !dom_node.name.is_empty()
-        && ax_node.name == dom_node.name
-        && ax_node.role.eq_ignore_ascii_case(&dom_node.role);
-    if key_matches || role_name_matches {
-        return Some(ax_node);
-    }
-    for child in &ax_node.children {
-        if let Some(found) = find_matching_ax_node(child, dom_node) {
-            return Some(found);
+fn build_ref_index(refs: &[ElementRef]) -> HashMap<(String, &str), &str> {
+    let mut index = HashMap::with_capacity(refs.len());
+    for r in refs {
+        if !r.name.is_empty() {
+            index
+                .entry((r.role.to_ascii_lowercase(), r.name.as_str()))
+                .or_insert(r.ref_id.as_str());
         }
     }
-    None
+    index
 }
 
-fn attach_ref_ids(node: &mut AxNodeSnapshot, refs: &[ElementRef]) {
+fn attach_ref_ids(node: &mut AxNodeSnapshot, ref_index: &HashMap<(String, &str), &str>) {
     if node.ref_id.is_none()
-        && let Some(matched) = refs.iter().find(|r| {
-            !r.name.is_empty()
-                && r.name == node.name
-                && r.role.eq_ignore_ascii_case(&node.role)
-        })
+        && !node.name.is_empty()
+        && let Some(&matched_id) =
+            ref_index.get(&(node.role.to_ascii_lowercase(), node.name.as_str()))
     {
-        node.ref_id = Some(matched.ref_id.clone());
+        node.ref_id = Some(matched_id.to_owned());
     }
     for child in &mut node.children {
-        attach_ref_ids(child, refs);
+        attach_ref_ids(child, ref_index);
     }
 }
 
@@ -1141,6 +1205,20 @@ fn js_value_to_serde(val: &JSValue) -> Value {
     }
 }
 
+/// Evaluates `url` against a slice of [`NetworkInterceptRule`]s without allocating.
+#[must_use]
+pub fn match_network_intercept_rules(
+    rules: &[NetworkInterceptRule],
+    url: &str,
+) -> Option<InterceptAction> {
+    for rule in rules {
+        if glob_match(&rule.url_pattern, url) {
+            return Some(rule.action);
+        }
+    }
+    None
+}
+
 fn glob_match(pattern: &str, text: &str) -> bool {
     if pattern == "*" {
         return true;
@@ -1473,5 +1551,21 @@ mod tests {
         assert_eq!(fused.ref_id.as_deref(), Some("e1"));
         assert!(fused.states.contains(&"focused".to_owned()));
         assert!(fused.bbox.is_some());
+    }
+
+    #[test]
+    fn malformed_accesskit_update_does_not_panic_and_resets_tree() {
+        let mut state = DomBridgeState::new("nonce-ax");
+        // Malformed ROOT update referencing a nonexistent root/focus node (empty `nodes` list)
+        // must be isolated instead of panicking inside `accesskit_consumer::Tree::new`.
+        let bad_root = TreeUpdate {
+            nodes: Vec::new(),
+            tree: Some(AccessKitTree::new(AccessKitNodeId(42))),
+            tree_id: TreeId::ROOT,
+            focus: AccessKitNodeId(42),
+        };
+        state.push_accesskit_update(bad_root);
+        assert_eq!(state.accesskit_updates_seen(), 1);
+        assert!(state.accesskit_root_snapshot().is_none());
     }
 }

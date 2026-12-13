@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Strict Team-ID-signed Hardened Runtime entitlements for
+  `Contents/Helpers/servo-host` when all bundled dylibs and GStreamer plugins
+  are relocated into `Contents/Frameworks/` and re-signed under the same
+  Developer ID Team certificate (`scripts/bundle_macos.sh --bundle-dylibs --sign`).
+
+  Security invariant:
+  - Scoped `allow-jit` + `allow-unsigned-executable-memory` ONLY for SpiderMonkey JIT
+  - NO `com.apple.security.cs.disable-library-validation` (Apple library validation stays enforced!)
+-->
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+</dict>
+</plist>

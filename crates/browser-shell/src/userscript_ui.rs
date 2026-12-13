@@ -11,8 +11,23 @@ use gpui::{AnyElement, App, MouseButton, MouseDownEvent, Window, deferred, div, 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use userscript_engine::{
-    UserscriptInstallDiff, UserscriptRegistry, UserscriptStorage, build_isolated_world_bundle,
+    CompiledScriptMatcher, UserscriptInstallDiff, UserscriptRegistry, UserscriptStorage,
+    build_isolated_world_bundle,
 };
+
+struct CachedCompiledUserscript {
+    matcher: CompiledScriptMatcher,
+    payload: UserscriptPayload,
+}
+
+impl std::fmt::Debug for CachedCompiledUserscript {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedCompiledUserscript")
+            .field("script_id", &self.payload.script_id)
+            .field("name", &self.payload.name)
+            .finish()
+    }
+}
 
 /// Chrome-local lazy state for the native Tampermonkey / Greasemonkey Userscript Engine.
 #[derive(Debug)]
@@ -23,6 +38,8 @@ pub struct UserscriptPanelState {
     storage_path: PathBuf,
     registry: Option<UserscriptRegistry>,
     storage: Option<UserscriptStorage>,
+    compiled_cache: Vec<CachedCompiledUserscript>,
+    cache_dirty: bool,
     pub pending_diff: Option<UserscriptInstallDiff>,
     pub pending_source: Option<String>,
     pub installed_summaries: Vec<(String, String, String, bool)>,
@@ -45,6 +62,8 @@ impl UserscriptPanelState {
             storage_path: profile_dir.join("userscripts_kv.sqlite"),
             registry: None,
             storage: None,
+            compiled_cache: Vec::new(),
+            cache_dirty: true,
             pending_diff: None,
             pending_source: None,
             installed_summaries: Vec::new(),
@@ -57,9 +76,12 @@ impl UserscriptPanelState {
         if self.registry.is_none() {
             let reg = UserscriptRegistry::open(&self.db_path)?;
             self.registry = Some(reg);
+            self.cache_dirty = true;
             self.refresh_summaries();
         }
-        Ok(self.registry.as_mut().expect("registry initialized"))
+        self.registry
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("userscript registry uninitialized"))
     }
 
     fn ensure_storage(&mut self) -> Result<&UserscriptStorage> {
@@ -67,7 +89,9 @@ impl UserscriptPanelState {
             let st = UserscriptStorage::open(&self.storage_path)?;
             self.storage = Some(st);
         }
-        Ok(self.storage.as_ref().expect("storage initialized"))
+        self.storage
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("userscript storage uninitialized"))
     }
 
     /// Opens or closes the Userscripts overlay from trusted chrome (`Cmd+Shift+P -> Userscripts`).
@@ -153,6 +177,7 @@ impl UserscriptPanelState {
         let reg = self.ensure_registry()?;
         let installed = reg.install_or_upgrade(&source)?;
         self.pending_diff = None;
+        self.cache_dirty = true;
         self.refresh_summaries();
         let msg = format!(
             "Installed userscript '{}' v{} (rev {})",
@@ -171,55 +196,118 @@ impl UserscriptPanelState {
         self.status_message = "Rejected staged .user.js candidate.".to_owned();
     }
 
-    /// Compiles all enabled userscripts matching `url` into isolated-world [`UserscriptPayload`]s
-    /// ready for `ShellToEngine::SetUserscripts`. Always returns empty in `--safe-mode` or when
-    /// no scripts are installed (zero startup/navigation overhead).
-    pub fn matched_payloads_for_url(&mut self, url: &str) -> Vec<UserscriptPayload> {
-        if self.safe_mode {
-            return Vec::new();
-        }
+    /// Rebuilds the in-memory compiled-script cache from persistent storage, including
+    /// SHA-256-verified `@require` sources and `@resource` text blobs.
+    fn rebuild_compiled_cache(&mut self) {
+        self.compiled_cache.clear();
+        self.cache_dirty = false;
         if self.registry.is_none() && !self.db_path.exists() {
-            return Vec::new();
+            return;
         }
         if self.ensure_registry().is_err() {
-            return Vec::new();
+            return;
         }
-        let matched = match self
+        let installed = match self
             .registry
             .as_ref()
-            .expect("registry")
-            .match_for_url(url, None, false)
+            .and_then(|reg| reg.list_installed().ok())
         {
-            Ok(list) => list,
-            Err(_) => return Vec::new(),
+            Some(list) => list,
+            None => return,
         };
-        if matched.is_empty() {
-            return Vec::new();
+        if installed.is_empty() {
+            return;
         }
         let _ = self.ensure_storage();
-        let mut out = Vec::with_capacity(matched.len());
-        for entry in matched {
+        for entry in installed.into_iter().filter(|e| e.enabled) {
+            let Ok(matcher) = CompiledScriptMatcher::compile(&entry.parsed.metadata) else {
+                continue;
+            };
             let kv_snapshot = self
                 .storage
                 .as_ref()
                 .and_then(|st| st.export_sync_snapshot(&entry.script_id).ok())
                 .unwrap_or_default();
-            let resources = BTreeMap::new();
-            if let Ok(bundle) =
-                build_isolated_world_bundle(&entry.parsed, &kv_snapshot, &[], &resources)
-            {
+            let mut required_sources = Vec::with_capacity(entry.parsed.metadata.requires.len());
+            let mut require_missing = false;
+            for req in &entry.parsed.metadata.requires {
+                match self
+                    .storage
+                    .as_ref()
+                    .and_then(|st| {
+                        st.get_verified_asset(&req.url, req.expected_sha256.as_deref())
+                            .ok()
+                            .flatten()
+                    })
+                {
+                    Some(asset) => {
+                        if let Ok(text) = String::from_utf8(asset.bytes) {
+                            required_sources.push(text);
+                        } else {
+                            require_missing = true;
+                            break;
+                        }
+                    }
+                    None => {
+                        require_missing = true;
+                        break;
+                    }
+                }
+            }
+            if require_missing {
+                continue;
+            }
+            let mut resources = BTreeMap::new();
+            for res in &entry.parsed.metadata.resources {
+                if let Some(asset) = self.storage.as_ref().and_then(|st| {
+                    st.get_verified_asset(&res.url, res.expected_sha256.as_deref())
+                        .ok()
+                        .flatten()
+                }) && let Ok(text) = String::from_utf8(asset.bytes)
+                {
+                    resources.insert(res.name.clone(), text);
+                }
+            }
+            if let Ok(bundle) = build_isolated_world_bundle(
+                &entry.parsed,
+                &kv_snapshot,
+                &required_sources,
+                &resources,
+            ) {
                 let meta = &entry.parsed.metadata;
-                out.push(UserscriptPayload {
-                    script_id: entry.script_id,
-                    name: meta.name.clone(),
-                    run_at: meta.run_at.as_str().to_owned(),
-                    inject_into: format!("{:?}", meta.inject_into).to_ascii_lowercase(),
-                    no_frames: meta.noframes,
-                    source_js: bundle.js_source,
+                self.compiled_cache.push(CachedCompiledUserscript {
+                    matcher,
+                    payload: UserscriptPayload {
+                        script_id: entry.script_id,
+                        name: meta.name.clone(),
+                        run_at: meta.run_at.as_str().to_owned(),
+                        inject_into: format!("{:?}", meta.inject_into).to_ascii_lowercase(),
+                        no_frames: meta.noframes,
+                        source_js: bundle.js_source,
+                    },
                 });
             }
         }
-        out
+    }
+
+    /// Matches all enabled userscripts for `url` from the in-memory compiled cache (zero SQLite
+    /// or `oxc_parser` work on the GPUI UI thread during navigation). Always returns empty in
+    /// `--safe-mode` or when no scripts are installed.
+    pub fn matched_payloads_for_url(&mut self, url: &str) -> Vec<UserscriptPayload> {
+        if self.safe_mode {
+            return Vec::new();
+        }
+        if self.cache_dirty {
+            self.rebuild_compiled_cache();
+        }
+        if self.compiled_cache.is_empty() {
+            return Vec::new();
+        }
+        self.compiled_cache
+            .iter()
+            .filter(|entry| entry.matcher.matches_url(url, false))
+            .map(|entry| entry.payload.clone())
+            .collect()
     }
 
     fn refresh_summaries(&mut self) {

@@ -44,11 +44,16 @@ pub struct PluginStore {
 }
 
 impl PluginStore {
-    /// Opens or initializes a plugin revision store under `root_dir`.
+    /// Opens or initializes a plugin revision store under `root_dir` (`0700`).
     /// When `safe_mode == true` (`--safe-mode`), all user plugins are bypassed without deleting them.
     pub fn open(root_dir: &Path, safe_mode: bool) -> Result<Self> {
         std::fs::create_dir_all(root_dir)
             .with_context(|| format!("creating plugin store dir {}", root_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(root_dir, std::fs::Permissions::from_mode(0o700));
+        }
         let mut store = Self {
             root_dir: root_dir.to_path_buf(),
             safe_mode,
@@ -295,16 +300,45 @@ impl PluginStore {
         }
         for entry in std::fs::read_dir(&self.root_dir)? {
             let entry = entry?;
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
             let state_path = entry.path().join("state.json");
             if state_path.is_file() {
                 let raw = std::fs::read_to_string(&state_path)?;
                 let rec: PluginStateRecord = serde_json::from_str(&raw).with_context(|| {
                     format!("parsing plugin state '{}'", state_path.display())
                 })?;
-                if rec.plugin_id.is_empty() {
-                    bail!("corrupt empty plugin_id in '{}'", state_path.display());
+                if rec.plugin_id.is_empty() || rec.plugin_id != dir_name {
+                    bail!(
+                        "plugin_id '{}' does not match directory name '{}' in '{}'",
+                        rec.plugin_id,
+                        dir_name,
+                        state_path.display()
+                    );
                 }
-                self.plugins.insert(rec.plugin_id.clone(), rec);
+                for rev in &rec.revisions {
+                    if rev.manifest.id != rec.plugin_id {
+                        bail!(
+                            "revision v{} manifest id '{}' mismatches state plugin_id '{}'",
+                            rev.version_num,
+                            rev.manifest.id,
+                            rec.plugin_id
+                        );
+                    }
+                    rev.manifest
+                        .validate_hard_security_invariants()
+                        .with_context(|| {
+                            format!(
+                                "invalid manifest invariant for '{}' v{}",
+                                rec.plugin_id, rev.version_num
+                            )
+                        })?;
+                }
+                let plugin_id = rec.plugin_id.clone();
+                self.plugins.insert(plugin_id.clone(), rec);
+                if !self.verify_active_integrity(&plugin_id)? {
+                    self.plugins.remove(&plugin_id);
+                    bail!("SHA-256 integrity verification failed on disk for plugin '{plugin_id}'");
+                }
             }
         }
         Ok(())

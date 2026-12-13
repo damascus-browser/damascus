@@ -32,7 +32,7 @@ pub struct LoginSummary {
 }
 
 /// Decrypted secret material fetched only upon explicit user confirmation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginSecret {
     pub id: EntryId,
     pub username: String,
@@ -40,14 +40,40 @@ pub struct LoginSecret {
     pub totp_code: Option<String>,
 }
 
+impl std::fmt::Debug for LoginSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginSecret")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field(
+                "totp_code",
+                &self.totp_code.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 /// Payload for saving a new login entry into the vault.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewLogin {
     pub origin: Url,
     pub submit_url: Option<Url>,
     pub title: String,
     pub username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for NewLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewLogin")
+            .field("origin", &self.origin)
+            .field("submit_url", &self.submit_url)
+            .field("title", &self.title)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Request to create a WebAuthn / Passkey credential (`navigator.credentials.create`).

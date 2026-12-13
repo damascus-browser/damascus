@@ -571,7 +571,30 @@ async fn webdriver_bidi_roundtrips_cookies_intercepts_and_live_events() {
     let bidi = start_bidi_server(BiDiServerConfig::default(), Arc::clone(&service))
         .await
         .unwrap();
-    let (mut ws, _) = tokio_tungstenite::connect_async(bidi.ws_url())
+
+    // Unauthenticated BiDi upgrade MUST be rejected by default (require_auth_token = true).
+    assert!(
+        tokio_tungstenite::connect_async(bidi.ws_url()).await.is_err(),
+        "unauthenticated BiDi upgrade must fail closed"
+    );
+
+    let issued = service
+        .auth()
+        .issue_token("bidi-e2e", all_scopes(), None, Some(60));
+    let auth_url = format!("{}?token={}", bidi.ws_url(), issued.token.expose_secret());
+
+    // CSWSH defense: even with a valid token, a cross-origin browser WebSocket upgrade MUST be rejected (403).
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut cswsh_req = auth_url.as_str().into_client_request().unwrap();
+    cswsh_req
+        .headers_mut()
+        .insert("Origin", "https://evil.example".parse().unwrap());
+    assert!(
+        tokio_tungstenite::connect_async(cswsh_req).await.is_err(),
+        "CSWSH Origin header must be rejected on BiDi WebSocket upgrade"
+    );
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(&auth_url)
         .await
         .unwrap();
 

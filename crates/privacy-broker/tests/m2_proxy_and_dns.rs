@@ -173,8 +173,9 @@ async fn container_proxy_ports_and_auth_tag_enforce_container_overrides_and_ephe
         assert!(!resp_str.contains("ad-banner"));
     }
 
-    // 4. Shared proxy port honors Proxy-Authorization container tag (`work` -> Balanced) AND
-    //    strips Proxy-Authorization before forwarding upstream.
+    // 4. Shared proxy port MUST NOT honor unauthenticated Proxy-Authorization container spoofing
+    //    (stays bound to default container = Strict tier, stripping ad-banner & yellowlist cookies)
+    //    AND still strips Proxy-Authorization before forwarding upstream.
     {
         let mut s = TcpStream::connect(shared_addr).await.unwrap();
         let work_auth = BASE64_STANDARD.encode("work:");
@@ -192,10 +193,17 @@ async fn container_proxy_ports_and_auth_tag_enforce_container_overrides_and_ephe
         let mut resp = Vec::new();
         s.read_to_end(&mut resp).await.unwrap();
         let resp_str = String::from_utf8_lossy(&resp);
-        assert!(resp_str.contains("Set-Cookie: y=1"));
+        assert!(
+            !resp_str.contains("Set-Cookie: y=1"),
+            "shared port must ignore spoofed Proxy-Authorization container downgrade and strip yellowlist Set-Cookie: {resp_str}"
+        );
+        assert!(
+            !resp_str.contains("ad-banner"),
+            "shared port must stay on default Strict tier and strip ad-banner: {resp_str}"
+        );
     }
 
-    // Verify Proxy-Authorization was never leaked upstream.
+    // Verify Proxy-Authorization was never leaked upstream, and shared port stripped yellowlist Cookie.
     {
         let reqs = captured_reqs.lock().unwrap();
         assert_eq!(reqs.len(), 3);
@@ -208,7 +216,11 @@ async fn container_proxy_ports_and_auth_tag_enforce_container_overrides_and_ephe
             );
         }
         assert!(reqs[0].contains("Cookie: work_ck=1"));
-        assert!(reqs[2].contains("Cookie: shared_ck=1"));
+        assert!(
+            !reqs[2].contains("Cookie: shared_ck=1"),
+            "shared port under default Strict tier must strip yellowlist Cookie: {}",
+            reqs[2]
+        );
     }
 
     // Flush DNS cache and restart DnsUncloaker to prove `d1.cloudfront.net` (non-ephemeral `work`)

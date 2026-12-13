@@ -339,10 +339,20 @@ impl SemanticGuardBackend for LayaLocalHttpBackend {
         let body = serde_json::to_vec(&payload)?;
 
         use std::io::{Read, Write};
-        use std::net::TcpStream;
+        use std::net::{TcpStream, ToSocketAddrs};
 
-        let mut stream = TcpStream::connect((connect_host, port))
-            .with_context(|| format!("connecting to local Laya server at {host}:{port}"))?;
+        let sock_addr = (connect_host, port)
+            .to_socket_addrs()
+            .with_context(|| format!("resolving local Laya server at {host}:{port}"))?
+            .find(|a| a.ip().is_loopback())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing Laya server '{host}:{port}': resolved address is not loopback"
+                )
+            })?;
+
+        let mut stream = TcpStream::connect_timeout(&sock_addr, self.timeout)
+            .with_context(|| format!("connecting to local Laya server at {sock_addr}"))?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
 
@@ -356,8 +366,14 @@ impl SemanticGuardBackend for LayaLocalHttpBackend {
         stream.write_all(&req_wire)?;
         stream.flush()?;
 
+        const MAX_LAYA_HTTP_RESP_BYTES: u64 = 1_048_576;
         let mut resp_bytes = Vec::new();
-        stream.read_to_end(&mut resp_bytes)?;
+        stream
+            .take(MAX_LAYA_HTTP_RESP_BYTES + 1)
+            .read_to_end(&mut resp_bytes)?;
+        if resp_bytes.len() as u64 > MAX_LAYA_HTTP_RESP_BYTES {
+            bail!("local Laya HTTP response exceeded {MAX_LAYA_HTTP_RESP_BYTES} bytes");
+        }
 
         let mut headers = [httparse::EMPTY_HEADER; 32];
         let mut resp = httparse::Response::new(&mut headers);
@@ -535,23 +551,40 @@ impl LazyLayaManager {
         self.temperature_by_category.insert(category, updated);
     }
 
+    /// Lazily loads and clones the Tier 2 backend handle + temperature for `category`,
+    /// returning `Ok(None)` in [`PowerMode::Eco`]. Callers holding a `Mutex<LazyLayaManager>`
+    /// should call this, release the mutex, and then invoke `backend.evaluate(...)` lock-free.
+    pub fn prepare_backend(
+        &mut self,
+        category: FilterCategory,
+        now: Instant,
+    ) -> Result<Option<(Arc<dyn SemanticGuardBackend>, f32)>> {
+        if self.power_mode == PowerMode::Eco {
+            return Ok(None);
+        }
+        let backend = match self.loaded.as_ref() {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let created = (self.factory)()?;
+                self.load_count += 1;
+                self.loaded = Some(Arc::clone(&created));
+                created
+            }
+        };
+        self.last_used = Some(now);
+        let tau = self.temperature_for(category);
+        Ok(Some((backend, tau)))
+    }
+
     /// Evaluates a request via Tier 2 Laya, returning `Ok(None)` in [`PowerMode::Eco`].
     pub fn evaluate_at(
         &mut self,
         request: &LayaRequest,
         now: Instant,
     ) -> Result<Option<LayaDecision>> {
-        if self.power_mode == PowerMode::Eco {
+        let Some((backend, tau)) = self.prepare_backend(request.category, now)? else {
             return Ok(None);
-        }
-        if self.loaded.is_none() {
-            let backend = (self.factory)()?;
-            self.loaded = Some(backend);
-            self.load_count += 1;
-        }
-        self.last_used = Some(now);
-        let tau = self.temperature_for(request.category);
-        let backend = self.loaded.as_ref().expect("backend loaded");
+        };
         Ok(Some(backend.evaluate(request, tau)?))
     }
 

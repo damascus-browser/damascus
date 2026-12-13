@@ -295,3 +295,60 @@ fn broker_domain_overrides_policy_generation_seeds_and_fp_script_blocking() {
         PrivacyDecision::Allow { .. }
     ));
 }
+
+#[test]
+fn fingerprint_js_hides_seed_and_hooks_canvas_to_blob_and_offscreen_canvas() {
+    let seed = 0x1234_5678_9abc_def0_u64;
+
+    // Debug formatting must never leak raw session_secret bytes.
+    let defense = FingerprintDefense::with_session_secret([0xabu8; 32]);
+    let debug_str = format!("{defense:?}");
+    assert!(debug_str.contains("[REDACTED]"));
+    assert!(!debug_str.contains("171, 171"));
+
+    for level in [
+        FingerprintLevel::Level1Passive,
+        FingerprintLevel::Level2BalancedFarbling,
+        FingerprintLevel::Level3StrictRfp,
+        FingerprintLevel::Level4MaxLockdown,
+    ] {
+        let js = FingerprintDefense::build_fingerprint_js(level, seed).expect("generated JS");
+        assert!(
+            !js.contains("__rustBrowserFpInstalled"),
+            "level {level:?} must not expose __rustBrowserFpInstalled on globalThis"
+        );
+        assert!(
+            !js.contains("__rustBrowserFpSeed"),
+            "level {level:?} must not expose __rustBrowserFpSeed on globalThis"
+        );
+        assert!(
+            !js.contains("__rustFpFarbled"),
+            "level {level:?} must not attach detectable string markers onto AudioBuffer arrays"
+        );
+    }
+
+    // Levels 2 & 3: offscreen non-mutating clone for toDataURL & toBlob + OffscreenCanvas.convertToBlob
+    for level in [
+        FingerprintLevel::Level2BalancedFarbling,
+        FingerprintLevel::Level3StrictRfp,
+    ] {
+        let js = FingerprintDefense::build_fingerprint_js(level, seed).expect("generated JS");
+        assert!(js.contains("__fpClonePerturbedCanvas"));
+        assert!(js.contains("HTMLCanvasElement.prototype.toDataURL"));
+        assert!(js.contains("HTMLCanvasElement.prototype.toBlob"));
+        assert!(js.contains("OffscreenCanvas.prototype.convertToBlob"));
+        assert!(js.contains("OffscreenCanvasRenderingContext2D.prototype.getImageData"));
+        assert!(
+            !js.contains("ctx.getImageData(0, 0, 1, 1)"),
+            "toDataURL must not use the bypassed 1x1 in-place getImageData hack"
+        );
+    }
+
+    // Level 4: blank PNG Blob for toBlob & OffscreenCanvas.convertToBlob + zeroed OffscreenCanvas getImageData
+    let js4 = FingerprintDefense::build_fingerprint_js(FingerprintLevel::Level4MaxLockdown, seed)
+        .expect("Level 4 JS");
+    assert!(js4.contains("HTMLCanvasElement.prototype.toBlob"));
+    assert!(js4.contains("OffscreenCanvas.prototype.convertToBlob"));
+    assert!(js4.contains("OffscreenCanvasRenderingContext2D.prototype.getImageData"));
+    assert!(js4.contains("__makeBlankPngBlob"));
+}

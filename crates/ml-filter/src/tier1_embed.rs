@@ -200,11 +200,32 @@ impl StaticInt8EmbeddingModel {
         if dim == 0 || dim > 2048 || vocab_len > 250_000 {
             bail!("M2V8 embedding pack dimensions out of bounds: dim={dim}, vocab={vocab_len}");
         }
+        // Validate remaining byte length BEFORE allocating to prevent OOM DoS from a 12-byte header.
+        let min_row_bytes = dim
+            .checked_add(6)
+            .ok_or_else(|| anyhow::anyhow!("M2V8 row size overflow"))?;
+        let min_payload = vocab_len
+            .checked_mul(min_row_bytes)
+            .and_then(|n| n.checked_add(12))
+            .ok_or_else(|| anyhow::anyhow!("M2V8 payload size overflow"))?;
+        if bytes.len() < min_payload {
+            bail!(
+                "truncated M2V8 pack: header declares {vocab_len}x{dim} (min {min_payload} bytes), got {} bytes",
+                bytes.len()
+            );
+        }
+        let weight_count = vocab_len
+            .checked_mul(dim)
+            .ok_or_else(|| anyhow::anyhow!("M2V8 weight matrix size overflow"))?;
+        const MAX_INT8_WEIGHT_BYTES: usize = 64 * 1024 * 1024;
+        if weight_count > MAX_INT8_WEIGHT_BYTES {
+            bail!("M2V8 weight matrix exceeds {MAX_INT8_WEIGHT_BYTES} byte cap");
+        }
 
         let mut cursor = 12usize;
         let mut vocab = HashMap::with_capacity(vocab_len);
         let mut row_scales = Vec::with_capacity(vocab_len);
-        let mut weights_i8 = Vec::with_capacity(vocab_len * dim);
+        let mut weights_i8 = Vec::with_capacity(weight_count);
 
         for row_idx in 0..vocab_len {
             if cursor + 2 > bytes.len() {
@@ -218,6 +239,9 @@ impl StaticInt8EmbeddingModel {
             let token = std::str::from_utf8(&bytes[cursor..cursor + tok_len])?.to_owned();
             cursor += tok_len;
             let scale = f32::from_le_bytes(bytes[cursor..cursor + 4].try_into()?);
+            if !scale.is_finite() || scale < 0.0 {
+                bail!("invalid non-finite or negative M2V8 dequant scale at row {row_idx}");
+            }
             cursor += 4;
             vocab.insert(token, row_idx);
             row_scales.push(scale);

@@ -460,8 +460,10 @@ const val = GM_getValue("flag", true);
     assert!(!bundle.js_source.contains("const GM_xmlhttpRequest ="));
     assert!(!bundle.js_source.contains("const GM_setClipboard ="));
     assert!(!bundle.js_source.contains("const GM_setValue ="));
-    // Safe unsafeWindow blocks GM* and __rbGmIpc leakage.
+    // Safe unsafeWindow blocks GM* and __rbPrivateUserscriptDispatch leakage; closure never reads globalThis dispatcher.
     assert!(bundle.js_source.contains("prop.startsWith('GM')"));
+    assert!(bundle.js_source.contains("const __freeze = Object.freeze;"));
+    assert!(!bundle.js_source.contains("typeof __rbPrivateUserscriptDispatch === 'function'"));
 }
 
 #[test]
@@ -485,6 +487,12 @@ fn user_js_detector_install_diff_upgrade_disable_rollback_and_uninstall() {
     let dir = tempfile::tempdir().unwrap();
     let reg_path = dir.path().join("userscripts.sqlite3");
     let mut reg = UserscriptRegistry::open(&reg_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&reg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "userscripts.sqlite3 must have 0600 permissions");
+    }
 
     let v1 = r#"// ==UserScript==
 // @name        Focus Reader

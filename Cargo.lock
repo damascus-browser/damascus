@@ -168,6 +168,7 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -757,6 +758,7 @@ dependencies = [
  "base64 0.23.1",
  "browser-core",
  "browser-ipc",
+ "browser-shell",
  "credential-keepassxc",
  "gpui",
  "gpui_platform",
@@ -1448,6 +1450,9 @@ dependencies = [
  "block2 0.6.2",
  "ciborium",
  "crypto_box",
+ "crypto_secretbox",
+ "hkdf 0.13.0",
+ "libc",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "passkey-authenticator",
@@ -1457,6 +1462,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1464,6 +1470,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -5670,6 +5677,7 @@ dependencies = [
  "wat",
  "webpki-roots",
  "which",
+ "zeroize",
 ]
 
 [[package]]

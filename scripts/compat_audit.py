@@ -3377,8 +3377,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--allow-missing-safari", action="store_true")
     parser.add_argument("--allow-missing-browsers", action="store_true")
     parser.add_argument("--timeout", type=float, default=60.0)
-    parser.add_argument("--md-out", type=Path, default=DEFAULT_MD_OUT)
-    parser.add_argument("--json-out", type=Path, default=DEFAULT_JSON_OUT)
+    parser.add_argument(
+        "--md-out",
+        type=Path,
+        default=None,
+        help="Markdown output path (defaults to docs/WEB_STANDARDS_AUDIT.md only when auditing all 4 browsers).",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="JSON output path (defaults to docs/WEB_STANDARDS_AUDIT.json only when auditing all 4 browsers).",
+    )
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
 
@@ -3440,18 +3450,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     analysis = compute_analysis(raw_results)
     md = render_markdown_report(analysis, raw_results)
 
-    if args.md_out is not None:
-        args.md_out.parent.mkdir(parents=True, exist_ok=True)
-        args.md_out.write_text(md, encoding="utf-8")
-        print(f"Wrote Markdown report to {args.md_out}")
+    is_full_matrix = set(selected) == set(ALL_BROWSERS)
+    md_out = args.md_out if args.md_out is not None else (DEFAULT_MD_OUT if is_full_matrix else None)
+    json_out = args.json_out if args.json_out is not None else (DEFAULT_JSON_OUT if is_full_matrix else None)
 
-    if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(
+    if md_out is not None:
+        md_out.parent.mkdir(parents=True, exist_ok=True)
+        md_out.write_text(md, encoding="utf-8")
+        print(f"Wrote Markdown report to {md_out}")
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(
             json.dumps({"analysis": analysis, "raw": raw_results}, indent=2),
             encoding="utf-8",
         )
-        print(f"Wrote JSON snapshot to {args.json_out}")
+        print(f"Wrote JSON snapshot to {json_out}")
+
+    if md_out is None and json_out is None:
+        print(
+            "[compat-audit] Partial browser subset run; skipped overwriting docs/WEB_STANDARDS_AUDIT.* "
+            "(pass --md-out / --json-out explicitly to write files)."
+        )
 
     print()
     for b in analysis["browsers_tested"]:

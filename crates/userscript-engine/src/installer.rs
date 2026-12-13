@@ -192,13 +192,26 @@ impl std::fmt::Debug for UserscriptRegistry {
 }
 
 impl UserscriptRegistry {
-    /// Opens or creates the persistent userscript registry database at `db_path`.
+    /// Opens or creates the persistent userscript registry database at `db_path`
+    /// with `0700` parent directory and `0600` database file permissions.
     pub fn open(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("opening userscript registry at {}", db_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        }
         Self::init(conn)
     }
 

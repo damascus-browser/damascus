@@ -1,10 +1,16 @@
 //! Typed per-request correlated IPC channel between renderer processes and `privacy-broker`.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use browser_core::{ContainerId, PrivacyFilterEvent, ResourceKind, TabId};
+use ipc_channel::TryRecvError;
 use ipc_channel::ipc::{self, IpcOneShotServer, IpcReceiver, IpcSender};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Default timeout for synchronous `PrivacyBrokerClient` RPCs so a stalled or crashed
+/// `privacy-broker` never permanently deadlocks renderer privacy workers.
+pub const DEFAULT_PRIVACY_IPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Request sent by `servo-host` (or `browser-shell`) to `privacy-broker`.
 ///
@@ -122,6 +128,7 @@ impl PrivacyControlServer {
 #[derive(Clone)]
 pub struct PrivacyBrokerClient {
     tx: Arc<Mutex<IpcSender<PrivacyRequest>>>,
+    timeout: Duration,
 }
 
 impl PrivacyBrokerClient {
@@ -139,7 +146,34 @@ impl PrivacyBrokerClient {
 
         Ok(Self {
             tx: Arc::new(Mutex::new(request_tx)),
+            timeout: DEFAULT_PRIVACY_IPC_TIMEOUT,
         })
+    }
+
+    /// Returns a clone of this client configured with a custom per-RPC reply timeout.
+    #[must_use]
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            timeout,
+        }
+    }
+
+    fn recv_reply(
+        &self,
+        reply_rx: &IpcReceiver<PrivacyResponse>,
+        op: &str,
+    ) -> Result<PrivacyResponse> {
+        match reply_rx.try_recv_timeout(self.timeout) {
+            Ok(resp) => Ok(resp),
+            Err(TryRecvError::Empty) => Err(anyhow!(
+                "timed out after {:?} waiting for PrivacyResponse ({op})",
+                self.timeout
+            )),
+            Err(TryRecvError::IpcError(err)) => {
+                Err(anyhow!("IPC error waiting for PrivacyResponse ({op}): {err:?}"))
+            }
+        }
     }
 
     /// Sends a pre-constructed [`PrivacyRequest`] to the broker.
@@ -177,9 +211,7 @@ impl PrivacyBrokerClient {
             is_main_frame,
             reply_tx,
         })?;
-        reply_rx
-            .recv()
-            .context("failed to receive PrivacyResponse for EvaluateOnly")
+        self.recv_reply(&reply_rx, "EvaluateOnly")
     }
 
     /// Fetches cosmetic CSS & scriptlets for `url` using a fresh one-shot reply channel.
@@ -191,9 +223,7 @@ impl PrivacyBrokerClient {
             url,
             reply_tx,
         })?;
-        reply_rx
-            .recv()
-            .context("failed to receive PrivacyResponse for CosmeticForUrl")
+        self.recv_reply(&reply_rx, "CosmeticForUrl")
     }
 
     /// Filters raw HTML bytes for `url` using a fresh one-shot reply channel.
@@ -211,9 +241,7 @@ impl PrivacyBrokerClient {
             html_bytes,
             reply_tx,
         })?;
-        reply_rx
-            .recv()
-            .context("failed to receive PrivacyResponse for FilterHtml")
+        self.recv_reply(&reply_rx, "FilterHtml")
     }
 
     /// Signals the privacy broker loop to exit cleanly.
@@ -432,6 +460,40 @@ mod tests {
         );
 
         client.shutdown().expect("shutdown");
+        server_thread.join().expect("server joined");
+    }
+
+    #[test]
+    fn stalled_broker_times_out_without_deadlocking_client() {
+        let server = PrivacyControlServer::bind().expect("bind PrivacyControlServer");
+        let name = server.server_name().to_owned();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server_thread = thread::spawn(move || {
+            let rx = server.accept().expect("accept client");
+            // Receive the request and intentionally hold `reply_tx` without replying until test ends.
+            let _held = rx.recv().ok();
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let client = PrivacyBrokerClient::connect(&name)
+            .expect("connect")
+            .with_timeout(Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        let err = client
+            .cosmetic_for_url(TabId::new(), "https://example.org/".to_owned())
+            .expect_err("stalled broker must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "client should time out promptly, took {:?}",
+            start.elapsed()
+        );
+
+        let _ = done_tx.send(());
         server_thread.join().expect("server joined");
     }
 }

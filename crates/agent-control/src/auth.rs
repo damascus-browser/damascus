@@ -15,6 +15,7 @@ use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -39,21 +40,22 @@ pub enum AuthError {
     TabScopeMismatch { allowed: TabId, requested: TabId },
 }
 
-/// Redacted wrapper around a raw 256-bit bearer token so secrets are never logged.
+/// Redacted wrapper around a raw 256-bit bearer token so secrets are never logged
+/// and memory is zeroized on drop.
 #[derive(Clone, PartialEq, Eq)]
-pub struct BearerToken(String);
+pub struct BearerToken(Zeroizing<String>);
 
 impl BearerToken {
     /// Wraps a raw bearer token string after trimming surrounding whitespace.
     #[must_use]
     pub fn new(raw: impl Into<String>) -> Self {
-        Self(raw.into().trim().to_owned())
+        Self(Zeroizing::new(raw.into().trim().to_owned()))
     }
 
     /// Returns the raw token slice solely for wire authentication headers/envelopes.
     #[must_use]
     pub fn expose_secret(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     /// Returns `true` if the token is empty.
@@ -99,7 +101,7 @@ struct StoredTokenRecord {
 
 /// Thread-safe capability-scoped bearer token registry and issuer.
 pub struct TokenIssuer {
-    hmac_key: [u8; 32],
+    hmac_key: Zeroizing<[u8; 32]>,
     default_ttl_secs: u64,
     records: RwLock<HashMap<Uuid, StoredTokenRecord>>,
 }
@@ -124,8 +126,8 @@ impl TokenIssuer {
     /// Creates a new `TokenIssuer` with an ephemeral CSPRNG 256-bit HMAC key.
     #[must_use]
     pub fn new(default_ttl_secs: u64) -> Self {
-        let mut hmac_key = [0u8; 32];
-        rand::rng().fill_bytes(&mut hmac_key);
+        let mut hmac_key = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(&mut *hmac_key);
         Self {
             hmac_key,
             default_ttl_secs: default_ttl_secs.max(1),
@@ -154,11 +156,15 @@ impl TokenIssuer {
         now_ms: u64,
     ) -> IssuedToken {
         self.prune_expired(now_ms);
-        let mut raw_bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut raw_bytes);
+        let mut raw_bytes = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(&mut *raw_bytes);
         let token_id = Uuid::new_v4();
-        let encoded_secret = URL_SAFE_NO_PAD.encode(raw_bytes);
-        let raw_token = format!("rbb_{}.{encoded_secret}", token_id.simple());
+        let encoded_secret = Zeroizing::new(URL_SAFE_NO_PAD.encode(raw_bytes.as_slice()));
+        let raw_token = Zeroizing::new(format!(
+            "rbb_{}.{}",
+            token_id.simple(),
+            encoded_secret.as_str()
+        ));
 
         let ttl_ms = ttl_secs
             .unwrap_or(self.default_ttl_secs)
@@ -340,7 +346,8 @@ impl TokenIssuer {
     }
 
     fn compute_digest(&self, data: &[u8]) -> [u8; 32] {
-        let mut mac = HmacSha256::new_from_slice(&self.hmac_key).expect("HMAC accepts 32-byte key");
+        let mut mac =
+            HmacSha256::new_from_slice(&*self.hmac_key).expect("HMAC accepts 32-byte key");
         mac.update(data);
         let out = mac.finalize().into_bytes();
         let mut arr = [0u8; 32];

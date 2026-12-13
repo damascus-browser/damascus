@@ -31,6 +31,10 @@ use automation::{
     capture_active_window_png, compute_input_latency_summary, compute_p95_frame_ms,
 };
 #[cfg(target_os = "macos")]
+use automation::{
+    active_macos_window_number, capture_window_fallback_png, run_screencapture_to_png,
+};
+#[cfg(target_os = "macos")]
 use base64::Engine as _;
 use browser_core::{
     AgentStatusSnapshot, AutofillFillPayload, AutofillFormEvent, BrowserStatusSnapshot,
@@ -70,7 +74,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use storage::{
-    BookmarkEntry, BrowserStore, OpenTabCandidate, SuggestionSource, default_profile_dir,
+    BookmarkEntry, BrowserStore, HistoryEntry, OpenTabCandidate, SuggestionSource,
+    default_profile_dir,
 };
 use tabs::{TabManager, TabStripItem};
 use theme::{ThemeManager, container_badge_style, window_appearance_to_resolved};
@@ -224,6 +229,7 @@ struct BrowserWindow {
     bookmarks_bar_open: bool,
     bookmarks_cache: Vec<BookmarkEntry>,
     history_panel_open: bool,
+    history_entries_cache: Vec<HistoryEntry>,
     downloads_popover_open: bool,
     container_picker_open: bool,
     hovered_link: Option<String>,
@@ -248,6 +254,7 @@ struct BrowserWindow {
     last_session_save: Instant,
     last_viewport: ViewportSize,
     pending_viewport_sync: bool,
+    pending_omnibox_sync: bool,
     mute_all_audio: bool,
     keepassxc_status: String,
     status_note: String,
@@ -609,7 +616,7 @@ impl BrowserWindow {
         let _bidi_handle = pass2_cli.bidi_port.and_then(|port| {
             let cfg = BiDiServerConfig {
                 bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
-                require_auth_token: false,
+                require_auth_token: true,
             };
             match tokio_rt.block_on(start_bidi_server(cfg, Arc::clone(&agent_service))) {
                 Ok(h) => Some(h),
@@ -995,6 +1002,7 @@ impl BrowserWindow {
             bookmarks_bar_open: false,
             bookmarks_cache,
             history_panel_open: false,
+            history_entries_cache: Vec::new(),
             downloads_popover_open: false,
             container_picker_open: false,
             hovered_link: None,
@@ -1019,6 +1027,7 @@ impl BrowserWindow {
             last_session_save: Instant::now(),
             last_viewport: initial_viewport,
             pending_viewport_sync: false,
+            pending_omnibox_sync: false,
             mute_all_audio,
             keepassxc_status,
             status_note,
@@ -1092,6 +1101,7 @@ impl BrowserWindow {
                     Ok((true, _, frames, zc, readbacks)) => {
                         let _ = this.update(cx, |browser, _| {
                             browser.write_bench_report();
+                            browser.shutdown_engines_sync();
                         });
                         info!(frames, zc, readbacks, "smoke-test passed");
                         cx.update(|cx| cx.quit());
@@ -1099,6 +1109,9 @@ impl BrowserWindow {
                     }
                     Ok((false, ready, frames, zc, readbacks)) => {
                         if started.elapsed() >= timeout {
+                            let _ = this.update(cx, |browser, _| {
+                                browser.shutdown_engines_sync();
+                            });
                             error!(
                                 ready,
                                 frames, zc, readbacks,
@@ -1258,8 +1271,7 @@ impl BrowserWindow {
                     }
                     ScenarioStep::SetShieldPopover { open } => {
                         let _ = this.update(cx, |b, cx| {
-                            b.close_transient_popovers();
-                            b.shield_popover_open = open;
+                            b.set_shield_popover_open(open);
                             cx.notify();
                         });
                     }
@@ -1502,8 +1514,7 @@ impl BrowserWindow {
                     }
                     ScenarioStep::SetHistoryPanel { open } => {
                         let _ = this.update(cx, |b, cx| {
-                            b.close_transient_popovers();
-                            b.history_panel_open = open;
+                            b.set_history_panel_open(open);
                             cx.notify();
                         });
                     }
@@ -1646,6 +1657,7 @@ impl BrowserWindow {
                         let _ = this.update(cx, |b, _| {
                             b.maybe_save_session(true);
                             b.write_bench_report();
+                            b.shutdown_engines_sync();
                         });
                         cx.update(|cx| cx.quit());
                         std::process::exit(0);
@@ -1656,6 +1668,7 @@ impl BrowserWindow {
             let _ = this.update(cx, |b, _| {
                 b.maybe_save_session(true);
                 b.write_bench_report();
+                b.shutdown_engines_sync();
             });
             cx.update(|cx| cx.quit());
             std::process::exit(0);
@@ -1673,6 +1686,16 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
+
+        if self.pending_omnibox_sync
+            && let Some(win) = window.as_deref()
+        {
+            self.pending_omnibox_sync = false;
+            let active_url = self.tabs.active_tab().nav.url.clone();
+            self.omnibox.update(cx, |input, cx| {
+                input.sync_url(&active_url, false, win, cx);
+            });
+        }
 
         // 0. Drain pending ShellBridge commands from Instrumentation Bus / MCP / BiDi.
         while let Ok(cmd) = self.shell_cmd_rx.try_recv() {
@@ -1839,6 +1862,14 @@ impl BrowserWindow {
                     if is_active {
                         self.status_note = nav_url.clone();
                         self.devtools_drawer.current_page_url = nav_url.clone();
+                        if let Some(win) = window.as_deref() {
+                            self.pending_omnibox_sync = false;
+                            self.omnibox.update(cx, |input, cx| {
+                                input.sync_url(&nav_url, false, win, cx);
+                            });
+                        } else {
+                            self.pending_omnibox_sync = true;
+                        }
                         let tier = self.effective_tier_for_url(&nav_url);
                         let web_theme = self
                             .theme
@@ -2242,29 +2273,60 @@ impl BrowserWindow {
         }
     }
 
+    fn shutdown_engines_sync(&mut self) {
+        if let Some(sup) = &mut self.supervisor {
+            sup.shutdown_all_sync();
+        }
+    }
+
     fn maybe_save_session(&mut self, force: bool) {
         if !force && self.last_session_save.elapsed() < Duration::from_secs(2) {
             return;
         }
         self.last_session_save = Instant::now();
         let persistable = self.tabs.to_persistable_snapshot();
-        {
-            let store = self
-                .store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = store.save_session_snapshot(&persistable);
-        }
+        let store = Arc::clone(&self.store);
         let session_json_path = self.profile_dir.join("session.json");
-        if persistable.tabs.is_empty() {
-            let _ = std::fs::remove_file(&session_json_path);
+        let engine_kind = self
+            .supervisor
+            .as_ref()
+            .map_or(EngineKind::Servo, |s| s.selection().as_engine_kind());
+
+        let persist = move || {
+            {
+                let guard = store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Err(err) = guard.save_session_snapshot(&persistable) {
+                    warn!(?err, "failed to save session snapshot to SQLite");
+                }
+            }
+            if persistable.tabs.is_empty() {
+                if let Err(err) = std::fs::remove_file(&session_json_path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    warn!(
+                        ?err,
+                        path = %session_json_path.display(),
+                        "failed to remove empty session.json"
+                    );
+                }
+            } else {
+                let clean_mgr = TabManager::from_snapshot(persistable, engine_kind);
+                if let Err(err) = clean_mgr.save_session(&session_json_path) {
+                    warn!(
+                        ?err,
+                        path = %session_json_path.display(),
+                        "failed to write session.json"
+                    );
+                }
+            }
+        };
+
+        if force {
+            persist();
         } else {
-            let engine_kind = self
-                .supervisor
-                .as_ref()
-                .map_or(EngineKind::Servo, |s| s.selection().as_engine_kind());
-            let clean_mgr = TabManager::from_snapshot(persistable, engine_kind);
-            let _ = clean_mgr.save_session(&session_json_path);
+            self.tokio_rt.spawn_blocking(persist);
         }
     }
 
@@ -2290,6 +2352,9 @@ impl BrowserWindow {
             || self.page_context_menu.is_some()
             || self.tab_context_menu.is_some()
             || self.omnibox_dropdown.open
+            || self.forge_ui.open
+            || self.userscript_ui.open
+            || self.autofill_popover.open
     }
 
     fn close_transient_popovers(&mut self) {
@@ -2301,6 +2366,33 @@ impl BrowserWindow {
         self.page_context_menu = None;
         self.tab_context_menu = None;
         self.omnibox_dropdown.dismiss();
+        self.forge_ui.open = false;
+        self.userscript_ui.open = false;
+        self.autofill_popover.close();
+    }
+
+    fn refresh_history_cache(&mut self) {
+        let guard = self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.history_entries_cache = guard.recent_history(12).unwrap_or_default();
+    }
+
+    fn set_history_panel_open(&mut self, open: bool) {
+        self.close_transient_popovers();
+        self.history_panel_open = open;
+        if open {
+            self.refresh_history_cache();
+        }
+    }
+
+    fn set_shield_popover_open(&mut self, open: bool) {
+        self.close_transient_popovers();
+        self.shield_popover_open = open;
+        if open {
+            self.ml_ui.refresh_cached_count();
+        }
     }
 
     fn refresh_omnibox_suggestions(&mut self, query: &str, cx: &mut Context<Self>) {
@@ -2622,6 +2714,9 @@ impl BrowserWindow {
                 }
             }
         }
+        if make_active {
+            self.pending_omnibox_sync = true;
+        }
         self.close_transient_popovers();
         self.maybe_save_session(false);
         cx.notify();
@@ -2692,6 +2787,9 @@ impl BrowserWindow {
                 sup.set_active_tab(aux_id);
             }
         }
+        if make_active {
+            self.pending_omnibox_sync = true;
+        }
         self.close_transient_popovers();
         self.maybe_save_session(false);
         cx.notify();
@@ -2719,6 +2817,7 @@ impl BrowserWindow {
                     sup.set_zoom(dup.id, dup.zoom_factor);
                 }
             }
+            self.pending_omnibox_sync = true;
             self.close_transient_popovers();
             self.maybe_save_session(false);
             cx.notify();
@@ -2756,6 +2855,7 @@ impl BrowserWindow {
                     sup.set_zoom(tab_id, zoom);
                 }
             }
+            self.pending_omnibox_sync = true;
             self.maybe_save_session(false);
             cx.notify();
         }
@@ -2790,6 +2890,7 @@ impl BrowserWindow {
             }
             sup.set_active_tab(outcome.new_active_tab_id);
         }
+        self.pending_omnibox_sync = true;
         self.maybe_save_session(false);
         cx.notify();
     }
@@ -2897,7 +2998,7 @@ impl BrowserWindow {
             guard.set_fingerprint_level(level);
         }
         self.status_note = format!("Fingerprint Resistance (global): {}", level.label());
-        self.sync_active_tab_fingerprint_config();
+        self.sync_all_tabs_fingerprint_config();
         cx.notify();
     }
 
@@ -2926,15 +3027,12 @@ impl BrowserWindow {
             return;
         };
         self.status_note = status;
-        self.sync_active_tab_fingerprint_config();
+        self.sync_all_tabs_fingerprint_config();
         cx.notify();
     }
 
-    fn sync_active_tab_fingerprint_config(&self) {
-        let active = self.tabs.active_tab();
-        let tab_id = active.id;
-        let container_id = active.container_id.clone();
-        let site_host = Url::parse(&active.nav.url)
+    fn sync_tab_fingerprint_config(&self, tab_id: TabId, container_id: &ContainerId, url: &str) {
+        let site_host = Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .unwrap_or_default();
@@ -2946,8 +3044,8 @@ impl BrowserWindow {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let level = guard.effective_fingerprint_level(&site_host);
-            let seed = guard.farbling_seed_for_context(&container_id, &site_host);
-            let js = guard.fingerprint_js_for_context(&container_id, &site_host);
+            let seed = guard.farbling_seed_for_context(container_id, &site_host);
+            let js = guard.fingerprint_js_for_context(container_id, &site_host);
             (level, seed, js)
         };
         if let Some(sup) = &self.supervisor {
@@ -2963,21 +3061,44 @@ impl BrowserWindow {
         }
     }
 
-    fn sync_active_tab_userscripts(&mut self) {
+    fn sync_active_tab_fingerprint_config(&self) {
         let active = self.tabs.active_tab();
-        let tab_id = active.id;
-        let url = active.nav.url.clone();
-        let scripts = self.userscript_ui.matched_payloads_for_url(&url);
-        if let Some(sup) = &self.supervisor {
-            sup.send_to_tab(
-                tab_id,
-                ShellToEngine::SetUserscripts(UserscriptsBundle { tab_id, scripts }),
-            );
+        self.sync_tab_fingerprint_config(active.id, &active.container_id, &active.nav.url);
+    }
+
+    fn sync_all_tabs_fingerprint_config(&self) {
+        for tab in self.tabs.tabs() {
+            self.sync_tab_fingerprint_config(tab.id, &tab.container_id, &tab.nav.url);
+        }
+    }
+
+    fn sync_all_tabs_userscripts(&mut self) {
+        let targets: Vec<(TabId, String)> = self
+            .tabs
+            .tabs()
+            .iter()
+            .map(|tab| (tab.id, tab.nav.url.clone()))
+            .collect();
+        for (tab_id, url) in targets {
+            let scripts = self.userscript_ui.matched_payloads_for_url(&url);
+            if let Some(sup) = &self.supervisor {
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::SetUserscripts(UserscriptsBundle { tab_id, scripts }),
+                );
+            }
         }
     }
 
     fn set_ml_power_mode(&mut self, mode: ml_filter::PowerMode, cx: &mut Context<Self>) {
-        let filter = self.ml_ui.ensure_filter();
+        let filter = match self.ml_ui.ensure_filter() {
+            Ok(filter) => filter,
+            Err(err) => {
+                self.status_note = format!("ML Filter unavailable: {err}");
+                cx.notify();
+                return;
+            }
+        };
         let status = self.ml_ui.set_power_mode(mode);
         self.agent_service.safety().set_laya_power_mode(mode);
         if let Some(broker_arc) = self.privacy_broker().cloned() {
@@ -2995,15 +3116,42 @@ impl BrowserWindow {
     }
 
     fn wipe_ml_replay_store(&mut self, cx: &mut Context<Self>) {
-        match self.ml_ui.wipe_replay_store() {
-            Ok(wiped) => {
-                self.status_note = format!("Encrypted ML Replay Store wiped ({wiped} erased)");
-            }
+        let filter = match self.ml_ui.ensure_filter() {
+            Ok(filter) => filter,
             Err(err) => {
                 self.status_note = format!("ML Replay Store wipe failed: {err}");
+                cx.notify();
+                return;
             }
-        }
+        };
+        self.status_note = "Wiping encrypted ML Replay Store…".to_owned();
         cx.notify();
+
+        let (tx, rx) = oneshot::channel();
+        self.tokio_rt.spawn_blocking(move || {
+            let mut guard = filter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = guard.stats().ok().map_or(0, |s| s.replay_entry_count);
+            let res = guard
+                .wipe_replay_store()
+                .map(|()| before)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let wipe_res = match rx.await {
+                Ok(Ok(wiped)) => Ok(wiped),
+                Ok(Err(msg)) => Err(anyhow::anyhow!("{msg}")),
+                Err(_) => Err(anyhow::anyhow!("ML replay wipe worker dropped")),
+            };
+            let _ = this.update(cx, |browser, cx| {
+                browser.status_note = browser.ml_ui.record_wipe_result(wipe_res);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_global_privacy_tier(&mut self, tier: PrivacyTier, cx: &mut Context<Self>) {
@@ -3014,7 +3162,7 @@ impl BrowserWindow {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.policy_mut().default_tier = tier;
             }
-            self.refresh_active_tab_cosmetics_and_theme(cx);
+            self.refresh_all_tabs_cosmetics_and_theme(cx);
         }
         cx.notify();
     }
@@ -3038,16 +3186,14 @@ impl BrowserWindow {
                     guard.policy_mut().set_domain_override(host, next);
                 }
             }
-            self.refresh_active_tab_cosmetics_and_theme(cx);
+            self.refresh_all_tabs_cosmetics_and_theme(cx);
         }
         cx.notify();
     }
 
-    fn refresh_active_tab_cosmetics_and_theme(&mut self, cx: &mut Context<Self>) {
-        let active_id = self.tabs.active_tab_id();
-        let active_url = self.tabs.active_tab().nav.url.clone();
-        let parsed = Url::parse(&active_url).ok();
-        let tier = self.effective_tier_for_url(&active_url);
+    fn push_tab_cosmetics_and_theme(&mut self, tab_id: TabId, tab_url: &str) {
+        let parsed = Url::parse(tab_url).ok();
+        let tier = self.effective_tier_for_url(tab_url);
         let web_theme = self.theme.resolved_web_scheme(tier, parsed.as_ref());
 
         let bundle = parsed.as_ref().and_then(|u| {
@@ -3058,12 +3204,12 @@ impl BrowserWindow {
             })
         });
 
-        let active_host = parsed
+        let host = parsed
             .as_ref()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .unwrap_or_default();
         let mut user_css = String::new();
-        for key in ["", active_host.as_str()] {
+        for key in ["", host.as_str()] {
             if let Some(sels) = self.user_cosmetic_rules.get(key) {
                 for sel in sels {
                     user_css.push_str(sel);
@@ -3073,16 +3219,35 @@ impl BrowserWindow {
         }
 
         if let Some(sup) = &mut self.supervisor {
-            sup.set_theme(active_id, web_theme);
+            sup.set_theme(tab_id, web_theme);
             if let Some(mut bundle) = bundle {
                 if !user_css.is_empty() {
                     bundle.css.push('\n');
                     bundle.css.push_str(&user_css);
                 }
-                sup.update_cosmetic_rules(active_id, bundle.css, bundle.scriptlets);
+                sup.update_cosmetic_rules(tab_id, bundle.css, bundle.scriptlets);
             } else if !user_css.is_empty() {
-                sup.update_cosmetic_rules(active_id, user_css, Vec::new());
+                sup.update_cosmetic_rules(tab_id, user_css, Vec::new());
             }
+        }
+    }
+
+    fn refresh_active_tab_cosmetics_and_theme(&mut self, cx: &mut Context<Self>) {
+        let active_id = self.tabs.active_tab_id();
+        let active_url = self.tabs.active_tab().nav.url.clone();
+        self.push_tab_cosmetics_and_theme(active_id, &active_url);
+        cx.notify();
+    }
+
+    fn refresh_all_tabs_cosmetics_and_theme(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(TabId, String)> = self
+            .tabs
+            .tabs()
+            .iter()
+            .map(|tab| (tab.id, tab.nav.url.clone()))
+            .collect();
+        for (tab_id, tab_url) in targets {
+            self.push_tab_cosmetics_and_theme(tab_id, &tab_url);
         }
         cx.notify();
     }
@@ -3770,37 +3935,73 @@ impl BrowserWindow {
                     let png_base64 = {
                         #[cfg(target_os = "macos")]
                         {
-                            let cap_res = win_handle.update(cx, |_, win, cx| {
-                                win.refresh();
-                                win.draw(cx).clear(cx);
-                                let tmp_path = std::env::temp_dir().join(format!(
-                                    "rust-browser-shot-{}.png",
-                                    uuid::Uuid::new_v4().simple()
-                                ));
-                                match capture_active_window_png(&tmp_path, Some(win)) {
-                                    Ok(()) => {
-                                        let bytes = std::fs::read(&tmp_path).unwrap_or_default();
-                                        let _ = std::fs::remove_file(&tmp_path);
-                                        base64::engine::general_purpose::STANDARD.encode(bytes)
-                                    }
-                                    Err(_) => String::new(),
+                            struct TempFileGuard(PathBuf);
+                            impl Drop for TempFileGuard {
+                                fn drop(&mut self) {
+                                    let _ = std::fs::remove_file(&self.0);
                                 }
-                            });
-                            match cap_res {
-                                Ok(encoded) => encoded,
-                                Err(_) => {
-                                    let tmp_path = std::env::temp_dir().join(format!(
-                                        "rust-browser-shot-{}.png",
-                                        uuid::Uuid::new_v4().simple()
-                                    ));
-                                    match capture_active_window_png(&tmp_path, None) {
-                                        Ok(()) => {
-                                            let bytes = std::fs::read(&tmp_path).unwrap_or_default();
-                                            let _ = std::fs::remove_file(&tmp_path);
-                                            base64::engine::general_purpose::STANDARD.encode(bytes)
+                            }
+
+                            let tmp_path = std::env::temp_dir().join(format!(
+                                "rust-browser-shot-{}.png",
+                                uuid::Uuid::new_v4().simple()
+                            ));
+                            let _cleanup_guard = TempFileGuard(tmp_path.clone());
+
+                            let window_number = win_handle
+                                .update(cx, |_, win, cx| {
+                                    win.refresh();
+                                    win.draw(cx).clear(cx);
+                                    active_macos_window_number()
+                                })
+                                .ok()
+                                .and_then(Result::ok);
+
+                            // Run `screencapture` + PNG read + base64 encoding off the GPUI UI thread.
+                            let bg_captured = if let Some(win_num) = window_number {
+                                let bg_path = tmp_path.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        if run_screencapture_to_png(win_num, &bg_path)
+                                            .unwrap_or(false)
+                                        {
+                                            let bytes =
+                                                std::fs::read(&bg_path).unwrap_or_default();
+                                            Some(
+                                                base64::engine::general_purpose::STANDARD
+                                                    .encode(bytes),
+                                            )
+                                        } else {
+                                            None
                                         }
-                                        Err(_) => String::new(),
-                                    }
+                                    })
+                                    .await
+                            } else {
+                                None
+                            };
+
+                            if let Some(encoded) = bg_captured {
+                                encoded
+                            } else {
+                                let fallback_ok = win_handle
+                                    .update(cx, |_, win, _| {
+                                        capture_window_fallback_png(&tmp_path, Some(win)).is_ok()
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        capture_window_fallback_png(&tmp_path, None).is_ok()
+                                    });
+                                if fallback_ok {
+                                    let bg_path = tmp_path.clone();
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            let bytes =
+                                                std::fs::read(&bg_path).unwrap_or_default();
+                                            base64::engine::general_purpose::STANDARD
+                                                .encode(bytes)
+                                        })
+                                        .await
+                                } else {
+                                    String::new()
                                 }
                             }
                         }
@@ -5199,11 +5400,6 @@ impl Render for BrowserWindow {
         let active_id = active_tab.id;
         let active_url = active_tab.nav.url.clone();
 
-        // Keep Omnibox URL synced when not actively edited.
-        self.omnibox.update(cx, |input, cx| {
-            input.sync_url(&active_url, false, window, cx);
-        });
-
         let active_host = Url::parse(&active_url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_owned))
@@ -5218,7 +5414,11 @@ impl Render for BrowserWindow {
                     guard.effective_tier(&active_host),
                     guard.policy().domain_override_match(&active_host).is_some(),
                     guard.stats(),
-                    guard.recent_events(6),
+                    if self.shield_popover_open {
+                        guard.recent_events(6)
+                    } else {
+                        Vec::new()
+                    },
                 )
             } else {
                 (PrivacyTier::Strict, false, Default::default(), Vec::new())
@@ -5402,8 +5602,7 @@ impl Render for BrowserWindow {
             }))
             .on_action(cx.listener(|this, _: &TogglePrivacyShield, _w, cx| {
                 let next = !this.shield_popover_open;
-                this.close_transient_popovers();
-                this.shield_popover_open = next;
+                this.set_shield_popover_open(next);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleFindBar, window, cx| {
@@ -5453,8 +5652,7 @@ impl Render for BrowserWindow {
             }))
             .on_action(cx.listener(|this, _: &ToggleHistoryPanel, _w, cx| {
                 let next = !this.history_panel_open;
-                this.close_transient_popovers();
-                this.history_panel_open = next;
+                this.set_history_panel_open(next);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleDownloadsPopover, _w, cx| {
@@ -5965,8 +6163,7 @@ impl Render for BrowserWindow {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             let next = !this.history_panel_open;
-                            this.close_transient_popovers();
-                            this.history_panel_open = next;
+                            this.set_history_panel_open(next);
                             cx.notify();
                         }),
                     )
@@ -6028,8 +6225,7 @@ impl Render for BrowserWindow {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             let next = !this.shield_popover_open;
-                            this.close_transient_popovers();
-                            this.shield_popover_open = next;
+                            this.set_shield_popover_open(next);
                             cx.notify();
                         }),
                     )
@@ -6721,7 +6917,7 @@ impl Render for BrowserWindow {
                     let next = !this.forge_ui.safe_mode;
                     this.forge_ui.set_safe_mode(next);
                     this.userscript_ui.set_safe_mode(next);
-                    this.sync_active_tab_userscripts();
+                    this.sync_all_tabs_userscripts();
                     this.status_note = this.forge_ui.status_message.clone();
                     cx.notify();
                 }),
@@ -6752,7 +6948,7 @@ impl Render for BrowserWindow {
                     match this.userscript_ui.approve_pending_install() {
                         Ok(msg) => {
                             this.status_note = msg;
-                            this.sync_active_tab_userscripts();
+                            this.sync_all_tabs_userscripts();
                         }
                         Err(err) => {
                             this.userscript_ui.status_message = format!("Install blocked: {err}");
@@ -6768,7 +6964,7 @@ impl Render for BrowserWindow {
                     let next = !this.userscript_ui.safe_mode;
                     this.userscript_ui.set_safe_mode(next);
                     this.forge_ui.set_safe_mode(next);
-                    this.sync_active_tab_userscripts();
+                    this.sync_all_tabs_userscripts();
                     this.status_note = this.userscript_ui.status_message.clone();
                     cx.notify();
                 }),
@@ -7460,13 +7656,7 @@ impl Render for BrowserWindow {
 
         // 10. History Panel (Cmd+Y)
         if self.history_panel_open {
-            let entries = {
-                let guard = self
-                    .store
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.recent_history(12).unwrap_or_default()
-            };
+            let entries = &self.history_entries_cache;
 
             let mut hist = div()
                 .id("history-popover")
@@ -7504,11 +7694,16 @@ impl Render for BrowserWindow {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
-                                        let guard = this
-                                            .store
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        let _ = guard.clear_history();
+                                        {
+                                            let guard = this
+                                                .store
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            if let Err(err) = guard.clear_history() {
+                                                warn!(?err, "failed to clear browsing history");
+                                            }
+                                        }
+                                        this.history_entries_cache.clear();
                                         cx.notify();
                                     }),
                                 )
@@ -7524,7 +7719,7 @@ impl Render for BrowserWindow {
                         .child("No non-ephemeral browsing history recorded."),
                 );
             } else {
-                for (idx, entry) in entries.into_iter().enumerate() {
+                for (idx, entry) in entries.iter().enumerate() {
                     let target_url = entry.url.clone();
                     hist = hist.child(
                         div()
@@ -7907,6 +8102,7 @@ impl Drop for BrowserWindow {
     fn drop(&mut self) {
         self.maybe_save_session(true);
         self.write_bench_report();
+        self.shutdown_engines_sync();
     }
 }
 

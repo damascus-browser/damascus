@@ -254,14 +254,14 @@ pub enum ByokDialect {
     OpenRouterChat,
 }
 
-/// BYOK API provider (keys redacted from `Debug`).
+/// BYOK API provider (keys zeroized on drop and redacted from `Debug`).
 #[derive(Clone)]
 pub struct ByokApiProvider {
     pub label: String,
     pub dialect: ByokDialect,
     pub endpoint: String,
     pub model: String,
-    api_key: String,
+    api_key: zeroize::Zeroizing<String>,
     pub timeout: Duration,
 }
 
@@ -295,7 +295,7 @@ impl ByokApiProvider {
             dialect,
             endpoint: endpoint.into(),
             model: model.into(),
-            api_key: api_key.into(),
+            api_key: zeroize::Zeroizing::new(api_key.into()),
             timeout: Duration::from_secs(60),
         }
     }
@@ -315,7 +315,7 @@ impl ForgeLlmProvider for ByokApiProvider {
         let (headers, payload) = match self.dialect {
             ByokDialect::AnthropicMessages => (
                 vec![
-                    ("x-api-key".to_owned(), self.api_key.clone()),
+                    ("x-api-key".to_owned(), (*self.api_key).clone()),
                     ("anthropic-version".to_owned(), "2023-06-01".to_owned()),
                 ],
                 serde_json::json!({
@@ -328,7 +328,7 @@ impl ForgeLlmProvider for ByokApiProvider {
             ByokDialect::OpenAiChat | ByokDialect::OpenRouterChat => (
                 vec![(
                     "Authorization".to_owned(),
-                    format!("Bearer {}", self.api_key),
+                    format!("Bearer {}", self.api_key.as_str()),
                 )],
                 serde_json::json!({
                     "model": self.model,
@@ -501,6 +501,9 @@ async fn post_json_http_or_https(
         body.len()
     );
     for (k, v) in extra_headers {
+        if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
+            bail!("CRLF injection rejected in LLM HTTP header");
+        }
         head.push_str(k);
         head.push_str(": ");
         head.push_str(v);
@@ -518,6 +521,7 @@ async fn post_json_http_or_https(
         .unwrap_or(&host)
         .to_owned();
 
+    const MAX_LLM_HTTP_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
     let raw_response = tokio::time::timeout(timeout, async {
         let tcp = TcpStream::connect((connect_host.as_str(), port))
             .await
@@ -538,12 +542,20 @@ async fn post_json_http_or_https(
             let mut tls = connector.connect(server_name, tcp).await?;
             tls.write_all(&req_wire).await?;
             tls.flush().await?;
-            tls.read_to_end(&mut buf).await?;
+            tls.take(MAX_LLM_HTTP_RESPONSE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .await?;
         } else {
             let mut stream = tcp;
             stream.write_all(&req_wire).await?;
             stream.flush().await?;
-            stream.read_to_end(&mut buf).await?;
+            stream
+                .take(MAX_LLM_HTTP_RESPONSE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .await?;
+        }
+        if buf.len() as u64 > MAX_LLM_HTTP_RESPONSE_BYTES {
+            bail!("LLM HTTP response exceeded {MAX_LLM_HTTP_RESPONSE_BYTES} byte cap");
         }
         Ok::<Vec<u8>, anyhow::Error>(buf)
     })

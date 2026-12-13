@@ -129,13 +129,89 @@ pub fn candidate_socket_paths(platform: TargetPlatform, env: &SocketEnv) -> Vec<
     paths
 }
 
-/// Discovers the first existing KeePassXC Unix domain socket on the host system.
+/// Validates via `lstat` (`symlink_metadata`) that `path` is a non-symlink Unix domain
+/// socket owned by the current effective UID with strict owner-only permissions (`mode & 0o077 == 0`).
+fn validate_socket_path_security(path: &Path) -> Result<(), CredentialError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            CredentialError::VaultUnavailable(format!(
+                "cannot stat KeePassXC socket {}: {e}",
+                path.display()
+            ))
+        })?;
+        let ftype = meta.file_type();
+        if ftype.is_symlink() || !ftype.is_socket() {
+            return Err(CredentialError::VaultUnavailable(format!(
+                "refusing unsafe KeePassXC socket {} (symlink or non-socket)",
+                path.display()
+            )));
+        }
+        // SAFETY: `geteuid` is always safe to call on Unix.
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            return Err(CredentialError::VaultUnavailable(format!(
+                "refusing KeePassXC socket {} owned by uid {} (expected {})",
+                path.display(),
+                meta.uid(),
+                my_uid
+            )));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(CredentialError::VaultUnavailable(format!(
+                "refusing KeePassXC socket {} with overly permissive mode {:04o}",
+                path.display(),
+                meta.mode() & 0o7777
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        if path.exists() {
+            Ok(())
+        } else {
+            Err(CredentialError::VaultUnavailable(format!(
+                "KeePassXC socket missing at {}",
+                path.display()
+            )))
+        }
+    }
+}
+
+/// Verifies the connected Unix socket peer's effective UID (`getpeereid` on macOS,
+/// `SO_PEERCRED` on Linux via Tokio `UnixStream::peer_cred`) before exchanging keys.
+fn verify_peer_uid(stream: &UnixStream, socket_path: &Path) -> Result<(), CredentialError> {
+    #[cfg(unix)]
+    {
+        let cred = stream.peer_cred().map_err(|e| {
+            CredentialError::VaultUnavailable(format!(
+                "failed to verify peer credentials on {}: {e}",
+                socket_path.display()
+            ))
+        })?;
+        // SAFETY: `geteuid` is always safe to call on Unix.
+        let my_uid = unsafe { libc::geteuid() };
+        if cred.uid() != my_uid {
+            return Err(CredentialError::VaultUnavailable(format!(
+                "refusing KeePassXC peer uid {} on {} (expected {})",
+                cred.uid(),
+                socket_path.display(),
+                my_uid
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Discovers the first verified, owner-only KeePassXC Unix domain socket on the host system.
 #[must_use]
 pub fn discover_socket_path() -> Option<PathBuf> {
     let env = SocketEnv::from_process();
     candidate_socket_paths(TargetPlatform::current(), &env)
         .into_iter()
-        .find(|path| path.exists())
+        .find(|path| validate_socket_path_security(path).is_ok())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -648,6 +724,7 @@ fn decode_nonce_24(b64: &str) -> Result<[u8; 24], CredentialError> {
 
 impl KeePassXcSession {
     async fn connect(socket_path: &Path, client_id: Uuid) -> Result<Self, CredentialError> {
+        validate_socket_path_security(socket_path)?;
         let stream = tokio::time::timeout(SOCKET_IO_TIMEOUT, UnixStream::connect(socket_path))
             .await
             .map_err(|_| {
@@ -662,6 +739,7 @@ impl KeePassXcSession {
                     socket_path.display()
                 ))
             })?;
+        verify_peer_uid(&stream, socket_path)?;
 
         let client_secret = BoxSecretKey::generate(&mut OsRng);
         let client_pub = client_secret.public_key();
@@ -756,10 +834,12 @@ impl KeePassXcSession {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_owned();
-        let plaintext = serde_json::to_vec(&inner_value).map_err(|e| CredentialError::Protocol {
-            code: Some(KeePassXcErrorCode::CannotEncryptMessage as u32),
-            message: format!("failed to serialize inner request: {e}"),
-        })?;
+        let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(&inner_value).map_err(|e| {
+            CredentialError::Protocol {
+                code: Some(KeePassXcErrorCode::CannotEncryptMessage as u32),
+                message: format!("failed to serialize inner request: {e}"),
+            }
+        })?);
 
         let sent_nonce_arr: [u8; 24] = loop {
             let candidate_arr: [u8; 24] = SalsaBox::generate_nonce(&mut OsRng).into();
@@ -814,13 +894,14 @@ impl KeePassXcSession {
                 });
             }
 
-            let plaintext = self
-                .salsa_box
-                .decrypt((&nonce_arr).into(), ct.as_slice())
-                .map_err(|_| CredentialError::Protocol {
-                    code: Some(KeePassXcErrorCode::CannotDecryptMessage as u32),
-                    message: "NaCl crypto_box decryption failed".to_owned(),
-                })?;
+            let plaintext = zeroize::Zeroizing::new(
+                self.salsa_box
+                    .decrypt((&nonce_arr).into(), ct.as_slice())
+                    .map_err(|_| CredentialError::Protocol {
+                        code: Some(KeePassXcErrorCode::CannotDecryptMessage as u32),
+                        message: "NaCl crypto_box decryption failed".to_owned(),
+                    })?,
+            );
 
             let payload_val: serde_json::Value =
                 serde_json::from_slice(&plaintext).map_err(|e| CredentialError::Protocol {
@@ -1213,6 +1294,12 @@ pub(crate) mod test_mock {
             let temp_dir = tempfile::tempdir().expect("tempdir");
             let socket_path = temp_dir.path().join(KEEPASSXC_SOCKET_NAME);
             let listener = UnixListener::bind(&socket_path).expect("bind mock KeePassXC socket");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+                    .expect("chmod 0600 mock KeePassXC socket");
+            }
             let state = Arc::new(Mutex::new(initial));
             let state_clone = state.clone();
 
@@ -1649,10 +1736,20 @@ mod tests {
     async fn rejects_nacl_nonce_reflection_and_action_mismatch() {
         use tokio::net::UnixListener;
 
+        fn bind_0600_socket(path: &Path) -> UnixListener {
+            let l = UnixListener::bind(path).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            l
+        }
+
         // 1. Handshake nonce reflection must be rejected.
         let tmp = tempfile::tempdir().unwrap();
         let sock_reflect_hs = tmp.path().join("reflect_hs.sock");
-        let listener = UnixListener::bind(&sock_reflect_hs).unwrap();
+        let listener = bind_0600_socket(&sock_reflect_hs);
         let h1 = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
@@ -1675,7 +1772,7 @@ mod tests {
 
         // 2. Encrypted RPC nonce reflection must be rejected.
         let sock_reflect_rpc = tmp.path().join("reflect_rpc.sock");
-        let listener2 = UnixListener::bind(&sock_reflect_rpc).unwrap();
+        let listener2 = bind_0600_socket(&sock_reflect_rpc);
         let h2 = tokio::spawn(async move {
             let (mut stream, _) = listener2.accept().await.unwrap();
             let mut buf = Vec::new();
@@ -1717,7 +1814,7 @@ mod tests {
 
         // 3. Response action mismatch must be rejected.
         let sock_mismatch = tmp.path().join("action_mismatch.sock");
-        let listener3 = UnixListener::bind(&sock_mismatch).unwrap();
+        let listener3 = bind_0600_socket(&sock_mismatch);
         let h3 = tokio::spawn(async move {
             let (mut stream, _) = listener3.accept().await.unwrap();
             let mut buf = Vec::new();
@@ -1776,5 +1873,31 @@ mod tests {
         assert!(summaries[0].has_totp);
         let secret = client.get_secret(&summaries[0].id).await.unwrap();
         assert_eq!(secret.totp_code, None);
+        // Verify Debug redacts secrets.
+        assert!(!format!("{secret:?}").contains("mock-test-password-only"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_symlink_and_world_accessible_keepassxc_sockets() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let perm_sock = tmp.path().join("world_readable.sock");
+        let _l = UnixListener::bind(&perm_sock).unwrap();
+        std::fs::set_permissions(&perm_sock, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let client_perm = KeePassXcClient::with_socket_path(perm_sock.clone());
+        let err = client_perm.database_hash().await.unwrap_err();
+        assert!(matches!(err, CredentialError::VaultUnavailable(_)));
+
+        // Even a symlink pointing to a 0600 socket must be rejected (lstat check).
+        std::fs::set_permissions(&perm_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link_path = tmp.path().join("symlink.sock");
+        std::os::unix::fs::symlink(&perm_sock, &link_path).unwrap();
+        let client_link = KeePassXcClient::with_socket_path(link_path);
+        let err_link = client_link.database_hash().await.unwrap_err();
+        assert!(matches!(err_link, CredentialError::VaultUnavailable(_)));
     }
 }

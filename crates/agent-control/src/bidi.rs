@@ -7,7 +7,9 @@ use crate::auth::{AuthError, DEFAULT_TOKEN_TTL_SECS, all_scopes, now_epoch_ms};
 use crate::bus::BusEvent;
 use crate::{AgentControlService, DispatchError};
 use anyhow::{Context, Result};
-use browser_core::{CapabilityTokenClaims, InterceptAction, NetworkInterceptRule, TabId};
+use browser_core::{
+    CapabilityScope, CapabilityTokenClaims, InterceptAction, NetworkInterceptRule, TabId,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,7 +37,7 @@ impl Default for BiDiServerConfig {
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            require_auth_token: false,
+            require_auth_token: true,
         }
     }
 }
@@ -176,6 +178,19 @@ async fn handle_bidi_connection(
     let auth_ref = Arc::clone(service.auth());
 
     let ws_stream = tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, resp: Response| {
+        // CSWSH defense: reject any WebSocket upgrade carrying a non-empty `Origin` header
+        // (web browsers always attach `Origin` on cross-site WebSocket handshakes; local
+        // WebDriver/CLI clients omit it).
+        if let Some(origin) = req.headers().get(http::header::ORIGIN)
+            && !origin.as_bytes().is_empty()
+        {
+            let mut err = ErrorResponse::new(Some(
+                "cross-origin WebSocket upgrades are forbidden (CSWSH defense)".to_owned(),
+            ));
+            *err.status_mut() = http::StatusCode::FORBIDDEN;
+            return Err(err);
+        }
+
         let candidate = extract_upgrade_token(req);
         if require_auth {
             let Some(tok) = candidate.as_deref() else {
@@ -210,9 +225,20 @@ async fn handle_bidi_connection(
             tok
         }
         None if !require_auth => {
+            // Never auto-mint high-privilege AdminSink or TrustedCredentialFill on
+            // unauthenticated sockets even when auth is explicitly opted out.
+            let unauth_scopes: Vec<CapabilityScope> = all_scopes()
+                .into_iter()
+                .filter(|s| {
+                    !matches!(
+                        s,
+                        CapabilityScope::AdminSink | CapabilityScope::TrustedCredentialFill
+                    )
+                })
+                .collect();
             let issued = service.auth().issue_token(
                 "webdriver-bidi",
-                all_scopes(),
+                unauth_scopes,
                 None,
                 Some(DEFAULT_TOKEN_TTL_SECS),
             );

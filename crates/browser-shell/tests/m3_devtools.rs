@@ -570,10 +570,41 @@ fn live_bus_ctl_mcp_bidi_rdp_and_ephemeral_agent_tabs_e2e() {
         assert!(call_v.get("result").is_some(), "expected MCP call result: {call_v}");
     }
 
-    // 4. WebDriver BiDi WebSocket handshake & full roundtrip.
+    // 4. WebDriver BiDi WebSocket handshake & full roundtrip (auth required by default).
     {
         let bidi_addr: SocketAddr = ([127, 0, 0, 1], bidi_port).into();
-        let mut ws = WsClient::connect(bidi_addr, "/session");
+
+        // Verify unauthenticated BiDi upgrade is rejected with 401 Unauthorized.
+        {
+            let mut unauth = TcpStream::connect(bidi_addr).expect("connect BiDi for unauth check");
+            unauth
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            let key = base64::engine::general_purpose::STANDARD.encode(Uuid::new_v4().as_bytes());
+            let req = format!(
+                "GET /session HTTP/1.1\r\n\
+                 Host: {bidi_addr}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: {key}\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            );
+            unauth.write_all(req.as_bytes()).expect("send unauth WS req");
+            unauth.flush().expect("flush unauth WS req");
+            let mut resp = [0u8; 512];
+            let n = unauth.read(&mut resp).expect("read unauth WS resp");
+            let head = String::from_utf8_lossy(&resp[..n]);
+            assert!(
+                head.lines().next().unwrap_or("").contains("401"),
+                "expected 401 Unauthorized for unauthenticated BiDi upgrade, got:\n{head}"
+            );
+        }
+
+        let bidi_token = fs::read_to_string(&token_path)
+            .expect("read bus.token for BiDi auth")
+            .trim()
+            .to_owned();
+        let mut ws = WsClient::connect(bidi_addr, &format!("/session?token={bidi_token}"));
 
         let st = ws.call(1, "session.status", json!({}));
         assert_eq!(st["ready"], true);

@@ -20,7 +20,7 @@ use browser_ipc::{
     EngineControlChannel, EngineToShell, FingerprintConfig, ShellToEngine, UserscriptPayload,
 };
 use content_security_policy::Destination;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use dpi::PhysicalSize;
 use euclid::{Point2D, Scale};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -42,7 +42,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -56,11 +56,18 @@ use browser_ipc::mach_surface::MachSurfaceSender;
 
 const PRIVACY_WORKER_COUNT: usize = 4;
 const PRIVACY_CACHE_CAPACITY: usize = 4096;
+const WAKE_CHANNEL_CAPACITY: usize = 4096;
+const PRIVACY_JOB_QUEUE_CAPACITY: usize = 2048;
+const MAX_FAVICON_DIMENSION: u32 = 512;
 const HTTP_DISK_CACHE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
 const COSMETIC_STYLESHEET_URL: &str = "https://cosmetic.internal/rules.css";
 const ANIM_SAFETY_FALLBACK_INTERVAL: Duration = Duration::from_millis(25);
+const DEFERRED_PRESENT_RETRY_INTERVAL: Duration = Duration::from_millis(8);
+const MAX_DEFERRED_PRESENT_RETRIES: u32 = 125;
 const WAIT_SETTLED_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PENDING_BRIDGE_RPC_TTL: Duration = Duration::from_secs(30);
+const PENDING_WEBAUTHN_TTL: Duration = Duration::from_secs(120);
+const PENDING_POPUP_TTL: Duration = Duration::from_secs(15);
 
 /// CLI configuration for the out-of-process `servo-host` daemon.
 #[derive(Clone, Debug)]
@@ -118,8 +125,12 @@ impl EventLoopWaker for ServoWaker {
     }
 
     fn wake(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) {
-            let _ = self.tx.send(WakeMsg::ServoWake);
+        if !self.pending.swap(true, Ordering::AcqRel)
+            && self.tx.try_send(WakeMsg::ServoWake).is_err()
+        {
+            // Channel is either full (already has wakeups queued) or disconnected; reset flag
+            // so future wakes can enqueue once drained without ever blocking the caller.
+            self.pending.store(false, Ordering::Release);
         }
     }
 }
@@ -141,7 +152,7 @@ struct TabWebViewState {
     constellation_ready: bool,
     awaiting_nav_start: bool,
     pending_navigation: Option<Url>,
-    pending_popup_parent: Option<TabId>,
+    pending_popup_parent: Option<(TabId, Instant)>,
     eme_nonce: String,
     autofill_nonce: String,
     webauthn_nonce: String,
@@ -221,6 +232,10 @@ impl PrivacyDecisionCache {
                 return Some(entry.verdict.clone());
             }
             self.entries.remove(key);
+            if self.insertion_order.len() > self.capacity.saturating_mul(2) {
+                self.insertion_order
+                    .retain(|k| self.entries.contains_key(k));
+            }
         }
         None
     }
@@ -250,6 +265,10 @@ impl PrivacyDecisionCache {
                 self.entries.clear();
                 break;
             }
+        }
+        if self.insertion_order.len() > self.capacity.saturating_mul(2) {
+            self.insertion_order
+                .retain(|k| self.entries.contains_key(k));
         }
         self.insertion_order.push_back(key.clone());
         self.entries
@@ -314,7 +333,7 @@ struct SharedEngineState {
     in_spin: Cell<bool>,
     rendering_context: Rc<SurfmanIosurfaceRenderingContext>,
     privacy_client: Option<PrivacyBrokerClient>,
-    privacy_job_tx: Option<Sender<PrivacyEvalJob>>,
+    privacy_job_tx: RefCell<Option<Sender<PrivacyEvalJob>>>,
     tabs: RefCell<HashMap<TabId, TabWebViewState>>,
     webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
     active_tab_id: Cell<Option<TabId>>,
@@ -332,7 +351,7 @@ struct SharedEngineState {
     pending_wait_settled: RefCell<Vec<PendingWaitSettled>>,
     pending_deferred_js: RefCell<Vec<(TabId, String)>>,
     pending_follow_up_picks: RefCell<Vec<(TabId, u64, f32, f32)>>,
-    pending_webauthn_tabs: RefCell<HashMap<Uuid, TabId>>,
+    pending_webauthn_tabs: RefCell<HashMap<Uuid, (TabId, Instant)>>,
     devtools_bridge: RefCell<DevtoolsBridgeState>,
     devtools_enabled: Arc<AtomicBool>,
     last_context_menu_request: RefCell<Option<(TabId, Instant)>>,
@@ -461,12 +480,7 @@ impl SharedEngineState {
         }
         drop(tabs);
         let rules = self.network_intercepts.borrow();
-        if rules.is_empty() {
-            return None;
-        }
-        let mut temp = DomBridgeState::new("");
-        temp.set_network_intercepts(rules.clone());
-        temp.match_network_intercept(url)
+        dom_bridge::match_network_intercept_rules(&rules, url)
     }
 
     fn handle_load_web_resource(&self, maybe_webview: Option<WebView>, load: WebResourceLoad) {
@@ -506,7 +520,7 @@ impl SharedEngineState {
                 .get(http::header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("<default>");
-            info!(
+            debug!(
                 %host,
                 %method,
                 %referer,
@@ -596,7 +610,7 @@ impl SharedEngineState {
             }
         }
 
-        let Some(job_tx) = &self.privacy_job_tx else {
+        let Some(job_tx) = self.privacy_job_tx.borrow().clone() else {
             // No privacy broker wired -> DoNotIntercept.
             self.emit_network_observed(
                 tab_id,
@@ -696,8 +710,15 @@ impl SharedEngineState {
                 resource_kind,
             },
         );
-        if let Err(err) = job_tx.send(job) {
-            warn!(?err, "privacy worker pool disconnected; allowing load");
+        if let Err(err) = job_tx.try_send(job) {
+            match err {
+                TrySendError::Full(_) => {
+                    warn!("privacy worker queue full; allowing load under backpressure");
+                }
+                TrySendError::Disconnected(_) => {
+                    warn!("privacy worker pool disconnected; allowing load");
+                }
+            }
             if let Some(meta) = self.pending_loads.borrow_mut().remove(&load_id) {
                 self.emit_network_observed(
                     meta.tab_id,
@@ -855,7 +876,7 @@ impl SharedEngineState {
         let load = meta.load;
 
         if host.ends_with("googlevideo.com") || url_str.contains("/youtubei/v1/player") {
-            info!(%host, ?response, "YouTube/googlevideo privacy verdict");
+            debug!(%host, ?response, "YouTube/googlevideo privacy verdict");
         }
 
         let req_url = load.request.url.clone().into_url();
@@ -1069,7 +1090,12 @@ impl SharedEngineState {
         };
 
         let policy_gen = self.privacy_policy_gen.get();
-        let url_key = url.as_str().split('#').next().unwrap_or(url.as_str()).to_owned();
+        let url_key = url
+            .as_str()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(url.as_str())
+            .to_owned();
         if let Some((cached_css, cached_scriptlets)) = self
             .cosmetic_cache
             .borrow()
@@ -1087,7 +1113,15 @@ impl SharedEngineState {
                 {
                     let mut cache = self.cosmetic_cache.borrow_mut();
                     if cache.len() >= 512 {
-                        cache.clear();
+                        // Drop stale-generation entries first; if still full, evict half to avoid thundering-herd clears.
+                        cache.retain(|(entry_gen, _), _| *entry_gen == policy_gen);
+                        if cache.len() >= 512 {
+                            let to_drop: Vec<_> =
+                                cache.keys().take(cache.len() / 2).cloned().collect();
+                            for k in to_drop {
+                                cache.remove(&k);
+                            }
+                        }
                     }
                     cache.insert((policy_gen, url_key), (css.clone(), scriptlets.clone()));
                 }
@@ -1339,6 +1373,36 @@ impl SharedEngineState {
                 }
             }
         }
+
+        // Evict stale pending WebAuthn ceremonies that never received a response.
+        self.pending_webauthn_tabs
+            .borrow_mut()
+            .retain(|_, (_, created_at)| {
+                now.saturating_duration_since(*created_at) < PENDING_WEBAUTHN_TTL
+            });
+
+        // Evict orphaned auxiliary popups that never navigated (e.g. `window.open()` + `document.write`).
+        let expired_popups: Vec<TabId> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|(&tab_id, tab)| {
+                tab.pending_popup_parent
+                    .filter(|(_, created_at)| {
+                        now.saturating_duration_since(*created_at) >= PENDING_POPUP_TTL
+                    })
+                    .map(|_| tab_id)
+            })
+            .collect();
+        for popup_id in expired_popups {
+            if let Some(tab) = self.tabs.borrow_mut().remove(&popup_id)
+                && let Some(wv) = tab.webview
+            {
+                self.webview_to_tab.borrow_mut().remove(&wv.id());
+            }
+            self.rendering_context.remove_tab(popup_id);
+            self.cleanup_tab_pending_rpcs(popup_id);
+        }
     }
 
     fn cleanup_tab_pending_rpcs(&self, tab_id: TabId) {
@@ -1408,6 +1472,9 @@ impl SharedEngineState {
             });
         }
 
+        self.pending_loads
+            .borrow_mut()
+            .retain(|_, meta| meta.tab_id != tab_id);
         self.pending_deferred_js
             .borrow_mut()
             .retain(|(tid, _)| *tid != tab_id);
@@ -1416,7 +1483,7 @@ impl SharedEngineState {
             .retain(|(tid, _, _, _)| *tid != tab_id);
         self.pending_webauthn_tabs
             .borrow_mut()
-            .retain(|_, tid| *tid != tab_id);
+            .retain(|_, (tid, _)| *tid != tab_id);
         self.devtools_bridge.borrow_mut().remove_tab(tab_id);
     }
 
@@ -1578,8 +1645,7 @@ impl SharedEngineState {
                             shared_cb.waker.wake();
                         }
                         if shared_cb.active_tab_id.get() == Some(tab_id) {
-                            wv.paint();
-                            shared_cb.rendering_context.present();
+                            shared_cb.needs_present.set(true);
                         }
                     }
                     shared_cb.emit(EngineToShell::SettledResult {
@@ -1744,6 +1810,7 @@ impl ServoDelegate for EngineServoDelegate {
 
 struct EngineWebViewDelegate {
     shared: Rc<SharedEngineState>,
+    servo: Weak<Servo>,
 }
 
 impl WebViewDelegate for EngineWebViewDelegate {
@@ -1755,7 +1822,8 @@ impl WebViewDelegate for EngineWebViewDelegate {
                 .tabs
                 .borrow_mut()
                 .get_mut(&tab_id)
-                .and_then(|t| t.pending_popup_parent.take());
+                .and_then(|t| t.pending_popup_parent.take())
+                .map(|(parent_id, _)| parent_id);
             if let Some(parent_tab_id) = popup_parent {
                 self.shared.emit(EngineToShell::OpenNewTabRequested {
                     parent_tab_id,
@@ -1948,31 +2016,82 @@ impl WebViewDelegate for EngineWebViewDelegate {
         let Some(parent_tab_id) = self.shared.tab_id_for_webview(parent_webview.id()) else {
             return;
         };
-        let (container_id, viewport, theme) = {
+        let (container_id, viewport, theme, parent_fp_cfg, parent_userscripts) = {
             let tabs = self.shared.tabs.borrow();
             let Some(parent) = tabs.get(&parent_tab_id) else {
                 return;
             };
-            (parent.container_id.clone(), parent.viewport, parent.theme)
+            (
+                parent.container_id.clone(),
+                parent.viewport,
+                parent.theme,
+                parent.fingerprint_config.clone(),
+                parent.userscript_payloads.clone(),
+            )
         };
 
-        let aux_webview = request
-            .builder(self.shared.rendering_context.clone())
-            .delegate(parent_webview.delegate())
-            .hidpi_scale_factor(Scale::new(viewport.scale_factor))
-            .build();
-        aux_webview.notify_theme_change(map_theme(theme));
-        aux_webview.hide();
-
-        let default_muted = self.shared.default_muted;
-        if default_muted {
-            aux_webview.evaluate_javascript(build_mute_script(true), |_| {});
-        }
         let child_tab_id = TabId::new();
         let eme_nonce = Uuid::new_v4().simple().to_string();
         let bridge_nonce = Uuid::new_v4().simple().to_string();
         let autofill_nonce = Uuid::new_v4().simple().to_string();
         let webauthn_nonce = Uuid::new_v4().simple().to_string();
+        let default_muted = self.shared.default_muted;
+
+        let mut ucm: Option<Rc<UserContentManager>> = None;
+        let mut mute_script: Option<Rc<UserScript>> = None;
+        let mut fingerprint_script: Option<Rc<UserScript>> = None;
+        let mut userscript_handles: Vec<Rc<UserScript>> = Vec::new();
+
+        let mut builder = request
+            .builder(self.shared.rendering_context.clone())
+            .delegate(parent_webview.delegate())
+            .hidpi_scale_factor(Scale::new(viewport.scale_factor));
+
+        if let Some(servo) = self.servo.upgrade() {
+            let child_ucm = Rc::new(UserContentManager::new(&servo));
+            let combined_bootstrap_script = format!(
+                "{};\n{};\n{};\n{};\n{};\n{}",
+                build_eme_hook_script(&eme_nonce),
+                build_compat_document_all_script(),
+                build_w3c_standards_compat_script(),
+                dom_bridge::build_dom_bridge_userscript(&bridge_nonce),
+                form_detector::build_form_detector_userscript(&autofill_nonce),
+                form_detector::build_webauthn_hook_script(&webauthn_nonce),
+            );
+            child_ucm.add_script(Rc::new(UserScript::from(combined_bootstrap_script)));
+            if default_muted {
+                let script = Rc::new(UserScript::from(build_mute_script(true)));
+                child_ucm.add_script(script.clone());
+                mute_script = Some(script);
+            }
+            if let Some(ref fp_cfg) = parent_fp_cfg
+                && fp_cfg.level != FingerprintLevel::Level0Off
+                && let Some(ref js) = fp_cfg.script_js
+                && !js.trim().is_empty()
+            {
+                let handle = Rc::new(UserScript::from(js.clone()));
+                child_ucm.add_script(handle.clone());
+                fingerprint_script = Some(handle);
+            }
+            for payload in &parent_userscripts {
+                if payload.source_js.trim().is_empty() {
+                    continue;
+                }
+                let handle = Rc::new(UserScript::from(wrap_userscript_for_ucm(payload)));
+                child_ucm.add_script(handle.clone());
+                userscript_handles.push(handle);
+            }
+            builder = builder.user_content_manager(child_ucm.clone());
+            ucm = Some(child_ucm);
+        }
+
+        let aux_webview = builder.build();
+        aux_webview.notify_theme_change(map_theme(theme));
+        aux_webview.hide();
+
+        if default_muted && mute_script.is_none() {
+            aux_webview.evaluate_javascript(build_mute_script(true), |_| {});
+        }
         let mut dom_bridge = DomBridgeState::new(bridge_nonce);
         dom_bridge.set_network_intercepts(self.shared.network_intercepts.borrow().clone());
         let tab_state = TabWebViewState {
@@ -1986,7 +2105,7 @@ impl WebViewDelegate for EngineWebViewDelegate {
             constellation_ready: true,
             awaiting_nav_start: false,
             pending_navigation: None,
-            pending_popup_parent: Some(parent_tab_id),
+            pending_popup_parent: Some((parent_tab_id, Instant::now())),
             eme_nonce,
             autofill_nonce,
             webauthn_nonce,
@@ -2001,17 +2120,17 @@ impl WebViewDelegate for EngineWebViewDelegate {
                 ..Default::default()
             },
             animating: false,
-            ucm: None,
+            ucm,
             webview: Some(aux_webview.clone()),
             cosmetic_stylesheet: None,
             cosmetic_scripts: Vec::new(),
             applied_cosmetic_css: String::new(),
             applied_cosmetic_scriptlets: Vec::new(),
-            mute_script: None,
-            fingerprint_config: None,
-            fingerprint_script: None,
-            userscript_payloads: Vec::new(),
-            userscript_handles: Vec::new(),
+            mute_script,
+            fingerprint_config: parent_fp_cfg,
+            fingerprint_script,
+            userscript_payloads: parent_userscripts,
+            userscript_handles,
         };
 
         self.shared
@@ -2213,7 +2332,7 @@ impl WebViewDelegate for EngineWebViewDelegate {
                                 self.shared
                                     .pending_webauthn_tabs
                                     .borrow_mut()
-                                    .insert(request.request_id, tab_id);
+                                    .insert(request.request_id, (tab_id, Instant::now()));
                                 self.shared
                                     .emit(EngineToShell::WebAuthnRequested { request });
                             }
@@ -2267,7 +2386,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         .map(PrivacyBrokerClient::connect)
         .transpose()?;
 
-    let (wake_tx, wake_rx) = unbounded::<WakeMsg>();
+    let (wake_tx, wake_rx) = bounded::<WakeMsg>(WAKE_CHANNEL_CAPACITY);
     let wake_pending = Arc::new(AtomicBool::new(false));
     let waker = ServoWaker::new(wake_tx.clone(), wake_pending.clone());
 
@@ -2392,14 +2511,8 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.gfx_precache_shaders = false;
     preferences.perf_thread_boost_enabled = true;
 
-    let servo = ServoBuilder::default()
-        .opts(opts)
-        .preferences(preferences)
-        .event_loop_waker(Box::new(waker.clone()))
-        .build();
-
-    // Enable modern Stylo 0.25 CSS selector & styling features that are already implemented in Stylo
-    // but not yet mapped by Servo 0.9's top-level `Preferences` struct.
+    // Enable modern Stylo 0.25 CSS selector & styling features BEFORE building Servo so all
+    // Stylo worker threads observe consistent preferences from startup.
     stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.contain.enabled", true);
@@ -2408,6 +2521,14 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     stylo_static_prefs::set_pref!("layout.css.overscroll-behavior.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.scroll-behavior.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
+
+    let servo = Rc::new(
+        ServoBuilder::default()
+            .opts(opts)
+            .preferences(preferences)
+            .event_loop_waker(Box::new(waker.clone()))
+            .build(),
+    );
 
     if config.sandbox {
         let sandbox_cfg = browser_ipc::sandbox::SandboxConfig {
@@ -2420,12 +2541,12 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
             .context("failed to apply renderer sandbox")?;
     }
 
-    let privacy_job_tx = if let Some(client) = &privacy_client {
-        let (job_tx, job_rx) = unbounded::<PrivacyEvalJob>();
-        spawn_privacy_workers(client.clone(), job_rx, wake_tx.clone());
-        Some(job_tx)
+    let (privacy_job_tx, privacy_workers) = if let Some(client) = &privacy_client {
+        let (job_tx, job_rx) = bounded::<PrivacyEvalJob>(PRIVACY_JOB_QUEUE_CAPACITY);
+        let handles = spawn_privacy_workers(client.clone(), job_rx, wake_tx.clone());
+        (Some(job_tx), handles)
     } else {
-        None
+        (None, Vec::new())
     };
 
     let shared = Rc::new(SharedEngineState {
@@ -2434,7 +2555,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         in_spin: Cell::new(false),
         rendering_context: rendering_context.clone(),
         privacy_client,
-        privacy_job_tx,
+        privacy_job_tx: RefCell::new(privacy_job_tx),
         tabs: RefCell::new(HashMap::new()),
         webview_to_tab: RefCell::new(HashMap::new()),
         active_tab_id: Cell::new(None),
@@ -2465,6 +2586,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
 
     let webview_delegate: Rc<dyn WebViewDelegate> = Rc::new(EngineWebViewDelegate {
         shared: shared.clone(),
+        servo: Rc::downgrade(&servo),
     });
 
     // Forward incoming `ShellToEngine` IPC commands onto the unified wake channel.
@@ -2493,6 +2615,8 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     let mut running = true;
     let mut needs_spin = false;
     let mut next_tick: Option<Instant> = None;
+    let mut deferred_present_at: Option<Instant> = None;
+    let mut deferred_present_retries: u32 = 0;
 
     while running {
         let now = Instant::now();
@@ -2509,6 +2633,15 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
             None
         };
 
+        let deferred_deadline = if rendering_context.has_deferred_present()
+            && deferred_present_retries < MAX_DEFERRED_PRESENT_RETRIES
+        {
+            Some(*deferred_present_at.get_or_insert_with(|| now + DEFERRED_PRESENT_RETRY_INTERVAL))
+        } else {
+            deferred_present_at = None;
+            None
+        };
+
         let wait_settled_deadline = shared.next_wait_settled_deadline(now);
         let picker_deadline = shared
             .devtools_bridge
@@ -2516,10 +2649,15 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
             .next_hover_pick_delay(now)
             .map(|d| now + d);
 
-        let earliest_deadline = [anim_deadline, wait_settled_deadline, picker_deadline]
-            .into_iter()
-            .flatten()
-            .min();
+        let earliest_deadline = [
+            anim_deadline,
+            deferred_deadline,
+            wait_settled_deadline,
+            picker_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
         let first_msg = if needs_spin
             || wake_pending.load(Ordering::Acquire)
@@ -2564,6 +2702,16 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
             }
         }
 
+        if let Some(retry_at) = deferred_present_at
+            && Instant::now() >= retry_at
+        {
+            deferred_present_at = None;
+            if rendering_context.has_deferred_present() {
+                deferred_present_retries = deferred_present_retries.saturating_add(1);
+                shared.needs_present.set(true);
+            }
+        }
+
         let mut pending_resizes: HashMap<TabId, ViewportSize> = HashMap::new();
         let mut control_msgs = Vec::new();
         let mut privacy_results = Vec::new();
@@ -2599,6 +2747,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         }
 
         for cmd in control_msgs {
+            deferred_present_retries = 0;
             if !handle_control_command(&servo, &webview_delegate, &shared, cmd) {
                 running = false;
                 break;
@@ -2674,6 +2823,10 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
             if let Some(webview) = active_webview {
                 webview.paint();
                 rendering_context.present();
+                if !rendering_context.has_deferred_present() {
+                    deferred_present_at = None;
+                    deferred_present_retries = 0;
+                }
 
                 telemetry_count = telemetry_count.saturating_add(1);
                 if telemetry_count == 1 || telemetry_count.is_multiple_of(30) {
@@ -2712,9 +2865,20 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     shared.pending_wait_settled.borrow_mut().clear();
     shared.pending_webauthn_tabs.borrow_mut().clear();
     shared.pending_loads.borrow_mut().clear();
+    // Explicitly close `privacy_job_tx` before joining workers (Servo still holds `servo_delegate`
+    // which holds an `Rc<SharedEngineState>` until `drop(servo)`).
+    let _ = shared.privacy_job_tx.borrow_mut().take();
     shared.tabs.borrow_mut().clear();
     shared.webview_to_tab.borrow_mut().clear();
+    drop(webview_delegate);
     drop(shared);
+    // Drop `wake_rx` BEFORE joining privacy workers so any worker blocked sending into the
+    // bounded `wake_tx` observes `SendError` immediately and exits cleanly without deadlock.
+    drop(wake_tx);
+    drop(wake_rx);
+    for handle in privacy_workers {
+        let _ = handle.join();
+    }
     drop(servo);
     drop(rendering_context);
     drop(_storage_temp_dir);
@@ -2727,12 +2891,13 @@ fn spawn_privacy_workers(
     client: PrivacyBrokerClient,
     job_rx: Receiver<PrivacyEvalJob>,
     wake_tx: Sender<WakeMsg>,
-) {
+) -> Vec<thread::JoinHandle<()>> {
+    let mut handles = Vec::with_capacity(PRIVACY_WORKER_COUNT);
     for idx in 0..PRIVACY_WORKER_COUNT {
         let worker_rx = job_rx.clone();
         let worker_client = client.clone();
         let worker_wake = wake_tx.clone();
-        let _ = thread::Builder::new()
+        match thread::Builder::new()
             .name(format!("servo-privacy-{idx}"))
             .spawn(move || {
                 while let Ok(job) = worker_rx.recv() {
@@ -2761,8 +2926,12 @@ fn spawn_privacy_workers(
                         break;
                     }
                 }
-            });
+            }) {
+            Ok(handle) => handles.push(handle),
+            Err(err) => warn!(?err, idx, "failed to spawn servo privacy worker thread"),
+        }
     }
+    handles
 }
 
 fn handle_control_command(
@@ -3479,6 +3648,7 @@ fn handle_control_command(
                 .pending_webauthn_tabs
                 .borrow_mut()
                 .remove(&response.request_id)
+                .map(|(tab_id, _)| tab_id)
                 .or_else(|| shared.active_tab_id.get());
             if let Some(tab_id) = target_tab_id {
                 let maybe = shared
@@ -3578,7 +3748,19 @@ fn handle_control_command(
 }
 
 fn wrap_userscript_for_ucm(payload: &UserscriptPayload) -> String {
-    let mut body = payload.source_js.clone();
+    let trimmed_start = payload.source_js.trim_start();
+    let trimmed_end = payload.source_js.trim_end();
+    // `userscript_engine::build_isolated_world_bundle` emits a self-contained closure factory
+    // `(function(__rbHostDispatch, __rbSessionNonce) { ... })` so no dispatcher is ever exposed
+    // on `globalThis`. Until an isolated SpiderMonkey compartment supplies a native host
+    // dispatcher, invoke the factory fail-closed with `(undefined, undefined)`.
+    let mut body = if trimmed_start.starts_with("/* rust-browser isolated userscript world:")
+        && trimmed_end.ends_with("})")
+    {
+        format!("{trimmed_end}(undefined, undefined);")
+    } else {
+        payload.source_js.clone()
+    };
     if payload.run_at.eq_ignore_ascii_case("document-end")
         || payload.run_at.eq_ignore_ascii_case("document-idle")
     {
@@ -3854,6 +4036,7 @@ fn close_tab(shared: &Rc<SharedEngineState>, tab_id: TabId) {
     {
         shared.webview_to_tab.borrow_mut().remove(&wv.id());
     }
+    shared.rendering_context.remove_tab(tab_id);
     shared.cleanup_tab_pending_rpcs(tab_id);
 
     if shared.active_tab_id.get() == Some(tab_id) {
@@ -3960,21 +4143,24 @@ fn set_tab_suspended(
     suspended: bool,
 ) {
     if suspended {
-        let mut tabs = shared.tabs.borrow_mut();
-        let Some(tab) = tabs.get_mut(&tab_id) else {
-            return;
-        };
-        if let Some(wv) = tab.webview.take() {
-            shared.webview_to_tab.borrow_mut().remove(&wv.id());
+        {
+            let mut tabs = shared.tabs.borrow_mut();
+            let Some(tab) = tabs.get_mut(&tab_id) else {
+                return;
+            };
+            if let Some(wv) = tab.webview.take() {
+                shared.webview_to_tab.borrow_mut().remove(&wv.id());
+            }
+            tab.ucm = None;
+            tab.cosmetic_stylesheet = None;
+            tab.cosmetic_scripts.clear();
+            tab.mute_script = None;
+            tab.animating = false;
+            tab.constellation_ready = false;
+            tab.pending_navigation = None;
+            tab.suspended = true;
         }
-        tab.ucm = None;
-        tab.cosmetic_stylesheet = None;
-        tab.cosmetic_scripts.clear();
-        tab.mute_script = None;
-        tab.animating = false;
-        tab.constellation_ready = false;
-        tab.pending_navigation = None;
-        tab.suspended = true;
+        shared.cleanup_tab_pending_rpcs(tab_id);
     } else {
         let wake_info = {
             let tabs = shared.tabs.borrow();
@@ -5277,9 +5463,15 @@ fn build_mute_script(muted: bool) -> String {
 }
 
 fn encode_servo_image_as_png(image: &servo::Image) -> Option<Vec<u8>> {
-    if image.width == 0 || image.height == 0 {
+    if image.width == 0
+        || image.height == 0
+        || image.width > MAX_FAVICON_DIMENSION
+        || image.height > MAX_FAVICON_DIMENSION
+    {
         return None;
     }
+    let pixel_count = (image.width as usize).checked_mul(image.height as usize)?;
+    let rgba_capacity = pixel_count.checked_mul(4)?;
     let data = image.data();
     let rgba_bytes = match image.format {
         PixelFormat::RGBA8 => data.to_vec(),
@@ -5291,21 +5483,21 @@ fn encode_servo_image_as_png(image: &servo::Image) -> Option<Vec<u8>> {
             out
         }
         PixelFormat::RGB8 => {
-            let mut out = Vec::with_capacity((image.width * image.height * 4) as usize);
+            let mut out = Vec::with_capacity(rgba_capacity);
             for chunk in data.as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             out
         }
         PixelFormat::KA8 => {
-            let mut out = Vec::with_capacity((image.width * image.height * 4) as usize);
+            let mut out = Vec::with_capacity(rgba_capacity);
             for chunk in data.as_chunks::<2>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
             out
         }
         PixelFormat::K8 => {
-            let mut out = Vec::with_capacity((image.width * image.height * 4) as usize);
+            let mut out = Vec::with_capacity(rgba_capacity);
             for &l in data {
                 out.extend_from_slice(&[l, l, l, 255]);
             }
@@ -6139,5 +6331,75 @@ mod tests {
             parse_act_result_json(r#"{"ok":false,"error":"missing"}"#),
             (false, Some("missing".to_owned()))
         );
+    }
+
+    #[test]
+    fn privacy_decision_cache_compacts_stale_insertion_order_keys() {
+        let mut cache = PrivacyDecisionCache::new(4);
+        let mut now = Instant::now();
+        for i in 0..32u32 {
+            let key = PrivacyCacheKey {
+                policy_gen: 1,
+                container_id: ContainerId::default_container(),
+                top_level_site: "site.example".to_owned(),
+                scope: format!("host:tracker-{i}.example"),
+                kind: ResourceKind::Script,
+            };
+            cache.insert(key.clone(), CachedPrivacyVerdict::Blocked, 1, now);
+            now += Duration::from_secs(2);
+            // Reading after TTL removes from `entries` and triggers periodic compaction.
+            assert!(cache.get(&key, now).is_none());
+        }
+        assert!(
+            cache.insertion_order.len() <= cache.capacity * 2,
+            "insertion_order should stay bounded, got {}",
+            cache.insertion_order.len()
+        );
+    }
+
+    #[test]
+    fn wrap_userscript_for_ucm_invokes_isolated_world_factory_fail_closed() {
+        let factory_js = "/* rust-browser isolated userscript world: demo-script */\n\
+            (function(__rbHostDispatch, __rbSessionNonce) {\n\
+              'use strict';\n\
+              document.title = 'ran';\n\
+            })\n";
+        let start_payload = UserscriptPayload {
+            script_id: "demo-script".to_owned(),
+            name: "Demo".to_owned(),
+            run_at: "document-start".to_owned(),
+            inject_into: "content".to_owned(),
+            no_frames: false,
+            source_js: factory_js.to_owned(),
+        };
+        let wrapped_start = wrap_userscript_for_ucm(&start_payload);
+        assert!(
+            wrapped_start.ends_with("})(undefined, undefined);"),
+            "expected fail-closed factory invocation, got:\n{wrapped_start}"
+        );
+        assert!(!wrapped_start.contains("__rbPrivateUserscriptDispatch"));
+
+        let end_payload = UserscriptPayload {
+            script_id: "demo-script".to_owned(),
+            name: "Demo".to_owned(),
+            run_at: "document-end".to_owned(),
+            inject_into: "content".to_owned(),
+            no_frames: true,
+            source_js: factory_js.to_owned(),
+        };
+        let wrapped_end = wrap_userscript_for_ucm(&end_payload);
+        assert!(wrapped_end.contains("})(undefined, undefined);"));
+        assert!(wrapped_end.contains("DOMContentLoaded"));
+        assert!(wrapped_end.contains("window.top === window.self"));
+
+        let plain_payload = UserscriptPayload {
+            script_id: "plain".to_owned(),
+            name: "Plain".to_owned(),
+            run_at: "document-start".to_owned(),
+            inject_into: "content".to_owned(),
+            no_frames: false,
+            source_js: "console.log('plain');".to_owned(),
+        };
+        assert_eq!(wrap_userscript_for_ucm(&plain_payload), "console.log('plain');");
     }
 }

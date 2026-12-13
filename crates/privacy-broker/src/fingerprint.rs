@@ -79,11 +79,21 @@ pub const DEFAULT_FP_SCRIPT_PATH_SIGNATURES: &[&str] = &[
 ];
 
 /// Per-broker controllable fingerprint defense engine holding a CSPRNG per-session farbling key.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FingerprintDefense {
     session_secret: [u8; 32],
     fp_hosts: Vec<String>,
     fp_path_signatures: Vec<String>,
+}
+
+impl std::fmt::Debug for FingerprintDefense {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FingerprintDefense")
+            .field("session_secret", &"[REDACTED]")
+            .field("fp_hosts_count", &self.fp_hosts.len())
+            .field("fp_path_signatures_count", &self.fp_path_signatures.len())
+            .finish()
+    }
 }
 
 impl Default for FingerprintDefense {
@@ -278,11 +288,6 @@ impl FingerprintDefense {
             seed_lo,
             seed_hi
         ));
-        js.push_str(
-            "if (globalThis.__rustBrowserFpInstalled === __fpLevel && globalThis.__rustBrowserFpSeed === __fpSeedLo) return;\n\
-             try { Object.defineProperty(globalThis, '__rustBrowserFpInstalled', { value: __fpLevel, configurable: true }); } catch (_) {}\n\
-             try { Object.defineProperty(globalThis, '__rustBrowserFpSeed', { value: __fpSeedLo, configurable: true }); } catch (_) {}\n",
-        );
 
         // Level 1+: Passive Hygiene (GPC + DNT)
         js.push_str(
@@ -343,37 +348,97 @@ impl FingerprintDefense {
              }} catch (_) {{}}\n"
         ));
 
-        // Canvas 2D farbling (Level 2 & 3) vs blanking (Level 4)
+        // Canvas 2D & OffscreenCanvas farbling (Level 2 & 3) vs blanking (Level 4)
         if level < FingerprintLevel::Level4MaxLockdown {
             js.push_str(
                 "try {\n\
-                   if (typeof CanvasRenderingContext2D !== 'undefined') {\n\
-                     const __origGetImageData = CanvasRenderingContext2D.prototype.getImageData;\n\
+                   function __fpPerturbImageData(img) {\n\
+                     const d = img && img.data;\n\
+                     const minLen = __fpLevel >= 3 ? 4 : 64;\n\
+                     if (d && d.length >= minLen) {\n\
+                       const stride = Math.max(4, Math.floor(d.length / 256) * 4);\n\
+                       for (let i = 0; i < d.length; i += stride) {\n\
+                         const v = d[i] + __fpLsbDelta(i);\n\
+                         d[i] = v < 0 ? 0 : (v > 255 ? 255 : v);\n\
+                       }\n\
+                     }\n\
+                     return img;\n\
+                   }\n\
+                   const __origGetImageData = (typeof CanvasRenderingContext2D !== 'undefined' && CanvasRenderingContext2D.prototype.getImageData)\n\
+                     ? CanvasRenderingContext2D.prototype.getImageData : null;\n\
+                   if (__origGetImageData) {\n\
                      CanvasRenderingContext2D.prototype.getImageData = function(sx, sy, sw, sh, settings) {\n\
                        const img = __origGetImageData.call(this, sx, sy, sw, sh, settings);\n\
-                       const d = img && img.data;\n\
-                       const __minLen = __fpLevel >= 3 ? 4 : 64;\n\
-                       if (d && d.length >= __minLen) {\n\
-                         const stride = Math.max(4, Math.floor(d.length / 256) * 4);\n\
-                         for (let i = 0; i < d.length; i += stride) {\n\
-                           const v = d[i] + __fpLsbDelta(i);\n\
-                           d[i] = v < 0 ? 0 : (v > 255 ? 255 : v);\n\
-                         }\n\
-                       }\n\
-                       return img;\n\
+                       return __fpPerturbImageData(img);\n\
                      };\n\
                    }\n\
+                   function __fpClonePerturbedCanvas(src) {\n\
+                     const w = src.width | 0;\n\
+                     const h = src.height | 0;\n\
+                     const minPixels = __fpLevel >= 3 ? 1 : 16;\n\
+                     if (w <= 0 || h <= 0 || w * h < minPixels || !__origGetImageData) return null;\n\
+                     if (typeof document === 'undefined' || !document.createElement) return null;\n\
+                     const clone = document.createElement('canvas');\n\
+                     clone.width = w;\n\
+                     clone.height = h;\n\
+                     const cctx = clone.getContext && clone.getContext('2d');\n\
+                     if (!cctx) return null;\n\
+                     cctx.drawImage(src, 0, 0);\n\
+                     const img = __origGetImageData.call(cctx, 0, 0, w, h);\n\
+                     __fpPerturbImageData(img);\n\
+                     cctx.putImageData(img, 0, 0);\n\
+                     return clone;\n\
+                   }\n\
                    if (typeof HTMLCanvasElement !== 'undefined') {\n\
-                     const __origToDataURL = HTMLCanvasElement.prototype.toDataURL;\n\
-                     HTMLCanvasElement.prototype.toDataURL = function(...args) {\n\
+                     if (typeof HTMLCanvasElement.prototype.toDataURL === 'function') {\n\
+                       const __origToDataURL = HTMLCanvasElement.prototype.toDataURL;\n\
+                       HTMLCanvasElement.prototype.toDataURL = function(...args) {\n\
+                         try {\n\
+                           const clone = __fpClonePerturbedCanvas(this);\n\
+                           if (clone) return __origToDataURL.apply(clone, args);\n\
+                         } catch (_) {}\n\
+                         return __origToDataURL.apply(this, args);\n\
+                       };\n\
+                     }\n\
+                     if (typeof HTMLCanvasElement.prototype.toBlob === 'function') {\n\
+                       const __origToBlob = HTMLCanvasElement.prototype.toBlob;\n\
+                       HTMLCanvasElement.prototype.toBlob = function(...args) {\n\
+                         try {\n\
+                           const clone = __fpClonePerturbedCanvas(this);\n\
+                           if (clone) return __origToBlob.apply(clone, args);\n\
+                         } catch (_) {}\n\
+                         return __origToBlob.apply(this, args);\n\
+                       };\n\
+                     }\n\
+                   }\n\
+                   const __origOffGetImageData = (typeof OffscreenCanvasRenderingContext2D !== 'undefined' && OffscreenCanvasRenderingContext2D.prototype.getImageData)\n\
+                     ? OffscreenCanvasRenderingContext2D.prototype.getImageData : null;\n\
+                   if (__origOffGetImageData) {\n\
+                     OffscreenCanvasRenderingContext2D.prototype.getImageData = function(sx, sy, sw, sh, settings) {\n\
+                       const img = __origOffGetImageData.call(this, sx, sy, sw, sh, settings);\n\
+                       return __fpPerturbImageData(img);\n\
+                     };\n\
+                   }\n\
+                   if (typeof OffscreenCanvas !== 'undefined' && typeof OffscreenCanvas.prototype.convertToBlob === 'function') {\n\
+                     const __origConvertToBlob = OffscreenCanvas.prototype.convertToBlob;\n\
+                     OffscreenCanvas.prototype.convertToBlob = function(...args) {\n\
                        try {\n\
-                         const ctx = this.getContext && this.getContext('2d');\n\
-                         if (ctx && this.width > 0 && this.height > 0) {\n\
-                           const px = ctx.getImageData(0, 0, 1, 1);\n\
-                           ctx.putImageData(px, 0, 0);\n\
+                         const w = this.width | 0;\n\
+                         const h = this.height | 0;\n\
+                         const minPixels = __fpLevel >= 3 ? 1 : 16;\n\
+                         if (w > 0 && h > 0 && w * h >= minPixels) {\n\
+                           const clone = new OffscreenCanvas(w, h);\n\
+                           const cctx = clone.getContext && clone.getContext('2d');\n\
+                           if (cctx && __origOffGetImageData) {\n\
+                             cctx.drawImage(this, 0, 0);\n\
+                             const img = __origOffGetImageData.call(cctx, 0, 0, w, h);\n\
+                             __fpPerturbImageData(img);\n\
+                             cctx.putImageData(img, 0, 0);\n\
+                             return __origConvertToBlob.apply(clone, args);\n\
+                           }\n\
                          }\n\
                        } catch (_) {}\n\
-                       return __origToDataURL.apply(this, args);\n\
+                       return __origConvertToBlob.apply(this, args);\n\
                      };\n\
                    }\n\
                  } catch (_) {}\n",
@@ -382,16 +447,17 @@ impl FingerprintDefense {
             // AudioBuffer.getChannelData & AnalyserNode deterministic noise
             js.push_str(
                 "try {\n\
+                   const __fpFarbledAudio = typeof WeakSet !== 'undefined' ? new WeakSet() : null;\n\
                    if (typeof AudioBuffer !== 'undefined' && AudioBuffer.prototype.getChannelData) {\n\
                      const __origGetChannelData = AudioBuffer.prototype.getChannelData;\n\
                      AudioBuffer.prototype.getChannelData = function(ch) {\n\
                        const buf = __origGetChannelData.call(this, ch);\n\
-                       if (buf && buf.length > 0 && !buf.__rustFpFarbled) {\n\
+                       if (buf && buf.length > 0 && (!__fpFarbledAudio || !__fpFarbledAudio.has(buf))) {\n\
                          const step = Math.max(1, Math.floor(buf.length / 128));\n\
                          for (let i = 0; i < buf.length; i += step) {\n\
                            buf[i] = buf[i] + (__fpLsbDelta(i + ch * 31) * 1e-6);\n\
                          }\n\
-                         try { Object.defineProperty(buf, '__rustFpFarbled', { value: true }); } catch (_) {}\n\
+                         if (__fpFarbledAudio) { try { __fpFarbledAudio.add(buf); } catch (_) {} }\n\
                        }\n\
                        return buf;\n\
                      };\n\
@@ -506,6 +572,12 @@ impl FingerprintDefense {
         js.push_str(
             "try {\n\
                const __BLANK_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';\n\
+               const __makeBlankPngBlob = function() {\n\
+                 const raw = atob(__BLANK_PNG.split(',')[1]);\n\
+                 const bytes = new Uint8Array(raw.length);\n\
+                 for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);\n\
+                 return new Blob([bytes], { type: 'image/png' });\n\
+               };\n\
                if (typeof HTMLCanvasElement !== 'undefined') {\n\
                  const __origGetCtx = HTMLCanvasElement.prototype.getContext;\n\
                  HTMLCanvasElement.prototype.getContext = function(type, attrs) {\n\
@@ -516,6 +588,9 @@ impl FingerprintDefense {
                    return __origGetCtx.call(this, type, attrs);\n\
                  };\n\
                  HTMLCanvasElement.prototype.toDataURL = function() { return __BLANK_PNG; };\n\
+                 HTMLCanvasElement.prototype.toBlob = function(cb) {\n\
+                   if (typeof cb === 'function') { try { cb(__makeBlankPngBlob()); } catch (_) {} }\n\
+                 };\n\
                }\n\
                if (typeof CanvasRenderingContext2D !== 'undefined') {\n\
                  const __origGetImg = CanvasRenderingContext2D.prototype.getImageData;\n\
@@ -523,6 +598,19 @@ impl FingerprintDefense {
                    const img = __origGetImg.call(this, sx, sy, sw, sh, settings);\n\
                    if (img && img.data) img.data.fill(0);\n\
                    return img;\n\
+                 };\n\
+               }\n\
+               if (typeof OffscreenCanvasRenderingContext2D !== 'undefined' && OffscreenCanvasRenderingContext2D.prototype.getImageData) {\n\
+                 const __origOffGetImg = OffscreenCanvasRenderingContext2D.prototype.getImageData;\n\
+                 OffscreenCanvasRenderingContext2D.prototype.getImageData = function(sx, sy, sw, sh, settings) {\n\
+                   const img = __origOffGetImg.call(this, sx, sy, sw, sh, settings);\n\
+                   if (img && img.data) img.data.fill(0);\n\
+                   return img;\n\
+                 };\n\
+               }\n\
+               if (typeof OffscreenCanvas !== 'undefined') {\n\
+                 OffscreenCanvas.prototype.convertToBlob = function() {\n\
+                   return Promise.resolve(__makeBlankPngBlob());\n\
                  };\n\
                }\n\
                if (typeof navigator !== 'undefined') {\n\

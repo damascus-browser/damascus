@@ -53,7 +53,9 @@ impl ForgePanelState {
             let opened = PluginStore::open(&self.plugins_dir, self.safe_mode)?;
             self.store = Some(opened);
         }
-        Ok(self.store.as_mut().expect("store initialized"))
+        self.store
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("plugin store uninitialized"))
     }
 
     /// Opens or closes the Forge overlay from trusted chrome (`Cmd+Shift+P -> Forge Plugin`).

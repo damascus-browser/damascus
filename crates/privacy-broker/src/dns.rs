@@ -21,7 +21,7 @@ use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::rdata::CNAME;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use rusqlite::{Connection, params};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::policy::normalize_host;
 
@@ -121,37 +121,47 @@ impl DnsLookup for HickoryDnsLookup {
             let mut min_ttl: Option<u32> = None;
 
             // 1. Explicit CNAME query
-            if let Ok(lookup) = self.resolver.lookup(&fqdn, RecordType::CNAME).await {
-                for record in lookup.answers() {
-                    min_ttl = Some(min_ttl.map_or(record.ttl, |t| t.min(record.ttl)));
-                    if let RData::CNAME(CNAME(target)) = &record.data {
-                        let cname = normalize_host(&target.to_utf8());
-                        if !cname.is_empty() && !cnames.contains(&cname) {
-                            cnames.push(cname);
-                        }
-                    }
-                }
-            }
-
-            // 2. Dual-stack A/AAAA lookup (also inspecting any inline CNAME records)
-            if let Ok(ip_lookup) = self.resolver.lookup_ip(&fqdn).await {
-                for record in ip_lookup.as_lookup().answers() {
-                    min_ttl = Some(min_ttl.map_or(record.ttl, |t| t.min(record.ttl)));
-                    match &record.data {
-                        RData::CNAME(CNAME(target)) => {
+            match self.resolver.lookup(&fqdn, RecordType::CNAME).await {
+                Ok(lookup) => {
+                    for record in lookup.answers() {
+                        min_ttl = Some(min_ttl.map_or(record.ttl, |t| t.min(record.ttl)));
+                        if let RData::CNAME(CNAME(target)) = &record.data {
                             let cname = normalize_host(&target.to_utf8());
                             if !cname.is_empty() && !cnames.contains(&cname) {
                                 cnames.push(cname);
                             }
                         }
-                        other => {
-                            if let Some(ip) = other.ip_addr()
-                                && !ips.contains(&ip)
-                            {
-                                ips.push(ip);
+                    }
+                }
+                Err(err) => {
+                    debug!(host = %normalized, ?err, "HickoryDnsLookup CNAME query failed");
+                }
+            }
+
+            // 2. Dual-stack A/AAAA lookup (also inspecting any inline CNAME records)
+            match self.resolver.lookup_ip(&fqdn).await {
+                Ok(ip_lookup) => {
+                    for record in ip_lookup.as_lookup().answers() {
+                        min_ttl = Some(min_ttl.map_or(record.ttl, |t| t.min(record.ttl)));
+                        match &record.data {
+                            RData::CNAME(CNAME(target)) => {
+                                let cname = normalize_host(&target.to_utf8());
+                                if !cname.is_empty() && !cnames.contains(&cname) {
+                                    cnames.push(cname);
+                                }
+                            }
+                            other => {
+                                if let Some(ip) = other.ip_addr()
+                                    && !ips.contains(&ip)
+                                {
+                                    ips.push(ip);
+                                }
                             }
                         }
                     }
+                }
+                Err(err) => {
+                    debug!(host = %normalized, ?err, "HickoryDnsLookup A/AAAA query failed");
                 }
             }
 
@@ -269,14 +279,33 @@ impl std::fmt::Debug for DnsCacheStore {
 }
 
 impl DnsCacheStore {
-    /// Opens or creates the SQLite DNS cache at `path`, enabling WAL mode.
+    /// Opens or creates the SQLite DNS cache at `path`, enabling WAL mode and enforcing
+    /// owner-only (`0600`) file permissions on Unix platforms.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
+            let created_parent = !parent.exists();
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("failed to create DNS cache directory '{}'", parent.display())
             })?;
+            #[cfg(unix)]
+            if created_parent {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        // Pre-create the SQLite database file with mode 0600 on Unix to eliminate any TOCTOU
+        // window where the file briefly inherits a permissive umask (e.g. 0644).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path);
         }
 
         let conn = Connection::open(path)
@@ -296,6 +325,9 @@ impl DnsCacheStore {
              CREATE INDEX IF NOT EXISTS idx_dns_cache_expires ON dns_cache(expires_at_epoch_s);",
         )
         .context("failed to initialize dns_cache schema")?;
+
+        #[cfg(unix)]
+        enforce_owner_only_sqlite_perms(path);
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -857,6 +889,22 @@ fn now_epoch_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+#[cfg(unix)]
+fn enforce_owner_only_sqlite_perms(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode_600 = std::fs::Permissions::from_mode(0o600);
+    let _ = std::fs::set_permissions(path, mode_600.clone());
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar);
+        if sidecar_path.exists() {
+            let _ = std::fs::set_permissions(&sidecar_path, mode_600.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1029,5 +1077,36 @@ mod tests {
         let fresh = uncloaker.resolve_chain("fresh.example").await;
         assert!(fresh.from_cache);
         assert_eq!(fresh.ips, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_cache_store_enforces_0600_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDirGuard::new("dns-cache-perms");
+        let nested = dir.0.join("private_dir");
+        let db_path = nested.join("dns_cache.sqlite3");
+
+        let _store = DnsCacheStore::open(&db_path).expect("open store");
+        let dir_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "newly created parent dir must be 0700");
+
+        let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600, "dns_cache.sqlite3 must be 0600");
+
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = PathBuf::from(sidecar);
+            if sidecar_path.exists() {
+                let mode = std::fs::metadata(&sidecar_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "SQLite sidecar {suffix} must be 0600");
+            }
+        }
     }
 }

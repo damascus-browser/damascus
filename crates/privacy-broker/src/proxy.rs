@@ -16,14 +16,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser_core::{ContainerId, ResourceKind, TabId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -41,6 +39,11 @@ use crate::sinkhole::SinkholeVerdict;
 use crate::{EvaluateRequest, PrivacyBroker, PrivacyDecision};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BUFFERED_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+const MAX_TRAILER_BYTES: usize = 16 * 1024;
+const CLOUD_METADATA_BLOCK_MARKER: &str = "blocked upstream connection to cloud metadata IP";
+const REQUEST_BODY_TOO_LARGE_MARKER: &str = "exceeds maximum buffered body limit";
 const CONNECT_TUNNEL_BUF_BYTES: usize = 64 * 1024;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
@@ -391,7 +394,7 @@ fn request_allows_hot_cache(method: &str, headers: &[(String, String)]) -> bool 
     }
     for (k, v) in headers {
         let lower = k.to_ascii_lowercase();
-        if matches!(lower.as_str(), "authorization" | "range") {
+        if matches!(lower.as_str(), "authorization" | "cookie" | "range") {
             return false;
         }
         if lower == "pragma" && v.to_ascii_lowercase().contains("no-cache") {
@@ -426,7 +429,7 @@ fn compute_response_cache_ttl(
         }
         if lower == "vary" {
             for token in v.split(',').map(|s| s.trim().to_ascii_lowercase()) {
-                if token == "*" || token == "cookie" || token == "authorization" {
+                if !token.is_empty() && token != "accept-encoding" {
                     return None;
                 }
             }
@@ -782,22 +785,25 @@ async fn handle_client(
             Ok(Some(r)) => r,
             Ok(None) => return Ok(()),
             Err(err) => {
-                let _ = client
-                    .write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
+                let status = if err.to_string().contains(REQUEST_BODY_TOO_LARGE_MARKER) {
+                    b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .as_slice()
+                } else {
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .as_slice()
+                };
+                let _ = client.write_all(status).await;
                 let _ = client.shutdown().await;
                 return Err(err);
             }
         };
 
         // Dedicated container ports enforce their bound ContainerId (cannot be spoofed by headers).
-        // Shared/default port honors an internal `Proxy-Authorization: Basic <base64(container_id)>`
-        // tag (stripped before upstream forwarding).
+        // Shared/default port ALWAYS binds to the default container — never honor unauthenticated
+        // `Proxy-Authorization` headers for container switching (`Proxy-Authorization` is still
+        // stripped before forwarding upstream).
         let container_id = bound_container
             .clone()
-            .or_else(|| parse_container_from_proxy_auth(&req.headers))
             .unwrap_or_else(ContainerId::default_container);
 
         if req.method.eq_ignore_ascii_case("CONNECT") {
@@ -843,22 +849,6 @@ fn client_requests_keep_alive(headers: &[(String, String)]) -> bool {
         }
     }
     false
-}
-
-fn parse_container_from_proxy_auth(headers: &[(String, String)]) -> Option<ContainerId> {
-    let auth = header_value(headers, "proxy-authorization")?;
-    let token = auth
-        .trim()
-        .strip_prefix("Basic ")
-        .or_else(|| auth.trim().strip_prefix("basic "))?
-        .trim();
-    let decoded_bytes = BASE64_STANDARD.decode(token).ok()?;
-    let decoded = std::str::from_utf8(&decoded_bytes).ok()?;
-    let raw_id = decoded.split(':').next().unwrap_or("").trim();
-    if raw_id.is_empty() {
-        return None;
-    }
-    Some(ContainerId::new(raw_id))
 }
 
 async fn handle_connect(
@@ -945,11 +935,7 @@ async fn handle_connect(
         Ok(s) => s,
         Err(err) => {
             warn!(%host, port, ?err, "CONNECT upstream connection failed");
-            let msg = format!("502 Bad Gateway: {err}");
-            let resp = format!(
-                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
-                msg.len()
-            );
+            let resp = format_upstream_connect_error(&err);
             client.write_all(resp.as_bytes()).await?;
             return Ok(());
         }
@@ -1277,7 +1263,7 @@ async fn handle_plain_http(
         from_pool = true;
     }
 
-    let (mut upstream, status_code, http_version, reason, mut resp_headers, leftover) = loop {
+    let (mut upstream, status_code, http_version, reason, mut resp_headers, mut leftover) = loop {
         let mut conn = match upstream.take() {
             Some(s) => s,
             None => {
@@ -1287,11 +1273,7 @@ async fn handle_plain_http(
                 {
                     Ok(s) => s,
                     Err(err) => {
-                        let msg = format!("502 Bad Gateway: {err}");
-                        let resp = format!(
-                            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
-                            msg.len()
-                        );
+                        let resp = format_upstream_connect_error(&err);
                         client.write_all(resp.as_bytes()).await?;
                         return Ok(false);
                     }
@@ -1406,103 +1388,148 @@ async fn handle_plain_http(
         parse_content_length_headers(&resp_headers);
     let has_conflicting_framing = (has_resp_te && has_resp_cl) || has_conflicting_resp_cl;
 
-    if has_body && preset.html_filtering && is_html && is_uncompressed {
-        let (mut resp_body, cleanly_framed) =
-            read_full_http_body(&mut upstream, &resp_headers, leftover).await?;
-        if upstream_keep_alive && cleanly_framed && !has_conflicting_framing {
-            state
-                .pool
-                .put(&container_id, &target_host, target_port, upstream);
-        }
-
-        if !resp_body.is_empty() {
-            let (filtered, _stripped) = {
-                let guard = state
-                    .broker
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.filter_html_for_context(
-                    &effective_url,
-                    &site_host,
-                    &container_id,
-                    &resp_body,
-                    &[],
-                )
-            };
-            resp_body = filtered;
-        }
-
-        let html_client_ka = client_wants_keep_alive && !has_conflicting_framing;
-        let html_conn_hdr = if html_client_ka { "keep-alive" } else { "close" };
-        if let Some(key) = hot_cache_key
-            && !has_conflicting_framing
-            && cleanly_framed
-            && resp_body.len() <= HOT_CACHE_MAX_ENTRY_BYTES
-            && let Some(ttl) = compute_response_cache_ttl(status_code, &resp_headers)
+    let mut exceeded_buffer_cap = false;
+    if has_body
+        && preset.html_filtering
+        && is_html
+        && is_uncompressed
+        && content_len.is_none_or(|n| n <= MAX_BUFFERED_BODY_BYTES)
+    {
+        match read_full_http_body_bounded(
+            &mut upstream,
+            &resp_headers,
+            leftover,
+            MAX_BUFFERED_BODY_BYTES,
+        )
+        .await?
         {
-            let cached = build_cached_response_entry(
-                status_code,
-                &reason,
-                &resp_headers,
-                resp_body.clone(),
-                ttl,
-            );
-            state.hot_cache.insert(key, cached);
-        }
-        let mut client_head = format!("HTTP/1.1 {status_code} {reason}\r\n");
-        for (k, v) in resp_headers {
-            let lower = k.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "content-length" | "transfer-encoding" | "connection"
-            ) {
-                continue;
-            }
-            client_head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        client_head.push_str(&format!(
-            "Content-Length: {}\r\nConnection: {html_conn_hdr}\r\n\r\n",
-            resp_body.len()
-        ));
+            ReadBodyOutcome::Complete {
+                body: mut resp_body,
+                cleanly_framed,
+            } => {
+                if upstream_keep_alive && cleanly_framed && !has_conflicting_framing {
+                    state
+                        .pool
+                        .put(&container_id, &target_host, target_port, upstream);
+                }
 
-        if resp_body.is_empty() {
-            client.write_all(client_head.as_bytes()).await?;
-        } else if resp_body.len() <= 64 * 1024 {
-            let mut packet = client_head.into_bytes();
-            packet.extend_from_slice(&resp_body);
-            client.write_all(&packet).await?;
-        } else {
-            client.write_all(client_head.as_bytes()).await?;
-            client.write_all(&resp_body).await?;
+                if !resp_body.is_empty() {
+                    let (filtered, _stripped) = {
+                        let guard = state
+                            .broker
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.filter_html_for_context(
+                            &effective_url,
+                            &site_host,
+                            &container_id,
+                            &resp_body,
+                            &[],
+                        )
+                    };
+                    resp_body = filtered;
+                }
+
+                let html_client_ka = client_wants_keep_alive && !has_conflicting_framing;
+                let html_conn_hdr = if html_client_ka { "keep-alive" } else { "close" };
+                if let Some(key) = hot_cache_key
+                    && !has_conflicting_framing
+                    && cleanly_framed
+                    && resp_body.len() <= HOT_CACHE_MAX_ENTRY_BYTES
+                    && let Some(ttl) = compute_response_cache_ttl(status_code, &resp_headers)
+                {
+                    let cached = build_cached_response_entry(
+                        status_code,
+                        &reason,
+                        &resp_headers,
+                        resp_body.clone(),
+                        ttl,
+                    );
+                    state.hot_cache.insert(key, cached);
+                }
+                let mut client_head = format!("HTTP/1.1 {status_code} {reason}\r\n");
+                for (k, v) in resp_headers {
+                    let lower = k.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "content-length" | "transfer-encoding" | "connection"
+                    ) {
+                        continue;
+                    }
+                    client_head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                client_head.push_str(&format!(
+                    "Content-Length: {}\r\nConnection: {html_conn_hdr}\r\n\r\n",
+                    resp_body.len()
+                ));
+
+                if resp_body.is_empty() {
+                    client.write_all(client_head.as_bytes()).await?;
+                } else if resp_body.len() <= 64 * 1024 {
+                    let mut packet = client_head.into_bytes();
+                    packet.extend_from_slice(&resp_body);
+                    client.write_all(&packet).await?;
+                } else {
+                    client.write_all(client_head.as_bytes()).await?;
+                    client.write_all(&resp_body).await?;
+                }
+                return Ok(html_client_ka);
+            }
+            ReadBodyOutcome::ExceededLimit(raw_prefix) => {
+                // Body exceeded MAX_BUFFERED_BODY_BYTES; stream directly to the client in O(1) RAM.
+                leftover = raw_prefix;
+                exceeded_buffer_cap = true;
+            }
         }
-        return Ok(html_client_ka);
     }
 
     // Buffer & cache small RFC-fresh non-HTML responses (CSS/JS/SVG/fonts/etc.) in container-isolated RAM.
-    if let Some(key) = hot_cache_key
+    if !exceeded_buffer_cap
+        && let Some(key) = hot_cache_key
         && !has_conflicting_framing
         && !is_chunked
         && (!has_body || content_len.is_some_and(|n| n <= HOT_CACHE_MAX_ENTRY_BYTES))
         && let Some(ttl) = compute_response_cache_ttl(status_code, &resp_headers)
     {
-        let (body, cleanly_framed) = if has_body {
-            read_full_http_body(&mut upstream, &resp_headers, leftover).await?
+        let body_outcome = if has_body {
+            read_full_http_body_bounded(
+                &mut upstream,
+                &resp_headers,
+                leftover,
+                HOT_CACHE_MAX_ENTRY_BYTES,
+            )
+            .await?
         } else {
-            (Vec::new(), leftover.is_empty())
+            let cleanly_framed = leftover.is_empty();
+            ReadBodyOutcome::Complete {
+                body: Vec::new(),
+                cleanly_framed,
+            }
         };
-        if upstream_keep_alive && cleanly_framed {
-            state
-                .pool
-                .put(&container_id, &target_host, target_port, upstream);
+        match body_outcome {
+            ReadBodyOutcome::Complete {
+                body,
+                cleanly_framed,
+            } => {
+                if upstream_keep_alive && cleanly_framed {
+                    state
+                        .pool
+                        .put(&container_id, &target_host, target_port, upstream);
+                }
+                let cached =
+                    build_cached_response_entry(status_code, &reason, &resp_headers, body, ttl);
+                if cleanly_framed {
+                    state.hot_cache.insert(key, cached.clone());
+                }
+                let client_ka = client_wants_keep_alive && cleanly_framed;
+                let conn_hdr = if client_ka { "keep-alive" } else { "close" };
+                write_cached_http_response(client, &cached, is_head, conn_hdr).await?;
+                return Ok(client_ka);
+            }
+            ReadBodyOutcome::ExceededLimit(raw_prefix) => {
+                leftover = raw_prefix;
+            }
         }
-        let cached = build_cached_response_entry(status_code, &reason, &resp_headers, body, ttl);
-        if cleanly_framed {
-            state.hot_cache.insert(key, cached.clone());
-        }
-        let client_ka = client_wants_keep_alive && cleanly_framed;
-        let conn_hdr = if client_ka { "keep-alive" } else { "close" };
-        write_cached_http_response(client, &cached, is_head, conn_hdr).await?;
-        return Ok(client_ka);
     }
 
     // Stream non-HTML / unfiltered response directly without buffering entire body in RAM
@@ -1572,6 +1599,50 @@ fn response_allows_keep_alive(http_version: u8, headers: &[(String, String)]) ->
     }
 }
 
+fn format_upstream_connect_error(err: &anyhow::Error) -> String {
+    let err_str = err.to_string();
+    if err_str.contains(CLOUD_METADATA_BLOCK_MARKER) {
+        let msg = format!("403 Forbidden: {err_str}");
+        format!(
+            "HTTP/1.1 403 Forbidden\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             X-Privacy-Broker: blocked\r\n\
+             X-Privacy-Block-Source: cloud-metadata-guard\r\n\r\n{msg}",
+            msg.len()
+        )
+    } else {
+        let msg = format!("502 Bad Gateway: {err_str}");
+        format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+            msg.len()
+        )
+    }
+}
+
+/// Returns `true` when `ip` targets a cloud instance metadata endpoint (AWS/GCP/Azure/DigitalOcean
+/// `169.254.0.0/16` link-local range including `169.254.169.254` & `169.254.170.2`, Alibaba Cloud
+/// `100.100.100.200`, AWS IPv6 IMDS `fd00:ec2::254`, or their IPv4-mapped/compatible IPv6 forms).
+/// Loopback (`127.0.0.1` / `::1`) remains permitted for local development and test fixtures.
+#[must_use]
+pub fn is_blocked_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_cloud_metadata_ip(IpAddr::V4(mapped));
+            }
+            if let Some(compat) = v6.to_ipv4()
+                && !v6.is_loopback()
+                && !v6.is_unspecified()
+            {
+                return is_blocked_cloud_metadata_ip(IpAddr::V4(compat));
+            }
+            v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+    }
+}
+
 async fn connect_upstream(
     host: &str,
     port: u16,
@@ -1583,12 +1654,27 @@ async fn connect_upstream(
     if ips.is_empty() {
         if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
             ips.push(ip);
-        } else if let Ok(resolved) = tokio::net::lookup_host((host, port)).await {
+        } else {
+            let resolved = tokio::net::lookup_host((host, port))
+                .await
+                .with_context(|| format!("failed to resolve upstream host {host}:{port}"))?;
             for addr in resolved {
                 if !ips.contains(&addr.ip()) {
                     ips.push(addr.ip());
                 }
             }
+        }
+    }
+
+    if ips.is_empty() {
+        bail!("failed to resolve upstream host {host}:{port}");
+    }
+
+    // Network-layer SSRF guard: reject before dialing if any candidate IP targets a cloud metadata
+    // endpoint (including DNS-rebinding multi-record answers and IPv4-mapped IPv6 addresses).
+    for &ip in &ips {
+        if is_blocked_cloud_metadata_ip(ip) {
+            bail!("{CLOUD_METADATA_BLOCK_MARKER} {ip} for host '{host}'");
         }
     }
 
@@ -1605,27 +1691,13 @@ async fn connect_upstream(
         return Ok(stream);
     }
 
-    if !ips.is_empty() {
-        let preferred = state.affinity.get(container_id, host);
-        let ordered_addrs = interleave_socket_addrs(&ips, port, preferred);
-        let (stream, winning_addr) =
-            connect_happy_eyeballs(&ordered_addrs, UPSTREAM_CONNECT_TIMEOUT).await?;
-        state
-            .affinity
-            .record(container_id, host, IpFamily::from_ip(winning_addr.ip()));
-        return Ok(stream);
-    }
-
-    let stream = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out connecting upstream {host}:{port}"))?
-        .with_context(|| format!("failed to connect upstream {host}:{port}"))?;
-    let _ = stream.set_nodelay(true);
-    if let Ok(peer) = stream.peer_addr() {
-        state
-            .affinity
-            .record(container_id, host, IpFamily::from_ip(peer.ip()));
-    }
+    let preferred = state.affinity.get(container_id, host);
+    let ordered_addrs = interleave_socket_addrs(&ips, port, preferred);
+    let (stream, winning_addr) =
+        connect_happy_eyeballs(&ordered_addrs, UPSTREAM_CONNECT_TIMEOUT).await?;
+    state
+        .affinity
+        .record(container_id, host, IpFamily::from_ip(winning_addr.ip()));
     Ok(stream)
 }
 
@@ -1893,6 +1965,11 @@ async fn read_http_request(
         let decoded = read_chunked_request_body(stream, buf).await?;
         (decoded, true)
     } else if let Some(&content_len) = cl_values.first() {
+        if content_len > MAX_BUFFERED_BODY_BYTES {
+            bail!(
+                "HTTP request Content-Length {content_len} {REQUEST_BODY_TOO_LARGE_MARKER} ({MAX_BUFFERED_BODY_BYTES} bytes)"
+            );
+        }
         while buf.len() < content_len {
             let mut chunk = vec![0u8; (content_len - buf.len()).min(8192)];
             let n = stream.read(&mut chunk).await?;
@@ -1923,10 +2000,19 @@ async fn read_chunked_request_body(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>> {
+    // Allow modest framing overhead on top of MAX_BUFFERED_BODY_BYTES for chunk headers & trailers.
+    let max_wire_bytes = MAX_BUFFERED_BODY_BYTES.saturating_add(256 * 1024);
     loop {
-        if let Some((decoded, consumed)) = try_decode_chunked_with_len(buf)? {
+        if let Some((decoded, consumed)) =
+            try_decode_chunked_with_len_capped(buf, MAX_BUFFERED_BODY_BYTES)?
+        {
             buf.drain(..consumed);
             return Ok(decoded);
+        }
+        if buf.len() > max_wire_bytes {
+            bail!(
+                "chunked HTTP request body {REQUEST_BODY_TOO_LARGE_MARKER} ({MAX_BUFFERED_BODY_BYTES} bytes)"
+            );
         }
         let mut tmp = [0u8; 4096];
         let n = stream.read(&mut tmp).await?;
@@ -2013,18 +2099,41 @@ fn parse_content_length_headers(headers: &[(String, String)]) -> (Option<usize>,
     }
 }
 
-async fn read_full_http_body(
+enum ReadBodyOutcome {
+    Complete {
+        body: Vec<u8>,
+        cleanly_framed: bool,
+    },
+    ExceededLimit(Vec<u8>),
+}
+
+async fn read_full_http_body_bounded(
     stream: &mut TcpStream,
     headers: &[(String, String)],
     mut raw_body: Vec<u8>,
-) -> Result<(Vec<u8>, bool)> {
+    max_bytes: usize,
+) -> Result<ReadBodyOutcome> {
     let is_chunked = header_value(headers, "transfer-encoding")
         .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"));
 
     if is_chunked {
+        let max_wire_bytes = max_bytes.saturating_add(256 * 1024);
         loop {
-            if let Some(decoded) = try_decode_chunked(&raw_body) {
-                return Ok((decoded, true));
+            match try_decode_chunked_with_len_capped(&raw_body, max_bytes) {
+                Ok(Some((decoded, _))) => {
+                    return Ok(ReadBodyOutcome::Complete {
+                        body: decoded,
+                        cleanly_framed: true,
+                    });
+                }
+                Ok(None) => {}
+                Err(err) if err.to_string().contains(REQUEST_BODY_TOO_LARGE_MARKER) => {
+                    return Ok(ReadBodyOutcome::ExceededLimit(raw_body));
+                }
+                Err(err) => return Err(err),
+            }
+            if raw_body.len() > max_wire_bytes {
+                return Ok(ReadBodyOutcome::ExceededLimit(raw_body));
             }
             let mut chunk = [0u8; 4096];
             let n = stream.read(&mut chunk).await?;
@@ -2033,14 +2142,26 @@ async fn read_full_http_body(
             }
             raw_body.extend_from_slice(&chunk[..n]);
         }
-        let decoded = try_decode_chunked(&raw_body);
-        let ok = decoded.is_some();
-        return Ok((decoded.unwrap_or(raw_body), ok));
-    }
-
-    if let Some(content_len) = header_value(headers, "content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok())
+        match try_decode_chunked_with_len_capped(&raw_body, max_bytes) {
+            Ok(Some((decoded, _))) => Ok(ReadBodyOutcome::Complete {
+                body: decoded,
+                cleanly_framed: true,
+            }),
+            Ok(None) => Ok(ReadBodyOutcome::Complete {
+                body: raw_body,
+                cleanly_framed: false,
+            }),
+            Err(err) if err.to_string().contains(REQUEST_BODY_TOO_LARGE_MARKER) => {
+                Ok(ReadBodyOutcome::ExceededLimit(raw_body))
+            }
+            Err(err) => Err(err),
+        }
+    } else if let Some(content_len) =
+        header_value(headers, "content-length").and_then(|v| v.trim().parse::<usize>().ok())
     {
+        if content_len > max_bytes {
+            return Ok(ReadBodyOutcome::ExceededLimit(raw_body));
+        }
         let mut eof = false;
         while raw_body.len() < content_len {
             let mut chunk = vec![0u8; (content_len - raw_body.len()).min(8192)];
@@ -2053,11 +2174,30 @@ async fn read_full_http_body(
         }
         let exact = !eof && raw_body.len() == content_len;
         raw_body.truncate(content_len);
-        return Ok((raw_body, exact));
+        Ok(ReadBodyOutcome::Complete {
+            body: raw_body,
+            cleanly_framed: exact,
+        })
+    } else {
+        if raw_body.len() > max_bytes {
+            return Ok(ReadBodyOutcome::ExceededLimit(raw_body));
+        }
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            raw_body.extend_from_slice(&chunk[..n]);
+            if raw_body.len() > max_bytes {
+                return Ok(ReadBodyOutcome::ExceededLimit(raw_body));
+            }
+        }
+        Ok(ReadBodyOutcome::Complete {
+            body: raw_body,
+            cleanly_framed: false,
+        })
     }
-
-    stream.read_to_end(&mut raw_body).await?;
-    Ok((raw_body, false))
 }
 
 async fn stream_response_body(
@@ -2101,7 +2241,13 @@ async fn stream_chunked_response_body(
     loop {
         let crlf_pos = loop {
             if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                if pos > MAX_CHUNK_LINE_BYTES {
+                    bail!("upstream chunk size line exceeds {MAX_CHUNK_LINE_BYTES} bytes");
+                }
                 break pos;
+            }
+            if buf.len() > MAX_CHUNK_LINE_BYTES {
+                bail!("upstream chunk size line exceeds {MAX_CHUNK_LINE_BYTES} bytes");
             }
             let mut tmp = [0u8; 4096];
             let n = upstream.read(&mut tmp).await?;
@@ -2114,27 +2260,38 @@ async fn stream_chunked_response_body(
             buf.extend_from_slice(&tmp[..n]);
         };
 
-        let size_line = std::str::from_utf8(&buf[..crlf_pos]).ok();
-        let chunk_size = size_line
-            .and_then(|line| line.split(';').next())
+        let size_line = std::str::from_utf8(&buf[..crlf_pos])
+            .context("non-UTF8 upstream chunk size line")?;
+        let size_hex = size_line
+            .split(';')
+            .next()
             .map(str::trim)
-            .and_then(|hex| usize::from_str_radix(hex, 16).ok());
+            .filter(|s| !s.is_empty())
+            .context("empty upstream chunk size")?;
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .with_context(|| format!("invalid upstream chunk size '{size_hex}'"))?;
 
-        let Some(chunk_size) = chunk_size else {
-            if !buf.is_empty() {
-                client.write_all(&buf).await?;
-            }
-            let _ = tokio::io::copy(upstream, client).await?;
-            return Ok(false);
-        };
+        let size_line_end = crlf_pos
+            .checked_add(2)
+            .context("upstream chunk header offset overflow")?;
+        // Ensure chunk_size + 2 cannot overflow usize.
+        let _ = chunk_size
+            .checked_add(2)
+            .and_then(|v| v.checked_add(size_line_end))
+            .context("upstream chunk size arithmetic overflow")?;
 
-        let size_line_end = crlf_pos + 2;
         if chunk_size == 0 {
-            // Drain empty terminator `\r\n` or optional trailers + `\r\n\r\n`.
+            // Drain empty terminator `\r\n` or optional trailers + `\r\n\r\n` with bounded RAM.
             let trailer_start = crlf_pos;
             let end_offset = loop {
-                if let Some(rel_end) = find_header_end(&buf[trailer_start..]) {
-                    break trailer_start + rel_end;
+                let trailer_slice = &buf[trailer_start..];
+                if let Some(rel_end) = find_header_end(trailer_slice) {
+                    break trailer_start
+                        .checked_add(rel_end)
+                        .context("upstream chunk trailer offset overflow")?;
+                }
+                if trailer_slice.len() > MAX_TRAILER_BYTES {
+                    bail!("upstream chunk trailers exceed {MAX_TRAILER_BYTES} bytes");
                 }
                 let mut tmp = [0u8; 1024];
                 let n = upstream.read(&mut tmp).await?;
@@ -2150,9 +2307,31 @@ async fn stream_chunked_response_body(
             return Ok(end_offset == buf.len());
         }
 
-        let needed = size_line_end + chunk_size + 2;
-        while buf.len() < needed {
-            let mut tmp = [0u8; 8192];
+        // Write chunk header line and stream chunk payload in O(1) memory (<= 16 KiB buffer).
+        client.write_all(&buf[..size_line_end]).await?;
+        buf.drain(..size_line_end);
+
+        let mut remaining = chunk_size;
+        if !buf.is_empty() && remaining > 0 {
+            let to_write = buf.len().min(remaining);
+            client.write_all(&buf[..to_write]).await?;
+            buf.drain(..to_write);
+            remaining -= to_write;
+        }
+        let mut io_buf = [0u8; 16 * 1024];
+        while remaining > 0 {
+            let to_read = remaining.min(io_buf.len());
+            let n = upstream.read(&mut io_buf[..to_read]).await?;
+            if n == 0 {
+                return Ok(false);
+            }
+            client.write_all(&io_buf[..n]).await?;
+            remaining -= n;
+        }
+
+        // Ensure trailing `\r\n` framing bytes are present before continuing or pooling.
+        while buf.len() < 2 {
+            let mut tmp = [0u8; 1024];
             let n = upstream.read(&mut tmp).await?;
             if n == 0 {
                 if !buf.is_empty() {
@@ -2162,51 +2341,81 @@ async fn stream_chunked_response_body(
             }
             buf.extend_from_slice(&tmp[..n]);
         }
-
-        client.write_all(&buf[..needed]).await?;
-        buf.drain(..needed);
+        if &buf[..2] != b"\r\n" {
+            bail!("missing CRLF after upstream chunk payload");
+        }
+        client.write_all(b"\r\n").await?;
+        buf.drain(..2);
     }
 }
 
-fn try_decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
-    try_decode_chunked_with_len(data)
-        .ok()
-        .flatten()
-        .map(|(decoded, _)| decoded)
-}
-
-fn try_decode_chunked_with_len(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
+fn try_decode_chunked_with_len_capped(
+    data: &[u8],
+    max_decoded_bytes: usize,
+) -> Result<Option<(Vec<u8>, usize)>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     loop {
         let Some(rel_crlf) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
+            if data.len().saturating_sub(pos) > MAX_CHUNK_LINE_BYTES {
+                bail!("chunk size line exceeds {MAX_CHUNK_LINE_BYTES} bytes");
+            }
             return Ok(None);
         };
-        let line = std::str::from_utf8(&data[pos..pos + rel_crlf])
-            .context("non-UTF8 chunk size line")?;
+        if rel_crlf > MAX_CHUNK_LINE_BYTES {
+            bail!("chunk size line exceeds {MAX_CHUNK_LINE_BYTES} bytes");
+        }
+        let line_end = pos
+            .checked_add(rel_crlf)
+            .context("chunk size line offset overflow")?;
+        let line = std::str::from_utf8(&data[pos..line_end]).context("non-UTF8 chunk size line")?;
         let size_hex = line
             .split(';')
             .next()
             .map(str::trim)
+            .filter(|s| !s.is_empty())
             .context("missing chunk size")?;
         let size = usize::from_str_radix(size_hex, 16)
             .with_context(|| format!("invalid chunk size '{size_hex}'"))?;
-        pos += rel_crlf + 2;
+        let payload_start = line_end
+            .checked_add(2)
+            .context("chunk header offset overflow")?;
         if size == 0 {
-            let Some(trailers_end) = find_header_end(&data[pos - 2..]) else {
+            let trailer_slice = &data[line_end..];
+            let Some(trailers_end) = find_header_end(trailer_slice) else {
+                if trailer_slice.len() > MAX_TRAILER_BYTES {
+                    bail!("chunked trailers exceed {MAX_TRAILER_BYTES} bytes");
+                }
                 return Ok(None);
             };
-            let consumed = (pos - 2) + trailers_end;
+            let consumed = line_end
+                .checked_add(trailers_end)
+                .context("chunk trailer offset overflow")?;
             return Ok(Some((out, consumed)));
         }
-        if pos + size + 2 > data.len() {
+        let new_decoded_len = out
+            .len()
+            .checked_add(size)
+            .context("decoded chunked body length overflow")?;
+        if new_decoded_len > max_decoded_bytes {
+            bail!(
+                "decoded chunked body ({new_decoded_len} bytes) {REQUEST_BODY_TOO_LARGE_MARKER} ({max_decoded_bytes} bytes)"
+            );
+        }
+        let payload_end = payload_start
+            .checked_add(size)
+            .context("chunk payload end overflow")?;
+        let chunk_end = payload_end
+            .checked_add(2)
+            .context("chunk framing end overflow")?;
+        if chunk_end > data.len() {
             return Ok(None);
         }
-        out.extend_from_slice(&data[pos..pos + size]);
-        if &data[pos + size..pos + size + 2] != b"\r\n" {
+        if &data[payload_end..chunk_end] != b"\r\n" {
             bail!("missing CRLF after chunk payload");
         }
-        pos += size + 2;
+        out.extend_from_slice(&data[payload_start..payload_end]);
+        pos = chunk_end;
     }
 }
 
@@ -3042,6 +3251,244 @@ mod tests {
             .expect("timed out waiting for tunneled WS echo")
             .unwrap();
         assert_eq!(echoed.as_slice(), payload);
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_integer_overflow_and_oversized_chunks() {
+        // Near-usize::MAX chunk size must error cleanly without panic or wraparound.
+        let overflow_hex = format!("{:x}\r\nhello\r\n0\r\n\r\n", usize::MAX - 1);
+        assert!(
+            try_decode_chunked_with_len_capped(overflow_hex.as_bytes(), MAX_BUFFERED_BODY_BYTES)
+                .is_err(),
+            "near-usize::MAX chunk size must be rejected"
+        );
+
+        let max_hex = "ffffffffffffffff\r\n0\r\n\r\n";
+        assert!(
+            try_decode_chunked_with_len_capped(max_hex.as_bytes(), MAX_BUFFERED_BODY_BYTES)
+                .is_err(),
+            "usize::MAX chunk size must be rejected"
+        );
+
+        // Chunk exceeding explicit decoded cap must be rejected immediately.
+        let over_cap = "100\r\n";
+        let err = try_decode_chunked_with_len_capped(over_cap.as_bytes(), 64)
+            .expect_err("chunk size > max_decoded_bytes must error");
+        assert!(err.to_string().contains(REQUEST_BODY_TOO_LARGE_MARKER));
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_oversized_request_body_and_overflowing_upstream_chunk() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\nhello\r\n0\r\n\r\n",
+                        usize::MAX - 1
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mock = MockDnsLookup::new();
+        mock.add_ip("overflow.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST), 120);
+        let mut broker = PrivacyBroker::default();
+        broker.set_dns_uncloaker(DnsUncloaker::with_mock(mock));
+        let (_proxy, proxy_addr, shutdown_tx) =
+            PrivacyBrokerProxy::start_handle(Arc::new(RwLock::new(broker)))
+                .await
+                .unwrap();
+
+        // 1. Oversized Content-Length request body -> 413 Payload Too Large immediately (no OOM).
+        let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+        let huge_req = format!(
+            "POST http://overflow.example.test:{}/upload HTTP/1.1\r\nHost: overflow.example.test:{}\r\nContent-Length: {}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port(),
+            MAX_BUFFERED_BODY_BYTES + 1
+        );
+        c1.write_all(huge_req.as_bytes()).await.unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&r1).starts_with("HTTP/1.1 413 Payload Too Large"),
+            "expected 413 Payload Too Large, got: {}",
+            String::from_utf8_lossy(&r1)
+        );
+
+        // 2. Overflowing upstream chunk size must terminate cleanly without panic or hang.
+        let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+        let req2 = format!(
+            "GET http://overflow.example.test:{}/bad-chunk HTTP/1.1\r\nHost: overflow.example.test:{}\r\nConnection: close\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        c2.write_all(req2.as_bytes()).await.unwrap();
+        let mut r2 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c2.read_to_end(&mut r2))
+            .await
+            .expect("overflowing chunk must not hang")
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&r2).contains("hello"),
+            "overflowing chunk payload must not be forwarded"
+        );
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn hot_cache_bypasses_cookie_requests_and_non_accept_encoding_vary() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin.accept().await {
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let count = hits.fetch_add(1, Ordering::Relaxed) + 1;
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.contains("/vary-origin") {
+                        let body = format!("origin-{count}");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=300\r\nVary: Origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if req.contains("/vary-ae") {
+                        let body = format!("ae-{count}");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=300\r\nVary: Accept-Encoding\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = format!("authed-{count}");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mock = MockDnsLookup::new();
+        mock.add_ip("vary.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST), 120);
+        let mut broker = PrivacyBroker::default();
+        broker.set_dns_uncloaker(DnsUncloaker::with_mock(mock));
+        let (_proxy, proxy_addr, shutdown_tx) =
+            PrivacyBrokerProxy::start_handle(Arc::new(RwLock::new(broker)))
+                .await
+                .unwrap();
+
+        let send = |extra_headers: &'static str, path: &'static str| async move {
+            let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!(
+                "GET http://vary.example.test:{}{path} HTTP/1.1\r\nHost: vary.example.test:{}\r\n{extra_headers}Connection: close\r\n\r\n",
+                origin_addr.port(),
+                origin_addr.port()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        };
+
+        // 1. Cookie-bearing requests must never read or write HotResponseCache.
+        let r1 = send("Cookie: session=alice\r\n", "/me").await;
+        let r2 = send("Cookie: session=bob\r\n", "/me").await;
+        assert_ne!(r1, r2, "authenticated responses with Cookie must not collide in HotResponseCache");
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // 2. Vary: Origin responses must NOT be cached.
+        let v1 = send("Origin: https://a.example\r\n", "/vary-origin").await;
+        let v2 = send("Origin: https://b.example\r\n", "/vary-origin").await;
+        assert_ne!(v1, v2, "Vary: Origin responses must not be cached");
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
+
+        // 3. Vary: Accept-Encoding remains cacheable (keyed by accept_encoding_identity).
+        let ae1 = send("", "/vary-ae").await;
+        let ae2 = send("", "/vary-ae").await;
+        assert_eq!(ae1, ae2, "Vary: Accept-Encoding should still hit HotResponseCache");
+        assert_eq!(hits.load(Ordering::Relaxed), 5);
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn cloud_metadata_ips_are_blocked_in_connect_and_plain_http() {
+        // Unit check across IPv4, Alibaba IMDS, AWS IPv6 IMDS, IPv4-mapped IPv6, and loopback allow.
+        assert!(is_blocked_cloud_metadata_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(is_blocked_cloud_metadata_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2))));
+        assert!(is_blocked_cloud_metadata_ip(IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200))));
+        assert!(is_blocked_cloud_metadata_ip(IpAddr::V6(
+            "fd00:ec2::254".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_blocked_cloud_metadata_ip(IpAddr::V6(
+            "::ffff:169.254.169.254".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_blocked_cloud_metadata_ip(IpAddr::V6(
+            "::ffff:100.100.100.200".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(!is_blocked_cloud_metadata_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_blocked_cloud_metadata_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+        // End-to-end proxy test: literal metadata IP + DNS-rebound hostname returning metadata IP.
+        let mock = MockDnsLookup::new();
+        mock.add_ip(
+            "rebind-imds.example.test",
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            60,
+        );
+        mock.add_ip(
+            "rebind-imds-v6.example.test",
+            IpAddr::V6("fd00:ec2::254".parse::<Ipv6Addr>().unwrap()),
+            60,
+        );
+        let mut broker = PrivacyBroker::default();
+        broker.set_dns_uncloaker(DnsUncloaker::with_mock(mock));
+        let (_proxy, proxy_addr, shutdown_tx) =
+            PrivacyBrokerProxy::start_handle(Arc::new(RwLock::new(broker)))
+                .await
+                .unwrap();
+
+        for raw_req in [
+            "GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\nConnection: close\r\n\r\n",
+            "GET http://rebind-imds.example.test/latest/meta-data/ HTTP/1.1\r\nHost: rebind-imds.example.test\r\nConnection: close\r\n\r\n",
+            "CONNECT [fd00:ec2::254]:80 HTTP/1.1\r\nHost: [fd00:ec2::254]:80\r\n\r\n",
+            "CONNECT [::ffff:169.254.169.254]:80 HTTP/1.1\r\nHost: [::ffff:169.254.169.254]:80\r\n\r\n",
+            "CONNECT rebind-imds-v6.example.test:443 HTTP/1.1\r\nHost: rebind-imds-v6.example.test:443\r\n\r\n",
+            "CONNECT 100.100.100.200:80 HTTP/1.1\r\nHost: 100.100.100.200:80\r\n\r\n",
+        ] {
+            let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+            s.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 403 Forbidden")
+                    && text.contains("X-Privacy-Block-Source: cloud-metadata-guard"),
+                "expected cloud-metadata 403 block for request `{raw_req}`, got:\n{text}"
+            );
+        }
 
         let _ = shutdown_tx.send(());
     }

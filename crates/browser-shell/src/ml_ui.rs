@@ -15,6 +15,7 @@ pub struct MlUiState {
     replay_db_path: PathBuf,
     replay_key_path: PathBuf,
     filter: Option<Arc<Mutex<MlContentFilter>>>,
+    cached_replay_entry_count: usize,
     pub last_status: String,
     pub total_wiped_entries: usize,
 }
@@ -28,31 +29,62 @@ impl MlUiState {
             replay_db_path: profile_dir.join("ml_replay.sqlite"),
             replay_key_path: profile_dir.join("ml_replay.key"),
             filter: None,
+            cached_replay_entry_count: 0,
             last_status: "Tier-1 always-on • Tier-2 Laya lazy/idle-evicted".to_owned(),
             total_wiped_entries: 0,
         }
     }
 
     /// Lazily initializes the persistent AEAD-encrypted [`MlContentFilter`].
-    pub fn ensure_filter(&mut self) -> Arc<Mutex<MlContentFilter>> {
+    pub fn ensure_filter(&mut self) -> Result<Arc<Mutex<MlContentFilter>>> {
         if let Some(ref existing) = self.filter {
-            return Arc::clone(existing);
+            return Ok(Arc::clone(existing));
         }
         let cfg = CascadeConfig {
             power_mode: self.power_mode,
             ..CascadeConfig::default()
         };
-        let created = MlContentFilter::open_persistent(
+        let created = match MlContentFilter::open_persistent(
             &self.replay_db_path,
             &self.replay_key_path,
             cfg.clone(),
-        )
-        .unwrap_or_else(|_| {
-            MlContentFilter::in_memory(cfg).expect("in-memory MlContentFilter fallback")
-        });
+        ) {
+            Ok(f) => f,
+            Err(_) => MlContentFilter::in_memory(cfg)?,
+        };
+        self.cached_replay_entry_count = created.stats().ok().map_or(0, |s| s.replay_entry_count);
         let arc = Arc::new(Mutex::new(created));
         self.filter = Some(Arc::clone(&arc));
-        arc
+        Ok(arc)
+    }
+
+    /// Refreshes the cached replay count from the filter (call off-render or in tests).
+    pub fn refresh_cached_count(&mut self) {
+        if let Some(ref lock) = self.filter {
+            self.cached_replay_entry_count = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stats()
+                .ok()
+                .map_or(0, |s| s.replay_entry_count);
+        }
+    }
+
+    /// Applies the outcome of an asynchronous off-thread replay store wipe.
+    pub fn record_wipe_result(&mut self, result: Result<usize>) -> String {
+        match result {
+            Ok(wiped) => {
+                self.cached_replay_entry_count = 0;
+                self.total_wiped_entries = self.total_wiped_entries.saturating_add(wiped);
+                self.last_status = format!(
+                    "Wiped encrypted ML Replay Store ({wiped} record(s) erased)."
+                );
+            }
+            Err(err) => {
+                self.last_status = format!("ML Replay Store wipe failed: {err}");
+            }
+        }
+        self.last_status.clone()
     }
 
     /// Switches the active [`PowerMode`] (`Eco`, `Balanced`, or `Max`).
@@ -75,8 +107,9 @@ impl MlUiState {
     }
 
     /// Permanently wipes all encrypted replay records from the local AEAD SQLite replay buffer.
+    #[allow(dead_code)]
     pub fn wipe_replay_store(&mut self) -> Result<usize> {
-        let lock = self.ensure_filter();
+        let lock = self.ensure_filter()?;
         let wiped = {
             let mut guard = lock
                 .lock()
@@ -88,6 +121,7 @@ impl MlUiState {
             guard.wipe_replay_store()?;
             before
         };
+        self.cached_replay_entry_count = 0;
         self.total_wiped_entries = self.total_wiped_entries.saturating_add(wiped);
         self.last_status = format!(
             "Wiped encrypted ML Replay Store ({wiped} record(s) erased)."
@@ -95,16 +129,10 @@ impl MlUiState {
         Ok(wiped)
     }
 
-    /// Returns the number of encrypted records currently stored (0 if not yet initialized).
+    /// Returns the cached count of encrypted replay records (O(1), zero locks/SQLite during render).
     #[must_use]
     pub fn replay_entry_count(&self) -> usize {
-        self.filter.as_ref().map_or(0, |lock| {
-            lock.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .stats()
-                .ok()
-                .map_or(0, |s| s.replay_entry_count)
-        })
+        self.cached_replay_entry_count
     }
 }
 
@@ -224,7 +252,7 @@ mod tests {
         assert_eq!(ml_ui.power_mode, PowerMode::Balanced);
 
         // Initialize persistent filter and record one encrypted feedback entry
-        let filter = ml_ui.ensure_filter();
+        let filter = ml_ui.ensure_filter().expect("ensure filter");
         let obs = FilterObservation {
             url: "https://tracker.example/beacon.js".to_owned(),
             top_level_url: Some("https://site.example/".to_owned()),
@@ -237,6 +265,7 @@ mod tests {
             .unwrap()
             .record_user_feedback(&obs, true)
             .expect("record feedback");
+        ml_ui.refresh_cached_count();
         assert_eq!(ml_ui.replay_entry_count(), 1);
 
         // Switch Eco / Max / Balanced and verify propagation into MlContentFilter

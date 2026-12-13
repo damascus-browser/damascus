@@ -228,6 +228,7 @@ pub struct EngineSpawnConfig {
     pub viewport: ViewportSize,
     pub theme: ResolvedTheme,
     pub initial_url: String,
+    pub profile_dir: Option<PathBuf>,
     pub privacy_broker: Option<Arc<RwLock<PrivacyBroker>>>,
     pub privacy_proxy_addr: Option<SocketAddr>,
     pub wake_tx: Option<WakeTx>,
@@ -235,7 +236,7 @@ pub struct EngineSpawnConfig {
 
 /// Handle to a single live out-of-process renderer daemon (`servo-host` or `engine-host`).
 pub struct EngineProcess {
-    child: Child,
+    child: Option<Child>,
     control_tx: ipc_channel::ipc::IpcSender<ShellToEngine>,
     pub event_rx: Receiver<EngineToShell>,
     #[cfg(target_os = "macos")]
@@ -245,7 +246,8 @@ pub struct EngineProcess {
     #[cfg(target_os = "macos")]
     surface_thread: Option<JoinHandle<()>>,
     privacy_thread: Option<JoinHandle<()>>,
-    _ephemeral_dir: Option<tempfile::TempDir>,
+    privacy_connected: Arc<AtomicBool>,
+    ephemeral_dir: Option<tempfile::TempDir>,
 }
 
 fn should_enable_sandbox() -> bool {
@@ -323,6 +325,66 @@ fn container_profile_dir(app_data_dir: &Path, container_id: &ContainerId) -> Pat
         .join(sanitize_container_dir_name(container_id.as_str()))
 }
 
+fn cached_pkgconfig_gst_plugins_dir() -> Option<&'static str> {
+    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        // Skip spawning `pkg-config` when GST_PLUGIN_SYSTEM_PATH_1_0 is already configured.
+        if std::env::var("GST_PLUGIN_SYSTEM_PATH_1_0")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return None;
+        }
+        Command::new("pkg-config")
+            .args(["--variable=pluginsdir", "gstreamer-1.0"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+    .as_deref()
+}
+
+fn accept_control_channel_with_timeout(
+    control_server: EngineControlServer,
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<ShellControlChannel> {
+    let (tx, rx) = mpsc::channel();
+    let _accept_thread = thread::Builder::new()
+        .name("engine-control-accept".to_owned())
+        .spawn(move || {
+            let _ = tx.send(control_server.accept());
+        })
+        .context("failed to spawn control accept helper")?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(res) => return res,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("control IPC accept helper exited unexpectedly");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    anyhow::bail!(
+                        "renderer process exited prematurely ({status}) before control IPC handshake"
+                    );
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!(
+                        "timed out after {}s waiting for renderer control IPC handshake",
+                        timeout.as_secs()
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl EngineProcess {
     /// Binds IPC servers, spawns `servo-host` (or `engine-host`), completes the control
     /// handshake, starts per-process privacy IPC supervision, and sends `ShellToEngine::Init`.
@@ -339,6 +401,7 @@ impl EngineProcess {
             viewport,
             theme,
             initial_url,
+            profile_dir,
             privacy_broker,
             privacy_proxy_addr,
             wake_tx,
@@ -379,7 +442,8 @@ impl EngineProcess {
             cmd.arg("--container-dir").arg(temp_dir.path());
             Some(temp_dir)
         } else {
-            let dir = container_profile_dir(&default_app_data_dir(), &container_id);
+            let base_dir = profile_dir.unwrap_or_else(default_app_data_dir);
+            let dir = container_profile_dir(&base_dir, &container_id);
             std::fs::create_dir_all(&dir).with_context(|| {
                 format!("failed to create container directory '{}'", dir.display())
             })?;
@@ -390,15 +454,8 @@ impl EngineProcess {
         // Propagate GStreamer plugin & dynamic library paths for `servo-host` media playback.
         if selection == EngineSelection::Servo {
             let mut gst_paths: Vec<String> = Vec::new();
-            if let Ok(out) = Command::new("pkg-config")
-                .args(["--variable=pluginsdir", "gstreamer-1.0"])
-                .output()
-                && out.status.success()
-            {
-                let core_dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !core_dir.is_empty() {
-                    gst_paths.push(core_dir);
-                }
+            if let Some(core_dir) = cached_pkgconfig_gst_plugins_dir() {
+                gst_paths.push(core_dir.to_owned());
             }
             if let Ok(existing) = std::env::var("GST_PLUGIN_SYSTEM_PATH_1_0")
                 && !existing.is_empty()
@@ -421,6 +478,8 @@ impl EngineProcess {
             }
         }
 
+        let stop = Arc::new(AtomicBool::new(false));
+        let privacy_connected = Arc::new(AtomicBool::new(false));
         let mut privacy_thread = None;
         if selection == EngineSelection::Servo
             && let Some(broker) = privacy_broker
@@ -428,20 +487,26 @@ impl EngineProcess {
             let privacy_server = PrivacyControlServer::bind()?;
             cmd.arg("--privacy-server")
                 .arg(privacy_server.server_name());
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let _stop_clone = Arc::clone(&stop_flag);
+            let stop_for_privacy = Arc::clone(&stop);
+            let connected_for_privacy = Arc::clone(&privacy_connected);
             let handle = thread::Builder::new()
                 .name(format!("privacy-ipc-{}", container_id.as_str()))
                 .spawn(move || {
                     let Ok(rx) = privacy_server.accept() else {
                         return;
                     };
-                    while let Ok(req) = rx.recv() {
-                        let guard = broker
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if !guard.handle_ipc_request(req) {
-                            break;
+                    connected_for_privacy.store(true, Ordering::Release);
+                    while !stop_for_privacy.load(Ordering::Acquire) {
+                        match rx.recv() {
+                            Ok(req) => {
+                                let guard = broker
+                                    .read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if !guard.handle_ipc_request(req) {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
                 })
@@ -461,7 +526,7 @@ impl EngineProcess {
             container = container_id.as_str(),
             "spawning out-of-process renderer"
         );
-        let child = cmd.spawn().with_context(|| {
+        let mut child = cmd.spawn().with_context(|| {
             format!(
                 "failed to spawn {:?} at '{}'",
                 selection,
@@ -472,7 +537,11 @@ impl EngineProcess {
         let ShellControlChannel {
             tx: control_tx,
             rx: control_rx,
-        } = control_server.accept()?;
+        } = accept_control_channel_with_timeout(
+            control_server,
+            &mut child,
+            Duration::from_secs(15),
+        )?;
 
         control_tx
             .send(ShellToEngine::Init {
@@ -490,7 +559,6 @@ impl EngineProcess {
             });
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = mpsc::channel();
         let control_wake_tx = wake_tx.clone();
         let event_thread = thread::Builder::new()
@@ -545,7 +613,7 @@ impl EngineProcess {
             .context("failed to spawn engine-surface-rx thread")?;
 
         Ok(Self {
-            child,
+            child: Some(child),
             control_tx,
             event_rx,
             #[cfg(target_os = "macos")]
@@ -555,12 +623,47 @@ impl EngineProcess {
             #[cfg(target_os = "macos")]
             surface_thread: Some(surface_thread),
             privacy_thread,
-            _ephemeral_dir: ephemeral_dir,
+            privacy_connected,
+            ephemeral_dir,
         })
     }
 
     pub fn send(&self, msg: ShellToEngine) {
         let _ = self.control_tx.send(msg);
+    }
+    /// Synchronously terminates the child renderer process and cleans up ephemeral state.
+    /// Used right before explicit process exit (`--smoke-test`, `ScenarioStep::Quit`, `Drop`)
+    /// so child processes never outlive `browser-shell` or hold stdout/stderr pipes open.
+    pub fn shutdown_sync(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.control_tx.send(ShellToEngine::Shutdown);
+        if let Some(mut child) = self.child.take() {
+            let mut exited = false;
+            for _ in 0..5 {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(handle) = self.surface_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.event_thread.take() {
+            let _ = handle.join();
+        }
+        if self.privacy_connected.load(Ordering::Acquire)
+            && let Some(handle) = self.privacy_thread.take()
+        {
+            let _ = handle.join();
+        }
+        let _ = self.ephemeral_dir.take();
     }
 }
 
@@ -569,28 +672,69 @@ impl Drop for EngineProcess {
         self.stop.store(true, Ordering::Release);
         let _ = self.control_tx.send(ShellToEngine::Shutdown);
 
-        let mut exited = false;
-        for _ in 0..10 {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                exited = true;
-                break;
+        let child = self.child.take();
+        #[cfg(target_os = "macos")]
+        let surface_thread = self.surface_thread.take();
+        let event_thread = self.event_thread.take();
+        let privacy_thread = self.privacy_thread.take();
+        let privacy_connected = Arc::clone(&self.privacy_connected);
+        let ephemeral_dir = self.ephemeral_dir.take();
+
+        if child.is_none()
+            && event_thread.is_none()
+            && privacy_thread.is_none()
+            && ephemeral_dir.is_none()
+        {
+            #[cfg(target_os = "macos")]
+            if surface_thread.is_none() {
+                return;
             }
-            thread::sleep(Duration::from_millis(15));
-        }
-        if !exited {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            #[cfg(not(target_os = "macos"))]
+            return;
         }
 
-        #[cfg(target_os = "macos")]
-        if let Some(handle) = self.surface_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.event_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.privacy_thread.take() {
-            let _ = handle.join();
+        // Offload child wait/kill and IPC thread joins off the GPUI UI thread to avoid
+        // up to 250ms main-thread stalls on container tab close, while guaranteeing clean
+        // process reaping and never deadlocking on an unconnected `privacy_server.accept()`.
+        let reap = move || {
+            if let Some(mut child) = child {
+                let mut exited = false;
+                for _ in 0..10 {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        exited = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(handle) = surface_thread {
+                let _ = handle.join();
+            }
+            if let Some(handle) = event_thread {
+                let _ = handle.join();
+            }
+            // Only join `privacy_thread` if the child actually connected; otherwise the
+            // blocking IPC accept exits once the OS drops the server or process ends.
+            if privacy_connected.load(Ordering::Acquire)
+                && let Some(handle) = privacy_thread
+            {
+                let _ = handle.join();
+            }
+            drop(ephemeral_dir);
+        };
+
+        if thread::Builder::new()
+            .name("engine-reaper".to_owned())
+            .spawn(reap)
+            .is_err()
+        {
+            // Fallback only if thread spawning fails under extreme OS pressure.
+            // Cannot invoke moved `reap`; child will already have received Shutdown.
         }
     }
 }
@@ -598,6 +742,7 @@ impl Drop for EngineProcess {
 /// Supervises per-`ContainerId` renderer processes and multiplexes multi-tab commands/frames.
 pub struct EngineSupervisor {
     selection: EngineSelection,
+    profile_dir: Option<PathBuf>,
     privacy: PrivacyRuntime,
     processes: HashMap<ContainerId, EngineProcess>,
     container_proxy_ports: HashMap<ContainerId, u16>,
@@ -663,6 +808,7 @@ impl EngineSupervisor {
 
         let mut supervisor = Self {
             selection,
+            profile_dir: profile_dir.map(Path::to_path_buf),
             privacy,
             processes: HashMap::new(),
             container_proxy_ports: HashMap::new(),
@@ -804,6 +950,7 @@ impl EngineSupervisor {
                     viewport: self.viewport,
                     theme,
                     initial_url,
+                    profile_dir: self.profile_dir.clone(),
                     privacy_broker: Some(Arc::clone(&self.privacy.broker)),
                     privacy_proxy_addr: Some(container_proxy_addr),
                     wake_tx: Some(self.wake_tx.clone()),
@@ -986,7 +1133,10 @@ impl EngineSupervisor {
     /// Returns the OS PIDs of all currently live container renderer processes.
     #[must_use]
     pub fn active_pids(&self) -> Vec<u32> {
-        self.processes.values().map(|p| p.child.id()).collect()
+        self.processes
+            .values()
+            .filter_map(|p| p.child.as_ref().map(Child::id))
+            .collect()
     }
 
     /// Sends a Pass 2 [`ShellToEngine`] control/inspection message to the process owning `tab_id`.
@@ -1029,6 +1179,14 @@ impl EngineSupervisor {
                 }
             }
         }
+    }
+
+    /// Synchronously shuts down and reaps all supervised renderer child processes.
+    pub fn shutdown_all_sync(&mut self) {
+        for (_, mut proc) in self.processes.drain() {
+            proc.shutdown_sync();
+        }
+        self.tab_containers.clear();
     }
 
     fn process_for_tab(&self, tab_id: TabId) -> Option<&EngineProcess> {

@@ -1045,6 +1045,7 @@ class BusClient:
 def _verify_rust_browser_zero_copy(browser_shell: Path, base_url: str) -> Dict[str, Any]:
     """Runs a brief `--capture-scenario` + `--bench-json` pass to assert `cpu_readback_count == 0`."""
     root = Path(tempfile.mkdtemp(prefix="rb-4b-zc-"))
+    proc: Optional[subprocess.Popen[str]] = None
     try:
         home_dir = root / "home"
         profile_dir = root / "profile"
@@ -1095,6 +1096,16 @@ def _verify_rust_browser_zero_copy(browser_shell: Path, base_url: str) -> Dict[s
             raise RuntimeError(f"Zero-copy invariant violated: cpu_readback_count={readbacks}")
         return report
     finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -1663,7 +1674,11 @@ user_pref("media.volume_scale", "0.0");
                     os.killpg(proc.pid, signal.SIGTERM)
                     proc.wait(timeout=5)
                 except Exception:
-                    pass
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
 
 
 def benchmark_safari(base_url: str) -> Dict[str, Any]:

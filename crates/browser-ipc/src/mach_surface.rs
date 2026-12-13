@@ -18,8 +18,9 @@ use mach2::mach_port::{mach_port_allocate, mach_port_deallocate, mach_port_inser
 use mach2::message::{
     MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_SUCCESS, MACH_MSG_TIMEOUT_NONE, MACH_MSG_TYPE_MAKE_SEND,
     MACH_MSG_TYPE_MOVE_SEND, MACH_MSGH_BITS, MACH_MSGH_BITS_COMPLEX, MACH_RCV_MSG,
-    MACH_RCV_TIMED_OUT, MACH_RCV_TIMEOUT, MACH_SEND_MSG, mach_msg, mach_msg_body_t,
-    mach_msg_header_t, mach_msg_port_descriptor_t, mach_msg_size_t, mach_msg_trailer_t,
+    MACH_RCV_TIMED_OUT, MACH_RCV_TIMEOUT, MACH_SEND_MSG, MACH_SEND_TIMED_OUT, MACH_SEND_TIMEOUT,
+    mach_msg, mach_msg_body_t, mach_msg_header_t, mach_msg_port_descriptor_t, mach_msg_size_t,
+    mach_msg_trailer_t,
 };
 use mach2::port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t};
 use mach2::task::task_get_special_port;
@@ -44,6 +45,20 @@ pub const PIXEL_FORMAT_32BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
 const BOOTSTRAP_SUCCESS: kern_return_t = 0;
 const SURFACE_FRAME_MSG_ID: i32 = 0x5242_5346; // "RBSF" (Rust Browser Surface Frame)
+
+/// Default Mach send timeout preventing AB/BA cross-process deadlocks when `browser-shell`
+/// pauses draining the 5-slot Mach receive queue while awaiting a synchronous control reply.
+pub const DEFAULT_MACH_SEND_TIMEOUT: Duration = Duration::from_millis(25);
+
+/// Outcome of a bounded Mach `IOSurface` frame transfer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SendSurfaceOutcome {
+    /// Kernel accepted the frame message into the remote shell's Mach receive queue.
+    Sent,
+    /// Remote Mach receive queue stayed full past the send timeout; frame was dropped cleanly
+    /// and the local Mach send right was deallocated without leaking.
+    TimedOut,
+}
 
 unsafe extern "C" {
     fn bootstrap_register2(
@@ -563,8 +578,27 @@ impl MachSurfaceSender {
         })
     }
 
-    /// Atomically transfers a zero-copy `IOSurface` Mach port + [`RenderedFrameMeta`] to `browser-shell`.
-    pub fn send_surface(&self, meta: RenderedFrameMeta, surface: &SharedIosurface) -> Result<()> {
+    /// Atomically transfers a zero-copy `IOSurface` Mach port + [`RenderedFrameMeta`] to
+    /// `browser-shell` with a bounded send timeout ([`DEFAULT_MACH_SEND_TIMEOUT`]).
+    ///
+    /// Returns [`SendSurfaceOutcome::TimedOut`] instead of blocking indefinitely if the remote
+    /// Mach receive queue (`MACH_PORT_QLIMIT_DEFAULT = 5`) is full, preventing AB/BA deadlocks.
+    pub fn send_surface(
+        &self,
+        meta: RenderedFrameMeta,
+        surface: &SharedIosurface,
+    ) -> Result<SendSurfaceOutcome> {
+        self.send_surface_with_timeout(meta, surface, DEFAULT_MACH_SEND_TIMEOUT)
+    }
+
+    /// Atomically transfers a zero-copy `IOSurface` Mach port + [`RenderedFrameMeta`] with an
+    /// explicit Mach send timeout.
+    pub fn send_surface_with_timeout(
+        &self,
+        meta: RenderedFrameMeta,
+        surface: &SharedIosurface,
+        timeout: Duration,
+    ) -> Result<SendSurfaceOutcome> {
         let raw_surface_port = surface.as_ref_cf().create_mach_port();
         let owned_surface_port = OwnedMachSendPort::from_raw(raw_surface_port)
             .context("IOSurfaceCreateMachPort returned MACH_PORT_NULL")?;
@@ -588,19 +622,28 @@ impl MachSurfaceSender {
             payload: FramePayload::from_meta(meta),
         };
 
+        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+
         // SAFETY: `msg` is properly laid out `#[repr(C)]` with 1 port descriptor whose send right
         // (`owned_surface_port`) is moved into the kernel ONLY if `mach_msg` returns `MACH_MSG_SUCCESS`.
+        // On `MACH_SEND_TIMED_OUT` (or any other error), the kernel did not consume the send right
+        // and `owned_surface_port` drops cleanly, calling `mach_port_deallocate`.
         let kr = unsafe {
             mach_msg(
                 &raw mut msg.header,
-                MACH_SEND_MSG,
+                MACH_SEND_MSG | MACH_SEND_TIMEOUT,
                 mem::size_of::<SurfaceSendMessage>() as mach_msg_size_t,
                 0,
                 MACH_PORT_NULL,
-                MACH_MSG_TIMEOUT_NONE,
+                timeout_ms,
                 MACH_PORT_NULL,
             )
         };
+
+        if kr == MACH_SEND_TIMED_OUT {
+            // `owned_surface_port` drops here and deallocates the unsent Mach port cleanly!
+            return Ok(SendSurfaceOutcome::TimedOut);
+        }
 
         if kr != MACH_MSG_SUCCESS {
             // `owned_surface_port` drops here and deallocates the unsent Mach port cleanly!
@@ -609,7 +652,7 @@ impl MachSurfaceSender {
 
         // Kernel took ownership of the send right via `MACH_MSG_TYPE_MOVE_SEND`.
         let _ = owned_surface_port.into_raw();
-        Ok(())
+        Ok(SendSurfaceOutcome::Sent)
     }
 }
 
@@ -713,5 +756,59 @@ mod tests {
                 assert_eq!(&pixels[0..4], &[0xAA, 0xBB, 0xCC, 0xFF]);
             })
             .expect("read via from_cf_retained");
+    }
+
+    #[test]
+    fn send_surface_times_out_cleanly_when_mach_queue_is_full() {
+        let receiver = MachSurfaceReceiver::bind().expect("bind MachSurfaceReceiver");
+        let sender = MachSurfaceSender::connect(receiver.service_name()).expect("connect sender");
+        let producer = SharedIosurface::new_bgra(16, 16).expect("allocate IOSurface");
+
+        let meta = RenderedFrameMeta {
+            tab_id: TabId::new(),
+            frame_id: 1,
+            physical_width: 16,
+            physical_height: 16,
+            scale_factor: 1.0,
+            background: RgbaColor::DARK_BG,
+            y_flipped: true,
+            compositing_path: CompositingPath::MacOsIosurfaceZeroCopy,
+        };
+
+        // Fill macOS default Mach port queue (MACH_PORT_QLIMIT_DEFAULT = 5) without draining;
+        // subsequent send must return `TimedOut` cleanly instead of deadlocking forever.
+        let mut saw_timeout = false;
+        for seq in 1..=16u64 {
+            let mut m = meta;
+            m.frame_id = seq;
+            match sender
+                .send_surface_with_timeout(m, &producer, Duration::from_millis(10))
+                .expect("bounded send_surface_with_timeout")
+            {
+                SendSurfaceOutcome::Sent => {}
+                SendSurfaceOutcome::TimedOut => {
+                    saw_timeout = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_timeout,
+            "expected Mach queue saturation to return SendSurfaceOutcome::TimedOut"
+        );
+
+        // Drain queued frames and confirm subsequent send succeeds again.
+        while receiver
+            .recv_timeout(Some(Duration::from_millis(5)))
+            .expect("drain queued frame")
+            .is_some()
+        {}
+
+        assert_eq!(
+            sender
+                .send_surface_with_timeout(meta, &producer, Duration::from_millis(25))
+                .expect("send after drain"),
+            SendSurfaceOutcome::Sent
+        );
     }
 }

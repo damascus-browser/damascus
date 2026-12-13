@@ -5,7 +5,7 @@
 //! `std::io::stderr()` so `stdout` carries 100% pure newline-delimited JSON-RPC 2.0 frames.
 
 use crate::auth::{AuthError, scope_for_method};
-use crate::bus::BusClient;
+use crate::bus::{BusClient, read_bounded_line};
 use crate::{AgentControlService, DispatchError};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 use tracing::debug;
 
 /// MCP tool surface mode.
@@ -141,7 +141,7 @@ where
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let n = read_bounded_line(&mut reader, &mut line).await?;
         if n == 0 {
             break;
         }

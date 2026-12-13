@@ -552,9 +552,12 @@ mod imp {
             y_flipped: false,
             compositing_path: CompositingPath::MacOsIosurfaceZeroCopy,
         };
-        sender
+        let outcome = sender
             .send_surface(meta, &surface)
             .context("self-test Phase 3: MachSurfaceSender::send_surface failed inside sandbox")?;
+        if outcome != crate::mach_surface::SendSurfaceOutcome::Sent {
+            bail!("self-test Phase 3: MachSurfaceSender::send_surface timed out unexpectedly");
+        }
 
         let received = receiver
             .recv_timeout(Some(Duration::from_secs(2)))
@@ -610,11 +613,13 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::{SandboxAuditResult, SandboxConfig};
-    use anyhow::Result;
+    use anyhow::{Result, bail};
 
     pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
         let _ = config;
-        Ok(())
+        bail!(
+            "OS-level renderer sandboxing is not yet implemented on this platform; failing closed"
+        )
     }
 
     pub(super) fn run_sandbox_self_test_probes() -> SandboxAuditResult {
@@ -623,7 +628,8 @@ mod imp {
             passwd_blocked: false,
             ssh_blocked: false,
             direct_network_blocked: false,
-            detail: "Seatbelt SBPL enforcement is macOS-only; non-macOS no-op audit".to_owned(),
+            detail: "OS renderer sandbox enforcement is not yet implemented on this platform"
+                .to_owned(),
         }
     }
 

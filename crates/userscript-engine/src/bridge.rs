@@ -424,9 +424,12 @@ impl GmBridge {
                     .clone();
                 let validated_url =
                     validate_connect_target(&request.url, &page_origin, meta, &policy_snapshot)?;
-                let resp = execute_http_request(&validated_url, &request)
-                    .await
-                    .map_err(|e| BridgeError::Transport(e.to_string()))?;
+                let resp = execute_http_request(
+                    &validated_url,
+                    &request,
+                    policy_snapshot.allow_loopback_for_testing,
+                )
+                .await?;
                 Ok(GmBridgeResponse::Xhr(resp))
             }
             GmBridgeRequest::AddStyle { css } => {
@@ -607,20 +610,20 @@ pub fn build_isolated_world_bundle(
     let mut gm_obj_entries = Vec::new();
 
     // `GM_info` is always read-only and safe.
-    bindings.push_str(&format!("  const GM_info = Object.freeze({info_json});\n"));
+    bindings.push_str(&format!("  const GM_info = __freeze({info_json});\n"));
     gm_obj_entries.push("info: GM_info".to_owned());
 
     if meta.has_grant(&GmGrant::GetValue) {
         granted_apis.push("GM_getValue".to_owned());
         bindings.push_str(
-            "  const GM_getValue = (key, defVal) => (Object.prototype.hasOwnProperty.call(__kv, key) ? structuredClone(__kv[key]) : defVal);\n",
+            "  const GM_getValue = (key, defVal) => (__hasOwn.call(__kv, key) ? __clone(__kv[key]) : defVal);\n",
         );
         gm_obj_entries.push("getValue: async (k, d) => GM_getValue(k, d)".to_owned());
     }
     if meta.has_grant(&GmGrant::SetValue) {
         granted_apis.push("GM_setValue".to_owned());
         bindings.push_str(
-            "  const GM_setValue = (key, value) => { __kv[String(key)] = structuredClone(value); __ipc({ op: 'set_value', key: String(key), value }); };\n",
+            "  const GM_setValue = (key, value) => { __kv[String(key)] = __clone(value); __ipc({ op: 'set_value', key: String(key), value }); };\n",
         );
         gm_obj_entries.push("setValue: async (k, v) => GM_setValue(k, v)".to_owned());
     }
@@ -633,7 +636,7 @@ pub fn build_isolated_world_bundle(
     }
     if meta.has_grant(&GmGrant::ListValues) {
         granted_apis.push("GM_listValues".to_owned());
-        bindings.push_str("  const GM_listValues = () => Object.keys(__kv);\n");
+        bindings.push_str("  const GM_listValues = () => __keys(__kv);\n");
         gm_obj_entries.push("listValues: async () => GM_listValues()".to_owned());
     }
     if meta.has_grant(&GmGrant::XmlHttpRequest) {
@@ -674,7 +677,7 @@ pub fn build_isolated_world_bundle(
     if meta.has_grant(&GmGrant::GetResourceText) {
         granted_apis.push("GM_getResourceText".to_owned());
         bindings.push_str(
-            "  const GM_getResourceText = (name) => (Object.prototype.hasOwnProperty.call(__res, name) ? __res[name] : null);\n",
+            "  const GM_getResourceText = (name) => (__hasOwn.call(__res, name) ? __res[name] : null);\n",
         );
         gm_obj_entries.push("getResourceText: async (n) => GM_getResourceText(n)".to_owned());
     }
@@ -686,19 +689,20 @@ pub fn build_isolated_world_bundle(
         gm_obj_entries.push("getResourceUrl: (n) => GM_getResourceURL(n)".to_owned());
     }
 
-    // Safe structured-clone `unsafeWindow` bridge: NEVER exposes GM_* closures to page JS!
+    // Safe structured-clone `unsafeWindow` bridge: NEVER exposes GM_* closures or host dispatchers!
     let unsafe_window_binding = if meta.has_grant(&GmGrant::UnsafeWindow) {
         granted_apis.push("unsafeWindow".to_owned());
-        "  const unsafeWindow = new Proxy(Object.create(null), {\n\
+        "  const __isBlockedBridgeProp = (prop) => typeof prop === 'string' && (prop.startsWith('GM') || prop === '__rbGmIpc' || prop === '__rbPrivateUserscriptDispatch' || prop.startsWith('__rb'));\n\
+           const unsafeWindow = new Proxy(__create(null), {\n\
              get(_t, prop) {\n\
-               if (typeof prop === 'string' && prop.startsWith('GM')) return undefined;\n\
+               if (__isBlockedBridgeProp(prop)) return undefined;\n\
                const raw = globalThis[prop];\n\
                if (typeof raw === 'function') return undefined;\n\
-               try { return structuredClone(raw); } catch { return undefined; }\n\
+               try { return __clone(raw); } catch { return undefined; }\n\
              },\n\
              set(_t, prop, val) {\n\
-               if (typeof prop === 'string' && (prop.startsWith('GM') || prop === '__rbGmIpc')) return false;\n\
-               try { globalThis[prop] = structuredClone(val); return true; } catch { return false; }\n\
+               if (__isBlockedBridgeProp(prop)) return false;\n\
+               try { globalThis[prop] = __clone(val); return true; } catch { return false; }\n\
              }\n\
            });\n"
     } else {
@@ -710,21 +714,30 @@ pub fn build_isolated_world_bundle(
         requires_concat.push_str(&format!("  /* @require #{idx} */\n{req_src}\n"));
     }
 
+    // Emit a self-contained closure factory that NEVER reads a dispatcher from `globalThis`.
+    // The native isolated-world host invokes it directly with a closure-private dispatcher & nonce.
     let js_source = format!(
         "/* rust-browser isolated userscript world: {script_id} */\n\
-         (function(__rbHostDispatch) {{\n\
+         (function(__rbHostDispatch, __rbSessionNonce) {{\n\
            'use strict';\n\
+           const __freeze = Object.freeze;\n\
+           const __assign = Object.assign;\n\
+           const __create = Object.create;\n\
+           const __keys = Object.keys;\n\
+           const __hasOwn = Object.prototype.hasOwnProperty;\n\
+           const __clone = typeof structuredClone === 'function' ? structuredClone : (v) => JSON.parse(JSON.stringify(v));\n\
+           const __Promise = Promise;\n\
            const __scriptId = {script_id_json};\n\
-           const __kv = Object.assign(Object.create(null), {kv_json});\n\
-           const __res = Object.freeze(Object.assign(Object.create(null), {res_json}));\n\
-           const __ipc = (payload) => typeof __rbHostDispatch === 'function' ? __rbHostDispatch(__scriptId, payload) : Promise.resolve(null);\n\
+           const __kv = __assign(__create(null), {kv_json});\n\
+           const __res = __freeze(__assign(__create(null), {res_json}));\n\
+           const __ipc = (payload) => typeof __rbHostDispatch === 'function' ? __rbHostDispatch(__scriptId, __rbSessionNonce, payload) : __Promise.resolve(null);\n\
          {bindings}\
-           const GM = Object.freeze({{ {gm_entries} }});\n\
+           const GM = __freeze({{ {gm_entries} }});\n\
          {unsafe_window_binding}\
          {requires_concat}\
            /* === UserScript Body === */\n\
          {body}\n\
-         }})(typeof __rbPrivateUserscriptDispatch === 'function' ? __rbPrivateUserscriptDispatch : undefined);\n",
+         }})\n",
         script_id = meta.script_id,
         gm_entries = gm_obj_entries.join(", "),
         body = script.body_source,
@@ -739,11 +752,17 @@ pub fn build_isolated_world_bundle(
     })
 }
 
-async fn execute_http_request(url: &Url, req: &GmXhrRequest) -> Result<GmXhrResponse> {
+const MAX_XHR_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+async fn execute_http_request(
+    url: &Url,
+    req: &GmXhrRequest,
+    allow_loopback_for_testing: bool,
+) -> std::result::Result<GmXhrResponse, BridgeError> {
     let scheme = url.scheme();
     let host = url
         .host_str()
-        .ok_or_else(|| anyhow!("missing host"))?
+        .ok_or_else(|| BridgeError::InvalidUrl(url.to_string()))?
         .to_owned();
     let connect_host = host
         .strip_prefix('[')
@@ -752,19 +771,68 @@ async fn execute_http_request(url: &Url, req: &GmXhrRequest) -> Result<GmXhrResp
         .to_owned();
     let port = url
         .port_or_known_default()
-        .ok_or_else(|| anyhow!("missing port"))?;
+        .ok_or_else(|| BridgeError::InvalidUrl(url.to_string()))?;
     let mut path_and_query = url.path().to_owned();
     if let Some(q) = url.query() {
         path_and_query.push('?');
         path_and_query.push_str(q);
     }
 
-    let method = req.method.trim().to_ascii_uppercase();
-    let method = if method.is_empty() {
-        "GET".to_owned()
+    // Strict RFC 9110 HTTP method allowlist (prevents HTTP request smuggling via method injection).
+    let method_upper = req.method.trim().to_ascii_uppercase();
+    let method = if method_upper.is_empty() {
+        "GET"
     } else {
-        method
+        match method_upper.as_str() {
+            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => {
+                method_upper.as_str()
+            }
+            other => {
+                return Err(BridgeError::SsrfBlocked {
+                    url: url.to_string(),
+                    reason: format!("disallowed HTTP method '{other}'"),
+                });
+            }
+        }
     };
+
+    // DNS-rebinding defense: resolve via `lookup_host`, validate EVERY resolved IP against SSRF
+    // rules, and connect directly to the validated SocketAddr.
+    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(15_000).clamp(250, 60_000));
+    let resolved_addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+        timeout,
+        tokio::net::lookup_host((connect_host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| BridgeError::Transport("DNS lookup timed out".to_owned()))?
+    .map_err(|e| BridgeError::Transport(format!("DNS lookup failed for {connect_host}: {e}")))?
+    .collect();
+
+    if resolved_addrs.is_empty() {
+        return Err(BridgeError::Transport(format!(
+            "DNS returned no addresses for {connect_host}"
+        )));
+    }
+    for addr in &resolved_addrs {
+        let ip = addr.ip();
+        let is_loopback = ip.is_loopback()
+            || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
+        if is_loopback {
+            if !allow_loopback_for_testing {
+                return Err(BridgeError::SsrfBlocked {
+                    url: url.to_string(),
+                    reason: format!("DNS resolved '{host}' to loopback IP {ip}"),
+                });
+            }
+        } else if is_forbidden_non_loopback_ip(ip) {
+            return Err(BridgeError::SsrfBlocked {
+                url: url.to_string(),
+                reason: format!("DNS resolved '{host}' to forbidden non-global IP {ip}"),
+            });
+        }
+    }
+    let validated_addr = resolved_addrs[0];
+
     let body_bytes = req.body.as_deref().unwrap_or("").as_bytes();
     let mut head = format!(
         "{method} {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n"
@@ -789,12 +857,10 @@ async fn execute_http_request(url: &Url, req: &GmXhrRequest) -> Result<GmXhrResp
     wire.extend_from_slice(head.as_bytes());
     wire.extend_from_slice(body_bytes);
 
-    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(15_000).clamp(250, 60_000));
-
     let raw_resp = tokio::time::timeout(timeout, async {
-        let tcp = TcpStream::connect((connect_host.as_str(), port))
+        let tcp = TcpStream::connect(validated_addr)
             .await
-            .with_context(|| format!("connecting to {host}:{port}"))?;
+            .with_context(|| format!("connecting to {host} ({validated_addr})"))?;
         let mut buf = Vec::new();
         if scheme == "https" {
             let mut roots = rustls::RootCertStore::empty();
@@ -811,23 +877,37 @@ async fn execute_http_request(url: &Url, req: &GmXhrRequest) -> Result<GmXhrResp
             let mut tls = connector.connect(server_name, tcp).await?;
             tls.write_all(&wire).await?;
             tls.flush().await?;
-            tls.read_to_end(&mut buf).await?;
+            tls.take(MAX_XHR_RESPONSE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .await?;
         } else {
             let mut stream = tcp;
             stream.write_all(&wire).await?;
             stream.flush().await?;
-            stream.read_to_end(&mut buf).await?;
+            stream
+                .take(MAX_XHR_RESPONSE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .await?;
+        }
+        if buf.len() as u64 > MAX_XHR_RESPONSE_BYTES {
+            anyhow::bail!("GM_xmlhttpRequest response exceeded {MAX_XHR_RESPONSE_BYTES} bytes");
         }
         Ok::<Vec<u8>, anyhow::Error>(buf)
     })
     .await
-    .context("GM_xmlhttpRequest timed out")??;
+    .map_err(|_| BridgeError::Transport("GM_xmlhttpRequest timed out".to_owned()))?
+    .map_err(|e| BridgeError::Transport(e.to_string()))?;
 
     let mut headers_buf = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut headers_buf);
-    let body_offset = match resp.parse(&raw_resp)? {
+    let body_offset = match resp
+        .parse(&raw_resp)
+        .map_err(|e| BridgeError::Transport(e.to_string()))?
+    {
         httparse::Status::Complete(n) => n,
-        httparse::Status::Partial => anyhow::bail!("truncated HTTP response"),
+        httparse::Status::Partial => {
+            return Err(BridgeError::Transport("truncated HTTP response".to_owned()));
+        }
     };
     let status = resp.code.unwrap_or(500);
     let mut response_headers = BTreeMap::new();

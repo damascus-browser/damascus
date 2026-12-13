@@ -187,6 +187,7 @@ fn main() -> Result<()> {
     let frame_interval = Duration::from_micros(8_333);
     let mut next_tick = Instant::now();
     let mut running = true;
+    let mut control_closed_or_shutdown = false;
     let mut needs_present = false;
     let mut animating_frames_left: u32 = 0;
     let mut telemetry_tick: u64 = 0;
@@ -200,12 +201,18 @@ fn main() -> Result<()> {
             match ipc_rx.recv_timeout(timeout) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    control_closed_or_shutdown = true;
+                    break;
+                }
             }
         } else {
             match ipc_rx.recv() {
                 Ok(ev) => Some(ev),
-                Err(_) => break,
+                Err(_) => {
+                    control_closed_or_shutdown = true;
+                    break;
+                }
             }
         };
 
@@ -528,12 +535,14 @@ fn main() -> Result<()> {
                             });
                         }
                         let _ = control.tx.send(EngineToShell::ShutdownAck);
+                        control_closed_or_shutdown = true;
                         running = false;
                         break;
                     }
                 },
                 IpcEvent::Closed => {
                     warn!("control channel closed by shell; exiting engine-host");
+                    control_closed_or_shutdown = true;
                     running = false;
                     break;
                 }
@@ -563,9 +572,15 @@ fn main() -> Result<()> {
                     #[cfg(target_os = "macos")]
                     if let (Some(sender), Some(surface)) = (&surface_sender, renderer.front_surface())
                     {
-                        if let Err(e) = sender.send_surface(meta, surface) {
-                            warn!(?e, "surface channel closed; exiting engine-host");
-                            break;
+                        match sender.send_surface(meta, surface) {
+                            Ok(browser_ipc::mach_surface::SendSurfaceOutcome::Sent) => {}
+                            Ok(browser_ipc::mach_surface::SendSurfaceOutcome::TimedOut) => {
+                                tracing::debug!("Mach surface queue full; dropped frame cleanly");
+                            }
+                            Err(e) => {
+                                warn!(?e, "surface channel closed; exiting engine-host");
+                                break;
+                            }
                         }
                     } else {
                         let _ = control.tx.send(EngineToShell::FrameReady { frame: meta });
@@ -605,7 +620,10 @@ fn main() -> Result<()> {
         }
     }
 
-    let _ = ipc_reader.join();
+    drop(control.tx);
+    if control_closed_or_shutdown {
+        let _ = ipc_reader.join();
+    }
     Ok(())
 }
 

@@ -188,6 +188,7 @@ impl GbdtEnsemble {
 /// Updates in `<0.05 ms` on every user Block/Allow correction with L1 sparsity
 /// and L2 stability so noisy clicks do not cause catastrophic drift.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "RawFtrlOnlineResidual")]
 pub struct FtrlOnlineResidual {
     pub alpha: f32,
     pub beta: f32,
@@ -197,6 +198,54 @@ pub struct FtrlOnlineResidual {
     pub z: Vec<f32>,
     pub n: Vec<f32>,
     pub update_count: u64,
+}
+
+#[derive(Deserialize)]
+struct RawFtrlOnlineResidual {
+    alpha: f32,
+    beta: f32,
+    lambda1: f32,
+    lambda2: f32,
+    z: Vec<f32>,
+    n: Vec<f32>,
+    update_count: u64,
+}
+
+impl TryFrom<RawFtrlOnlineResidual> for FtrlOnlineResidual {
+    type Error = String;
+
+    fn try_from(raw: RawFtrlOnlineResidual) -> Result<Self, Self::Error> {
+        let expected = FEATURE_COUNT + 1;
+        if raw.z.len() != expected || raw.n.len() != expected {
+            return Err(format!(
+                "invalid FTRL vector lengths (z={}, n={}, expected {expected})",
+                raw.z.len(),
+                raw.n.len()
+            ));
+        }
+        if !raw.alpha.is_finite()
+            || raw.alpha <= 0.0
+            || !raw.beta.is_finite()
+            || raw.beta < 0.0
+            || !raw.lambda1.is_finite()
+            || raw.lambda1 < 0.0
+            || !raw.lambda2.is_finite()
+            || raw.lambda2 < 0.0
+            || raw.z.iter().any(|v| !v.is_finite())
+            || raw.n.iter().any(|v| !v.is_finite() || *v < 0.0)
+        {
+            return Err("non-finite or invalid FTRL hyperparameters/weights".to_owned());
+        }
+        Ok(Self {
+            alpha: raw.alpha,
+            beta: raw.beta,
+            lambda1: raw.lambda1,
+            lambda2: raw.lambda2,
+            z: raw.z,
+            n: raw.n,
+            update_count: raw.update_count,
+        })
+    }
 }
 
 impl Default for FtrlOnlineResidual {
@@ -222,13 +271,18 @@ impl FtrlOnlineResidual {
 
     #[inline]
     fn weight_at(&self, i: usize) -> f32 {
-        let zi = self.z[i];
-        if zi.abs() <= self.lambda1 {
+        let Some(&zi) = self.z.get(i) else {
+            return 0.0;
+        };
+        let Some(&ni) = self.n.get(i) else {
+            return 0.0;
+        };
+        if zi.abs() <= self.lambda1 || self.alpha <= 0.0 {
             0.0
         } else {
             let sign = if zi < 0.0 { -1.0 } else { 1.0 };
             -(zi - sign * self.lambda1)
-                / ((self.beta + self.n[i].sqrt()) / self.alpha + self.lambda2)
+                / ((self.beta + ni.max(0.0).sqrt()) / self.alpha + self.lambda2)
         }
     }
 
@@ -253,26 +307,32 @@ impl FtrlOnlineResidual {
         target_block: bool,
         sample_weight: f32,
     ) {
+        if self.z.len() < FEATURE_COUNT + 1 || self.n.len() < FEATURE_COUNT + 1 || self.alpha <= 0.0
+        {
+            return;
+        }
         let y = if target_block { 1.0 } else { 0.0 };
         let grad_base = (pred_prob - y) * sample_weight.max(0.1);
 
         // Update each active feature coordinate + bias coordinate.
         for i in 0..=FEATURE_COUNT {
-            let x = if i == FEATURE_COUNT {
-                1.0
-            } else {
-                features[i]
-            };
+            let x = features.get(i).copied().unwrap_or(1.0);
             if x == 0.0 {
                 continue;
             }
             let g = grad_base * x;
             let w = self.weight_at(i);
-            let n_old = self.n[i];
+            let Some(n_slot) = self.n.get_mut(i) else {
+                continue;
+            };
+            let Some(z_slot) = self.z.get_mut(i) else {
+                continue;
+            };
+            let n_old = *n_slot;
             let n_new = n_old + g * g;
             let sigma = (n_new.sqrt() - n_old.sqrt()) / self.alpha;
-            self.z[i] += g - sigma * w;
-            self.n[i] = n_new;
+            *z_slot += g - sigma * w;
+            *n_slot = n_new;
         }
         self.update_count += 1;
     }

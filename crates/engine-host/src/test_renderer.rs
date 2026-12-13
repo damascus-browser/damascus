@@ -98,14 +98,21 @@ impl TestTabState {
                 self.frame_intervals_us.pop_front();
             }
             self.frame_intervals_us.push_back(interval_us);
+        }
+    }
+
+    fn pacing_snapshot(&self) -> FramePacingMetrics {
+        let mut metrics = self.pacing;
+        if !self.frame_intervals_us.is_empty() {
             let sum: u64 = self.frame_intervals_us.iter().sum();
             let count = self.frame_intervals_us.len() as u64;
-            self.pacing.avg_frame_interval_us = sum / count.max(1);
+            metrics.avg_frame_interval_us = sum / count.max(1);
             let mut sorted: Vec<u64> = self.frame_intervals_us.iter().copied().collect();
             sorted.sort_unstable();
             let p95_idx = ((sorted.len() * 95) / 100).min(sorted.len().saturating_sub(1));
-            self.pacing.p95_frame_interval_us = sorted[p95_idx];
+            metrics.p95_frame_interval_us = sorted[p95_idx];
         }
+        metrics
     }
 
     fn current_nav(&self) -> &NavigationState {
@@ -430,7 +437,7 @@ impl TestRenderer {
     #[must_use]
     #[allow(dead_code)]
     pub fn frame_pacing_metrics(&self, tab_id: TabId) -> Option<FramePacingMetrics> {
-        self.tabs.get(&tab_id).map(|t| t.pacing)
+        self.tabs.get(&tab_id).map(TestTabState::pacing_snapshot)
     }
 
     /// Returns the most recently painted `IOSurface` on macOS for zero-copy Mach-port presentation.

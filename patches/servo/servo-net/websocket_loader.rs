@@ -400,6 +400,16 @@ async fn connect_ws_tcp_or_proxy(domain: &str, port: u16) -> Result<TcpStream, E
         }
     };
     let proxy_uri = proxy_uri.trim();
+    if domain.is_empty()
+        || domain.bytes().any(|b| {
+            b == b'\r' || b == b'\n' || b.is_ascii_control() || b.is_ascii_whitespace()
+        })
+    {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid characters in WebSocket target host",
+        )));
+    }
     if proxy_uri.is_empty() {
         return TcpStream::connect((domain, port)).await.map_err(Error::Io);
     }
@@ -431,7 +441,24 @@ async fn connect_ws_tcp_or_proxy(domain: &str, port: u16) -> Result<TcpStream, E
     } else {
         format!("{domain}:{port}")
     };
-    let connect_req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    let proxy_auth_header = if !parsed_proxy.username().is_empty() || parsed_proxy.password().is_some()
+    {
+        let user = percent_decode_proxy_userinfo(parsed_proxy.username());
+        let pass = percent_decode_proxy_userinfo(parsed_proxy.password().unwrap_or(""));
+        let mut creds = Vec::with_capacity(user.len() + 1 + pass.len());
+        creds.extend_from_slice(&user);
+        creds.push(b':');
+        creds.extend_from_slice(&pass);
+        format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            encode_proxy_basic_base64(&creds)
+        )
+    } else {
+        String::new()
+    };
+    let connect_req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{proxy_auth_header}\r\n"
+    );
     stream
         .write_all(connect_req.as_bytes())
         .await
@@ -475,4 +502,56 @@ async fn connect_ws_tcp_or_proxy(domain: &str, port: u16) -> Result<TcpStream, E
     }
 
     Ok(stream)
+}
+
+fn percent_decode_proxy_userinfo(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn encode_proxy_basic_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }

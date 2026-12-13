@@ -376,18 +376,15 @@ const fn default_true() -> bool {
     true
 }
 
-/// Captures the active `browser-shell` macOS window to a PNG file via `screencapture -x -o -l <id>`,
-/// falling back to compositing `gpui::Window::render_to_image()` (GPUI's `CAMetalLayer` chrome,
-/// tabs, omnibox, and popovers) over AppKit's `NSView::cacheDisplayInRect:toBitmapImageRep:`
-/// (traffic lights + `IOSurface` `CALayer` viewport) when Screen Recording TCC is unavailable.
+/// Extracts the active macOS `NSWindow::windowNumber` on the main thread so `screencapture`
+/// can execute off the GPUI UI thread without blocking 120Hz compositing or input dispatch.
 #[cfg(target_os = "macos")]
-pub fn capture_active_window_png(path: &Path, gpui_window: Option<&gpui::Window>) -> Result<()> {
+pub fn active_macos_window_number() -> Result<isize> {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSBitmapFormat, NSBitmapImageFileType};
-    use objc2_foundation::{NSDictionary, NSString};
+    use objc2_app_kit::NSApplication;
 
     let mtm = MainThreadMarker::new()
-        .ok_or_else(|| anyhow::anyhow!("capture_active_window_png must run on macOS main thread"))?;
+        .ok_or_else(|| anyhow::anyhow!("active_macos_window_number must run on macOS main thread"))?;
     let app = NSApplication::sharedApplication(mtm);
     let win = app
         .keyWindow()
@@ -398,7 +395,13 @@ pub fn capture_active_window_png(path: &Path, gpui_window: Option<&gpui::Window>
     if window_number <= 0 {
         bail!("invalid NSWindow windowNumber={window_number}");
     }
+    Ok(window_number)
+}
 
+/// Runs `screencapture -x -o -l <window_number> <path>` off the UI thread, returning `Ok(true)`
+/// when a non-empty PNG was written (or `Ok(false)` when Screen Recording TCC blocked capture).
+#[cfg(target_os = "macos")]
+pub fn run_screencapture_to_png(window_number: isize, path: &Path) -> Result<bool> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -412,7 +415,34 @@ pub fn capture_active_window_png(path: &Path, gpui_window: Option<&gpui::Window>
         .context("failed to execute macOS screencapture")?;
 
     if status.success() && path.is_file() {
-        return Ok(());
+        return Ok(true);
+    }
+    let _ = fs::remove_file(path);
+    Ok(false)
+}
+
+/// Main-thread fallback capture compositing GPUI chrome over AppKit's `NSView` bitmap when
+/// macOS Screen Recording TCC blocks `screencapture`.
+#[cfg(target_os = "macos")]
+pub fn capture_window_fallback_png(path: &Path, gpui_window: Option<&gpui::Window>) -> Result<()> {
+    use objc2::MainThreadMarker;
+    #[cfg(any(test, feature = "test-support"))]
+    use objc2_app_kit::NSBitmapFormat;
+    use objc2_app_kit::{NSApplication, NSBitmapImageFileType};
+    use objc2_foundation::{NSDictionary, NSString};
+
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| anyhow::anyhow!("capture_window_fallback_png must run on macOS main thread"))?;
+    let app = NSApplication::sharedApplication(mtm);
+    let win = app
+        .keyWindow()
+        .or_else(|| app.mainWindow())
+        .or_else(|| app.windows().iter().next())
+        .ok_or_else(|| anyhow::anyhow!("no active NSWindow available for capture"))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
 
     // Fallback when macOS Screen Recording TCC blocks `screencapture` in automated subshells.
@@ -428,6 +458,10 @@ pub fn capture_active_window_png(path: &Path, gpui_window: Option<&gpui::Window>
         .ok_or_else(|| anyhow::anyhow!("bitmapImageRepForCachingDisplayInRect returned nil"))?;
     target_view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
 
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = gpui_window;
+
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(window) = gpui_window
         && let Ok(gpui_img) = window.render_to_image()
     {
@@ -542,6 +576,17 @@ pub fn capture_active_window_png(path: &Path, gpui_window: Option<&gpui::Window>
     let bytes = unsafe { png_data.as_bytes_unchecked() };
     fs::write(path, bytes).with_context(|| format!("failed to write PNG '{}'", path.display()))?;
     Ok(())
+}
+
+/// Captures the active window into a PNG file at `path`, preferring `screencapture` and falling
+/// back to in-process AppKit/GPUI compositing when Screen Recording TCC is unavailable.
+#[cfg(target_os = "macos")]
+pub fn capture_active_window_png(path: &Path, gpui_window: Option<&gpui::Window>) -> Result<()> {
+    let window_number = active_macos_window_number()?;
+    if run_screencapture_to_png(window_number, path)? {
+        return Ok(());
+    }
+    capture_window_fallback_png(path, gpui_window)
 }
 
 #[cfg(not(target_os = "macos"))]

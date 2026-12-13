@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, info, warn};
 
@@ -19,8 +19,11 @@ use tokio::net::{UnixListener, UnixStream};
 /// Default socket filename placed inside `<profile_dir>`.
 pub const BUS_SOCKET_FILENAME: &str = "instrumentation.sock";
 
+/// Hard upper bound (4 MiB) for a single NDJSON line over the Instrumentation Bus.
+pub const MAX_NDJSON_LINE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Resolves the Instrumentation Bus Unix socket path from explicit `--bus-socket`,
-/// `<profile_dir>/instrumentation.sock`, or `$TMPDIR/rust-browser-<pid>.sock`.
+/// `<profile_dir>/instrumentation.sock`, or a private per-PID `$TMPDIR/rust-browser-<pid>/instrumentation.sock`.
 #[must_use]
 pub fn resolve_bus_socket_path(
     explicit: Option<&Path>,
@@ -32,7 +35,22 @@ pub fn resolve_bus_socket_path(
     if let Some(dir) = profile_dir {
         return dir.join(BUS_SOCKET_FILENAME);
     }
-    std::env::temp_dir().join(format!("rust-browser-{}.sock", std::process::id()))
+    std::env::temp_dir()
+        .join(format!("rust-browser-{}", std::process::id()))
+        .join(BUS_SOCKET_FILENAME)
+}
+
+/// Reads a single newline-delimited line capped at `MAX_NDJSON_LINE_BYTES` to prevent OOM DoS.
+pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut String,
+) -> Result<usize> {
+    buf.clear();
+    let n = reader.take(MAX_NDJSON_LINE_BYTES + 1).read_line(buf).await?;
+    if n as u64 > MAX_NDJSON_LINE_BYTES && !buf.ends_with('\n') {
+        anyhow::bail!("NDJSON frame exceeded maximum allowed size ({MAX_NDJSON_LINE_BYTES} bytes)");
+    }
+    Ok(n)
 }
 
 /// NDJSON request envelope sent over the `0600` Instrumentation Bus socket.
@@ -273,7 +291,7 @@ async fn handle_unix_connection(
     loop {
         line.clear();
         tokio::select! {
-            read_res = reader.read_line(&mut line) => {
+            read_res = read_bounded_line(&mut reader, &mut line) => {
                 let n = read_res?;
                 if n == 0 {
                     break;
@@ -453,7 +471,7 @@ impl BusClient {
         let mut line = String::new();
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).await?;
+            let n = read_bounded_line(&mut reader, &mut line).await?;
             anyhow::ensure!(n > 0, "Instrumentation Bus closed connection before reply");
             let trimmed = line.trim();
             if trimmed.is_empty() {

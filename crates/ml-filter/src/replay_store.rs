@@ -58,21 +58,38 @@ impl std::fmt::Debug for EncryptedReplayStore {
 
 impl EncryptedReplayStore {
     /// Opens or creates an encrypted SQLite replay buffer at `db_path` using a `0600`
-    /// profile master key file at `key_path`.
+    /// profile master key file at `key_path` inside a `0700` directory.
     pub fn open(db_path: &Path, key_path: &Path, max_entries: usize) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let master_key = load_or_create_key_file(key_path)?;
         let derived_key = derive_replay_subkey(&master_key)?;
         let conn = Connection::open(db_path)
             .with_context(|| format!("opening encrypted replay store at {}", db_path.display()))?;
+        let store = Self::init_with_conn(conn, derived_key, max_entries)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+            let perms = std::fs::Permissions::from_mode(0o600);
+            let _ = std::fs::set_permissions(db_path, perms.clone());
+            for suffix in ["-wal", "-shm"] {
+                let mut name = db_path.as_os_str().to_os_string();
+                name.push(suffix);
+                let sidecar = std::path::PathBuf::from(name);
+                if sidecar.exists() {
+                    let _ = std::fs::set_permissions(&sidecar, perms.clone());
+                }
+            }
         }
-        Self::init_with_conn(conn, derived_key, max_entries)
+        Ok(store)
     }
 
     /// Creates an in-memory encrypted replay store with an ephemeral random key (ideal for tests/ephemeral tabs).
@@ -215,22 +232,33 @@ fn derive_replay_subkey(master_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
     Ok(subkey)
 }
 
+fn read_existing_key_file(key_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    let bytes = Zeroizing::new(std::fs::read(key_path)?);
+    if bytes.len() != 32 {
+        return Err(anyhow!(
+            "invalid replay key file length ({} bytes, expected 32)",
+            bytes.len()
+        ));
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
 fn load_or_create_key_file(key_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     if key_path.is_file() {
-        let bytes = Zeroizing::new(std::fs::read(key_path)?);
-        if bytes.len() != 32 {
-            return Err(anyhow!(
-                "invalid replay key file length ({} bytes, expected 32)",
-                bytes.len()
-            ));
-        }
-        let mut out = Zeroizing::new([0u8; 32]);
-        out.copy_from_slice(&bytes);
-        return Ok(out);
+        return read_existing_key_file(key_path);
     }
 
-    if let Some(parent) = key_path.parent() {
+    if let Some(parent) = key_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let mut key = Zeroizing::new([0u8; 32]);
     rand::rng().fill_bytes(&mut *key);
@@ -238,17 +266,26 @@ fn load_or_create_key_file(key_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(key_path)?;
-        file.write_all(&*key)?;
-        file.sync_all()?;
+            .open(key_path)
+        {
+            Ok(mut file) => {
+                file.write_all(&*key)?;
+                file.sync_all()?;
+                Ok(key)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                read_existing_key_file(key_path)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
     #[cfg(not(unix))]
     {
         std::fs::write(key_path, *key)?;
+        Ok(key)
     }
-    Ok(key)
 }

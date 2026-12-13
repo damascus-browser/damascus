@@ -330,14 +330,16 @@ impl UserVerificationGate for PolkitUvGate {
                 "Polkit `pkcheck` binary not found for Linux user verification".to_owned(),
             ));
         };
-        let pid = std::process::id().to_string();
-        debug!(%reason, %pid, "requesting Polkit user verification");
+        let pid = std::process::id();
+        // Bind to (pid, start_time, uid) per pkcheck(1) to prevent PID-reuse races.
+        let process_spec = linux_polkit_process_spec(pid);
+        debug!(%reason, %process_spec, "requesting Polkit user verification");
         let output = tokio::process::Command::new(pkcheck)
             .args([
                 "--action-id",
-                "org.freedesktop.policykit.exec",
+                "org.rustbrowser.passkey.verify",
                 "--process",
-                &pid,
+                &process_spec,
                 "--allow-user-interaction",
             ])
             .output()
@@ -372,15 +374,76 @@ pub fn default_platform_uv_gate() -> Arc<dyn UserVerificationGate> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredHmacSecretRecord {
-    cred_with_uv: Vec<u8>,
-    cred_without_uv: Option<Vec<u8>>,
+#[cfg(not(target_os = "macos"))]
+fn linux_polkit_process_spec(pid: u32) -> String {
+    // SAFETY: `geteuid` is always safe on Unix.
+    let uid = unsafe { libc::geteuid() };
+    let start_time = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|stat| {
+            // Comm field can contain spaces inside parentheses; start after final ')'.
+            let after_comm = stat.rsplit_once(')')?.1;
+            // Field 22 (starttime) is index 19 after field 2 (comm).
+            after_comm.split_whitespace().nth(19).map(str::to_owned)
+        })
+        .unwrap_or_else(|| "0".to_owned());
+    format!("{pid},{start_time},{uid}")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+const PASSKEY_DB_AEAD_MAGIC: &[u8; 6] = b"RBPK1\0";
+
+mod serde_zeroizing_bytes {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(val: &Zeroizing<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        val.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+        Vec::<u8>::deserialize(d).map(Zeroizing::new)
+    }
+}
+
+mod serde_opt_zeroizing_bytes {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(
+        val: &Option<Zeroizing<Vec<u8>>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        val.as_deref().map(Vec::as_slice).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, D::Error> {
+        Option::<Vec<u8>>::deserialize(d).map(|opt| opt.map(Zeroizing::new))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredHmacSecretRecord {
+    #[serde(with = "serde_zeroizing_bytes")]
+    cred_with_uv: zeroize::Zeroizing<Vec<u8>>,
+    #[serde(with = "serde_opt_zeroizing_bytes")]
+    cred_without_uv: Option<zeroize::Zeroizing<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for StoredHmacSecretRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredHmacSecretRecord")
+            .field("cred_with_uv", &"[REDACTED]")
+            .field("cred_without_uv", &self.cred_without_uv.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct StoredPasskeyRecord {
-    key_cbor: Vec<u8>,
+    #[serde(with = "serde_zeroizing_bytes")]
+    key_cbor: zeroize::Zeroizing<Vec<u8>>,
     credential_id: Vec<u8>,
     rp_id: String,
     user_handle: Option<Vec<u8>>,
@@ -390,13 +453,24 @@ struct StoredPasskeyRecord {
     hmac_secret: Option<StoredHmacSecretRecord>,
 }
 
+impl std::fmt::Debug for StoredPasskeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredPasskeyRecord")
+            .field("key_cbor", &"[REDACTED]")
+            .field("rp_id", &self.rp_id)
+            .field("username", &self.username)
+            .finish()
+    }
+}
+
 impl StoredPasskeyRecord {
     fn from_passkey(pk: &Passkey) -> Result<Self, StatusCode> {
-        let key_cbor = pk
-            .key
-            .clone()
-            .to_vec()
-            .map_err(|_| StatusCode::from(Ctap2Error::Other))?;
+        let key_cbor = zeroize::Zeroizing::new(
+            pk.key
+                .clone()
+                .to_vec()
+                .map_err(|_| StatusCode::from(Ctap2Error::Other))?,
+        );
         Ok(Self {
             key_cbor,
             credential_id: pk.credential_id.to_vec(),
@@ -407,8 +481,11 @@ impl StoredPasskeyRecord {
             counter: pk.counter,
             hmac_secret: pk.extensions.hmac_secret.as_ref().map(|h| {
                 StoredHmacSecretRecord {
-                    cred_with_uv: h.cred_with_uv.clone(),
-                    cred_without_uv: h.cred_without_uv.clone(),
+                    cred_with_uv: zeroize::Zeroizing::new(h.cred_with_uv.clone()),
+                    cred_without_uv: h
+                        .cred_without_uv
+                        .as_ref()
+                        .map(|b| zeroize::Zeroizing::new(b.clone())),
                 }
             }),
         })
@@ -427,31 +504,150 @@ impl StoredPasskeyRecord {
             counter: self.counter,
             extensions: CredentialExtensions {
                 hmac_secret: self.hmac_secret.as_ref().map(|h| StoredHmacSecret {
-                    cred_with_uv: h.cred_with_uv.clone(),
-                    cred_without_uv: h.cred_without_uv.clone(),
+                    cred_with_uv: (*h.cred_with_uv).clone(),
+                    cred_without_uv: h.cred_without_uv.as_deref().cloned(),
                 }),
             },
         })
     }
 }
 
-/// Persistent file-backed [`CredentialStore`] storing platform passkeys at
-/// `<profile_dir>/passkeys.db` with `0600` Unix permissions.
-#[derive(Debug, Clone)]
+fn passkey_key_file_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("passkeys.db"));
+    name.push(".key");
+    db_path.with_file_name(name)
+}
+
+fn load_or_create_passkey_aead_key(
+    db_path: &Path,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, CredentialError> {
+    use hkdf::Hkdf;
+    use rand::RngCore;
+    use sha2::Sha256;
+
+    let key_path = passkey_key_file_path(db_path);
+    if let Some(parent) = key_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let master = if key_path.is_file() {
+        read_passkey_key_file(&key_path)?
+    } else {
+        let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *raw);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&key_path) {
+            Ok(mut file) => {
+                file.write_all(&*raw)?;
+                file.sync_all()?;
+                raw
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                read_passkey_key_file(&key_path)?
+            }
+            Err(e) => return Err(CredentialError::Io(e)),
+        }
+    };
+
+    let hk = Hkdf::<Sha256>::new(Some(b"rust-browser-passkeys-v1"), &*master);
+    let mut subkey = zeroize::Zeroizing::new([0u8; 32]);
+    hk.expand(b"xsalsa20poly1305-passkeys-db", &mut *subkey)
+        .map_err(|_| CredentialError::Protocol {
+            code: None,
+            message: "HKDF subkey derivation failed for passkeys.db".to_owned(),
+        })?;
+    Ok(subkey)
+}
+
+fn read_passkey_key_file(key_path: &Path) -> Result<zeroize::Zeroizing<[u8; 32]>, CredentialError> {
+    let bytes = zeroize::Zeroizing::new(std::fs::read(key_path)?);
+    if bytes.len() != 32 {
+        return Err(CredentialError::Protocol {
+            code: None,
+            message: format!(
+                "corrupt passkey master key length ({} bytes) at {}",
+                bytes.len(),
+                key_path.display()
+            ),
+        });
+    }
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+/// Persistent AEAD-encrypted file-backed [`CredentialStore`] storing platform passkeys at
+/// `<profile_dir>/passkeys.db` (XSalsa20-Poly1305, `0600` Unix permissions).
+#[derive(Clone)]
 pub struct FilePasskeyStore {
     db_path: PathBuf,
+    aead_key: Arc<zeroize::Zeroizing<[u8; 32]>>,
     records: Arc<AsyncMutex<HashMap<Vec<u8>, StoredPasskeyRecord>>>,
 }
 
+impl std::fmt::Debug for FilePasskeyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilePasskeyStore")
+            .field("db_path", &self.db_path)
+            .field("aead_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl FilePasskeyStore {
-    /// Opens (or initializes) a file-backed passkey store at `db_path`.
+    /// Opens (or initializes) an AEAD-encrypted file-backed passkey store at `db_path`.
     pub fn open(db_path: PathBuf) -> Result<Self, CredentialError> {
+        use crypto_secretbox::aead::{Aead, KeyInit};
+        use crypto_secretbox::{Key, Nonce, XSalsa20Poly1305};
+
+        let aead_key = Arc::new(load_or_create_passkey_aead_key(&db_path)?);
         let records = if db_path.is_file() {
             let raw = std::fs::read(&db_path)?;
-            let list: Vec<StoredPasskeyRecord> =
-                serde_json::from_slice(&raw).map_err(|e| CredentialError::Protocol {
+            if raw.len() < PASSKEY_DB_AEAD_MAGIC.len() + 24
+                || &raw[..PASSKEY_DB_AEAD_MAGIC.len()] != PASSKEY_DB_AEAD_MAGIC
+            {
+                return Err(CredentialError::Protocol {
                     code: None,
-                    message: format!("corrupt passkeys.db at {}: {e}", db_path.display()),
+                    message: format!(
+                        "passkeys.db at {} is missing AEAD envelope header",
+                        db_path.display()
+                    ),
+                });
+            }
+            let nonce_start = PASSKEY_DB_AEAD_MAGIC.len();
+            let nonce_end = nonce_start + 24;
+            let cipher = XSalsa20Poly1305::new(Key::from_slice(&**aead_key));
+            let plaintext = zeroize::Zeroizing::new(
+                cipher
+                    .decrypt(Nonce::from_slice(&raw[nonce_start..nonce_end]), &raw[nonce_end..])
+                    .map_err(|_| CredentialError::Protocol {
+                        code: None,
+                        message: format!(
+                            "AEAD decryption/authentication failed for passkeys.db at {}",
+                            db_path.display()
+                        ),
+                    })?,
+            );
+            let list: Vec<StoredPasskeyRecord> =
+                serde_json::from_slice(&plaintext).map_err(|e| CredentialError::Protocol {
+                    code: None,
+                    message: format!("corrupt decrypted passkeys.db at {}: {e}", db_path.display()),
                 })?;
             list.into_iter()
                 .map(|r| (r.credential_id.clone(), r))
@@ -461,6 +657,7 @@ impl FilePasskeyStore {
         };
         Ok(Self {
             db_path,
+            aead_key,
             records: Arc::new(AsyncMutex::new(records)),
         })
     }
@@ -477,15 +674,38 @@ impl FilePasskeyStore {
 
     fn persist_snapshot(
         db_path: &Path,
+        aead_key: &[u8; 32],
         records: &HashMap<Vec<u8>, StoredPasskeyRecord>,
     ) -> Result<(), StatusCode> {
+        use crypto_secretbox::aead::{Aead, KeyInit};
+        use crypto_secretbox::{Key, Nonce, XSalsa20Poly1305};
+        use rand::RngCore;
+
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|_| StatusCode::from(Ctap2Error::Other))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let mut list: Vec<&StoredPasskeyRecord> = records.values().collect();
         list.sort_by(|a, b| a.credential_id.cmp(&b.credential_id));
-        let bytes =
-            serde_json::to_vec_pretty(&list).map_err(|_| StatusCode::from(Ctap2Error::Other))?;
+        let plaintext = zeroize::Zeroizing::new(
+            serde_json::to_vec(&list).map_err(|_| StatusCode::from(Ctap2Error::Other))?,
+        );
+        let mut nonce_bytes = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let cipher = XSalsa20Poly1305::new(Key::from_slice(aead_key));
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_slice())
+            .map_err(|_| StatusCode::from(Ctap2Error::Other))?;
+
+        let mut framed = Vec::with_capacity(PASSKEY_DB_AEAD_MAGIC.len() + 24 + ciphertext.len());
+        framed.extend_from_slice(PASSKEY_DB_AEAD_MAGIC);
+        framed.extend_from_slice(&nonce_bytes);
+        framed.extend_from_slice(&ciphertext);
+
         let tmp = db_path.with_extension(format!("db.{}.tmp", uuid::Uuid::new_v4().simple()));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -498,8 +718,8 @@ impl FilePasskeyStore {
             .open(&tmp)
             .map_err(|_| StatusCode::from(Ctap2Error::Other))?;
         if file
-            .write_all(&bytes)
-            .and_then(|()| file.flush())
+            .write_all(&framed)
+            .and_then(|()| file.sync_all())
             .is_err()
         {
             drop(file);
@@ -564,14 +784,14 @@ impl CredentialStore for FilePasskeyStore {
         let record = StoredPasskeyRecord::from_passkey(&cred)?;
         let mut guard = self.records.lock().await;
         guard.insert(record.credential_id.clone(), record);
-        Self::persist_snapshot(&self.db_path, &guard)
+        Self::persist_snapshot(&self.db_path, &self.aead_key, &guard)
     }
 
     async fn update_credential(&mut self, cred: &Self::PasskeyItem) -> Result<(), StatusCode> {
         let record = StoredPasskeyRecord::from_passkey(cred)?;
         let mut guard = self.records.lock().await;
         guard.insert(record.credential_id.clone(), record);
-        Self::persist_snapshot(&self.db_path, &guard)
+        Self::persist_snapshot(&self.db_path, &self.aead_key, &guard)
     }
 
     async fn get_info(&self) -> StoreInfo {
@@ -1448,6 +1668,16 @@ mod tests {
         );
 
         let db_file = dir.path().join(PLATFORM_PASSKEYS_DB_FILENAME);
+        let raw_db = std::fs::read(&db_file).expect("read encrypted passkeys.db");
+        assert!(
+            raw_db.starts_with(PASSKEY_DB_AEAD_MAGIC),
+            "passkeys.db must be AEAD-encrypted with RBPK1 header"
+        );
+        let raw_lossy = String::from_utf8_lossy(&raw_db);
+        assert!(
+            !raw_lossy.contains("login.example.com") && !raw_lossy.contains("alice@example.com"),
+            "passkeys.db must not contain plaintext RP or user data on disk"
+        );
         assert!(db_file.is_file());
         #[cfg(unix)]
         {

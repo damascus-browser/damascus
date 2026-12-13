@@ -386,12 +386,15 @@ impl LayaGuardAuditor {
             state_json,
             tier1_prior_prob: None,
         };
-        let mut guard = self
-            .manager
-            .lock()
-            .map_err(|_| anyhow::anyhow!("LayaGuardAuditor mutex poisoned"))?;
-        if let Some(decision) = guard.evaluate_at(&req, Instant::now())? {
-            return Ok(decision);
+        let prepared = {
+            let mut guard = self
+                .manager
+                .lock()
+                .map_err(|_| anyhow::anyhow!("LayaGuardAuditor mutex poisoned"))?;
+            guard.prepare_backend(req.category, Instant::now())?
+        };
+        if let Some((backend, tau)) = prepared {
+            return backend.evaluate(&req, tau);
         }
         // In Eco mode, fail-safe to cautious EscalateToUser for high-stakes audits if not loaded.
         Ok(LayaDecision {
