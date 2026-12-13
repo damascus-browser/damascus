@@ -309,6 +309,11 @@ mod imp {
             sbpl.push_str(&format!(
                 "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
             ));
+            // Strictly localhost-only UDP for in-process WebRTC loopback ICE/DTLS/SCTP (`libnice`),
+            // while keeping all external TCP/UDP destinations denied (`direct_network_blocked = true`).
+            sbpl.push_str("(allow network-bind (local udp \"localhost:*\"))\n");
+            sbpl.push_str("(allow network-inbound (local udp \"localhost:*\"))\n");
+            sbpl.push_str("(allow network-outbound (remote udp \"localhost:*\"))\n");
         }
 
         if let Some(port) = config.devtools_port {
@@ -1283,6 +1288,9 @@ mod tests {
         assert!(full_sbpl.contains("com.apple.metal"));
         assert!(full_sbpl.contains("com.apple.MTLCompilerService"));
         assert!(full_sbpl.contains("(allow network-outbound (remote ip \"localhost:41234\"))"));
+        assert!(full_sbpl.contains("(allow network-bind (local udp \"localhost:*\"))"));
+        assert!(full_sbpl.contains("(allow network-inbound (local udp \"localhost:*\"))"));
+        assert!(full_sbpl.contains("(allow network-outbound (remote udp \"localhost:*\"))"));
         assert!(full_sbpl.contains("(allow network-inbound (local ip \"localhost:41235\"))"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

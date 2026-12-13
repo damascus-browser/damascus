@@ -1,6 +1,6 @@
 //! Native macOS/Linux menu bar (`NSMenu` via GPUI) and cross-platform keyboard shortcuts.
 //!
-//! Enforces Apple HIG menu structure (`Rustinet Explorer`, `File`, `Edit`, `View`, `History`,
+//! Enforces Apple HIG menu structure (`Damascus`, `File`, `Edit`, `View`, `History`,
 //! `Bookmarks`, `Window`, `Help`) alongside full macOS (`Cmd`) and Linux (`Ctrl`/`Alt`)
 //! shortcut parity, tab jumping (`Cmd+1..9`), Undo Close Tab (`Cmd+Shift+T`), and overlay
 //! keyboard navigation (`Up`/`Down`/`Enter`/`Escape`).
@@ -188,17 +188,17 @@ pub(crate) fn register_key_bindings(cx: &mut App) {
 }
 
 /// Installs the native macOS `NSMenu` bar following Apple Human Interface Guidelines:
-/// `Rustinet Explorer`, `File`, `Edit`, `View`, `History`, `Bookmarks`, `Window`, `Help`.
+/// `Damascus`, `File`, `Edit`, `View`, `History`, `Bookmarks`, `Window`, `Help`.
 pub(crate) fn install_native_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu {
-            name: SharedString::from("Rustinet Explorer"),
+            name: SharedString::from("Damascus"),
             items: vec![
                 MenuItem::action("Privacy Shield…", TogglePrivacyShield),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
-                MenuItem::action("Quit Rustinet Explorer", QuitApp),
+                MenuItem::action("Quit Damascus", QuitApp),
             ],
             disabled: false,
         },

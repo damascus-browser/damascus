@@ -2492,8 +2492,8 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.dom_permissions_enabled = true;
     preferences.dom_storage_manager_api_enabled = true;
     preferences.dom_serviceworker_enabled = true;
-    preferences.dom_webrtc_enabled = false;
-    preferences.dom_webrtc_transceiver_enabled = false;
+    preferences.dom_webrtc_enabled = true;
+    preferences.dom_webrtc_transceiver_enabled = true;
     preferences.dom_worklet_enabled = true;
     preferences.dom_notification_enabled = true;
     preferences.dom_exec_command_enabled = true;

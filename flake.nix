@@ -46,11 +46,16 @@
             systemd
           ];
 
-          gstreamerPackages = with pkgs.gst_all_1; [
+          gstreamerPackages = (with pkgs.gst_all_1; [
             gstreamer
             gst-plugins-base
             gst-plugins-good
             gst-plugins-bad
+            gst-plugins-ugly
+            gst-libav
+          ]) ++ [
+            pkgs.libnice
+            pkgs.dav1d
           ];
 
           gstreamerPluginPath = pkgs.lib.makeSearchPath "lib/gstreamer-1.0" (

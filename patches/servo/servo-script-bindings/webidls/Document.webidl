@@ -196,8 +196,15 @@ partial interface Document {
   undefined captureEvents();
   undefined releaseEvents();
 
-  // Tracking issue for document.all: https://github.com/servo/servo/issues/7396
-  // readonly attribute HTMLAllCollection all;
+  // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-all
+  [SameObject] readonly attribute HTMLAllCollection all;
+};
+
+// https://w3c.github.io/picture-in-picture/#document-extensions
+partial interface Document {
+  readonly attribute boolean pictureInPictureEnabled;
+  Promise<undefined> exitPictureInPicture();
+  readonly attribute Element? pictureInPictureElement;
 };
 
 // https://fullscreen.spec.whatwg.org/#api

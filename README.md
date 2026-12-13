@@ -1,9 +1,10 @@
-# Rustinet Explorer (Profile C+)
+# Damascus
 
 A high-performance, privacy-native, extension-free Rust web browser targeting **macOS** (with **Linux** cross-platform support), licensed under **`AGPL-3.0-only`**.
 
-- **Repository:** <https://github.com/rustinet-explorer/rustinet-explorer>
-- **Naming:** the user-facing product name is **Rustinet Explorer** (window title, menu bar, `dist/RustinetExplorer.app`, bundle id `org.rustinet-explorer.RustinetExplorer`). Internal Cargo package / binary names (`browser-shell`, `servo-host`, `engine-host`, `rust-browser-ctl`) are unchanged.
+- **Repository:** <https://github.com/damascus-browser/damascus>
+- **Naming:** the user-facing product name is **Damascus** (window title, menu bar, `dist/Damascus.app`, bundle id `org.damascus-browser.Damascus`). Internal Cargo package / binary names (`browser-shell`, `servo-host`, `engine-host`, `rust-browser-ctl`) are unchanged.
+- **Web Standards Conformance:** **137/157 (87.3%)** verified against live real-browser compatibility probes (including W3C MSE + `ManagedMediaSource`, WebRTC + `RTCDataChannel` loopback + fail-closed `MediaDevices`, Picture-in-Picture, and AV1/HEVC/VP9/H.264/Opus/AAC codecs).
 - **License:** [GNU Affero General Public License v3 (`LICENSE`)](LICENSE)
 - **Third-Party Attributions:** [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
 - **Architecture & Decisions:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`docs/adr/README.md`](docs/adr/README.md)
@@ -20,8 +21,8 @@ A high-performance, privacy-native, extension-free Rust web browser targeting **
   - Runs `servo 0.9.0` (SpiderMonkey + WebRender) in an isolated out-of-process daemon communicating over `ipc-channel` and Mach `IOSurface` ports (`crates/browser-ipc`).
   - Hardware-accelerated `surfman` OpenGL-to-`IOSurface` context with event-driven `EventLoopWaker` presentation.
   - Optional fallback Milestone-0 test renderer (`crates/engine-host`) selectable via `--engine test-renderer`.
-- **HTML5 Audio/Video & EME/DRM Handoff**
-  - In-tab HTML5 audio/video playback powered by Servo `media-gstreamer` (GStreamer + `gst-plugins-{base,good,bad}` wired via `GST_PLUGIN_SYSTEM_PATH_1_0`), with per-tab mute and media playback controls.
+- **HTML5 Audio/Video, W3C MSE, WebRTC & EME/DRM Handoff**
+  - In-tab HTML5 audio/video playback, W3C Media Source Extensions (`MediaSource`, `SourceBuffer`, `ManagedMediaSource` → GStreamer `appsrc`), and WebRTC (`RTCPeerConnection`, `RTCDataChannel`, fail-closed `navigator.mediaDevices`) powered by Servo `media-gstreamer` (GStreamer + `gst-plugins-{base,good,bad,ugly}`, `gst-libav`, `dav1d`, and `libnice` for AV1/HEVC/VP9/H.264/Opus/AAC), with per-tab mute and media playback controls.
   - Nonce-authenticated `navigator.requestMediaKeySystemAccess` EME detection (`NotSupportedError` rejection in-tab) with one-click external DRM handoff (`Open in Safari` on macOS; `Firefox` / `Chromium --app` on Linux) per [ADR 0001](docs/adr/0001-servo-first-and-drm-strategy.md).
 - **Uniform Built-In Privacy Broker (`crates/privacy-broker`)**
   - **Layer 0 DNS & CNAME Uncloaking:** `hickory-resolver` bounded CNAME chasing (`MAX_CNAME_DEPTH = 8`, cycle-safe) paired with a memory-compact HaGeZi `fst::Map` domain sinkhole (`< 20 ms` cold load).
