@@ -637,8 +637,15 @@ impl TabManager {
     }
 
     /// Updates navigation state on a tab.
-    pub fn update_navigation(&mut self, tab_id: TabId, nav: NavigationState) {
+    /// Updates a tab's navigation state while preventing stale titles from a previous host from
+    /// bleeding onto a newly navigated URL before the new document sends its real `<title>`.
+    pub fn update_navigation(&mut self, tab_id: TabId, mut nav: NavigationState) {
         if let Some(tab) = self.tab_mut(tab_id) {
+            let old_host = url_host_key(&tab.nav.url);
+            let new_host = url_host_key(&nav.url);
+            if old_host != new_host && (nav.title.trim().is_empty() || nav.title == tab.nav.title) {
+                nav.title = default_title_for_url(&nav.url);
+            }
             tab.nav = nav;
             self.last_activity.insert(tab_id, Instant::now());
         }
@@ -832,6 +839,12 @@ impl TabManager {
     }
 }
 
+fn url_host_key(raw_url: &str) -> Option<String> {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+}
+
 fn default_title_for_url(url: &str) -> String {
     if url == "about:blank" {
         return "New Tab".to_owned();
@@ -841,6 +854,34 @@ fn default_title_for_url(url: &str) -> String {
         .and_then(|u| u.host_str().map(str::to_owned))
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| url.to_owned())
+}
+
+/// Resets `tab.nav.url` and clears any stale title from a previous page when starting navigation.
+pub fn begin_tab_navigation(tab: &mut TabRecord, effective_url: &str) {
+    let same_url = tab.nav.url == effective_url;
+    tab.nav.url = effective_url.to_owned();
+    tab.nav.is_loading = true;
+    if !same_url {
+        tab.nav.title = default_title_for_url(effective_url);
+    }
+}
+
+/// Collects `"Switch to Tab"` candidates strictly excluding `active_tab_id` so the omnibox never
+/// suggests switching to the tab the user is already viewing.
+#[must_use]
+pub fn collect_switchable_open_tabs(
+    tabs: &[TabRecord],
+    active_tab_id: TabId,
+) -> Vec<crate::storage::OpenTabCandidate> {
+    tabs.iter()
+        .filter(|t| t.id != active_tab_id)
+        .map(|t| crate::storage::OpenTabCandidate {
+            tab_id: t.id,
+            title: t.nav.title.clone(),
+            url: t.nav.url.clone(),
+            container_id: t.container_id.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -903,6 +944,47 @@ mod tests {
         assert!(last_outcome.replacement_tab.is_some());
         assert_eq!(mgr.tabs().len(), 1);
         assert_eq!(mgr.active_tab().nav.url, "about:blank");
+    }
+
+    #[test]
+    fn switch_to_tab_excludes_active_tab_and_nav_clears_stale_title() {
+        let mut mgr = TabManager::new(EngineKind::Servo, "https://www.nbc.com/");
+        let first_id = mgr.active_tab_id();
+        mgr.tab_mut(first_id).unwrap().nav.title =
+            "NBC TV Network - Shows, Episodes, Schedule".to_owned();
+
+        // With only 1 tab open, Switch-to-Tab candidates MUST be empty (never suggest active tab).
+        assert!(collect_switchable_open_tabs(mgr.tabs(), first_id).is_empty());
+
+        // Open a second tab; Switch-to-Tab must suggest ONLY the other tab, never the active tab.
+        let second_id = mgr.new_tab(
+            ContainerId::default_container(),
+            EngineKind::Servo,
+            "https://slashdot.org/",
+            true,
+        );
+        let candidates = collect_switchable_open_tabs(mgr.tabs(), second_id);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].tab_id, first_id);
+        assert!(candidates.iter().all(|c| c.tab_id != second_id));
+
+        // Navigating the NBC tab to YouTube MUST clear the stale NBC title immediately.
+        begin_tab_navigation(mgr.tab_mut(first_id).unwrap(), "https://youtube.com/");
+        assert_eq!(mgr.tab(first_id).unwrap().nav.url, "https://youtube.com/");
+        assert_eq!(mgr.tab(first_id).unwrap().nav.title, "youtube.com");
+
+        // Even if an engine NavigationChanged echoes a stale title on a new host, update_navigation clears it.
+        mgr.tab_mut(first_id).unwrap().nav.title =
+            "NBC TV Network - Shows, Episodes, Schedule".to_owned();
+        mgr.tab_mut(first_id).unwrap().nav.url = "https://www.nbc.com/".to_owned();
+        let stale_nav = NavigationState {
+            url: "https://www.youtube.com/".to_owned(),
+            title: "NBC TV Network - Shows, Episodes, Schedule".to_owned(),
+            is_loading: true,
+            ..NavigationState::default()
+        };
+        mgr.update_navigation(first_id, stale_nav);
+        assert_eq!(mgr.tab(first_id).unwrap().nav.title, "www.youtube.com");
     }
 
     #[test]

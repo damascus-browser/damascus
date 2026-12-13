@@ -7,8 +7,87 @@
 use anyhow::{Context, Result, bail};
 use browser_ipc::sandbox::{SandboxConfig, run_sandbox_self_test};
 use servo_host::{ServoHostConfig, run_servo_host_daemon};
+use std::backtrace::Backtrace;
 use std::env;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_CRASH_LOG_BYTES: u64 = 256 * 1024;
+
+fn crash_log_candidates(container_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = container_dir {
+        if let Some(parent) = dir.parent() {
+            paths.push(parent.join("renderer-crash.log"));
+        }
+        // Fallback inside `container_dir` in case OS sandbox restricts writes to `container_dir`.
+        paths.push(dir.join("renderer-crash.log"));
+    } else {
+        paths.push(env::temp_dir().join("rustinet-renderer-crash.log"));
+    }
+    paths
+}
+
+fn append_bounded_crash_log(path: &Path, entry: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let existing_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let truncate = existing_len.saturating_add(entry.len() as u64) > MAX_CRASH_LOG_BYTES;
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(entry.as_bytes())?;
+    file.flush()
+}
+
+fn install_panic_crash_hook(container_dir: Option<&Path>) {
+    let candidates = crash_log_candidates(container_dir);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_owned()
+        };
+        let bt = Backtrace::force_capture();
+        let entry = format!(
+            "=== servo-host panic ts={ts} pid={pid} thread={thread_name} ===\n\
+             location: {location}\n\
+             message: {payload}\n\
+             backtrace:\n{bt}\n\n"
+        );
+        let _ = std::io::stderr().write_all(entry.as_bytes());
+        for path in &candidates {
+            if append_bounded_crash_log(path, &entry).is_ok() {
+                break;
+            }
+        }
+        default_hook(info);
+    }));
+}
 
 enum ParsedCli {
     Run(ServoHostConfig),
@@ -133,8 +212,11 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(
+                    "warn,servo_host=info,browser_ipc=info,privacy_broker=info",
+                )
+            }),
         )
         .init();
 
@@ -151,7 +233,10 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        ParsedCli::Run(config) => run_servo_host_daemon(config),
+        ParsedCli::Run(config) => {
+            install_panic_crash_hook(config.container_dir.as_deref());
+            run_servo_host_daemon(config)
+        }
     }
 }
 
@@ -214,5 +299,28 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn panic_crash_log_appends_and_bounds_file_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let container = dir.path().join("default");
+        let candidates = crash_log_candidates(Some(&container));
+        assert_eq!(candidates[0], dir.path().join("renderer-crash.log"));
+        assert_eq!(candidates[1], container.join("renderer-crash.log"));
+
+        let log_path = &candidates[0];
+        append_bounded_crash_log(log_path, "first panic\n").expect("append 1");
+        append_bounded_crash_log(log_path, "second panic\n").expect("append 2");
+        let text = fs::read_to_string(log_path).expect("read log");
+        assert!(text.contains("first panic"));
+        assert!(text.contains("second panic"));
+
+        // Exceeding MAX_CRASH_LOG_BYTES rotates cleanly so crash logs stay bounded.
+        let big = "x".repeat((MAX_CRASH_LOG_BYTES as usize) - 8);
+        append_bounded_crash_log(log_path, &big).expect("append big");
+        append_bounded_crash_log(log_path, "rotated entry\n").expect("append rotated");
+        let rotated = fs::read_to_string(log_path).expect("read rotated");
+        assert_eq!(rotated, "rotated entry\n");
     }
 }

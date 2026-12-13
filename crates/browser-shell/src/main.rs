@@ -59,9 +59,9 @@ use downloads::{DownloadManager, default_downloads_dir};
 use drm::{DrmLauncher, SystemDrmLauncher};
 use engine_process::{EngineSupervisor, WakeTx, wake_channel};
 use gpui::{
-    AnyWindowHandle, App, Context, Entity, FocusHandle, MouseButton, QuitMode, SharedString,
-    Subscription, TaskExt as _, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, deferred, div, point, prelude::*, px, size,
+    AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable as _, MouseButton, QuitMode,
+    SharedString, Subscription, TaskExt as _, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, deferred, div, point, prelude::*, px, size,
 };
 use menus::{
     CloseTab, DismissOverlays, FindNext, FindPrevious, FocusOmnibox, GoBack, GoForward, JumpTab1,
@@ -200,6 +200,7 @@ pub(crate) struct BrowserWindow {
     pub(crate) downloads: Arc<DownloadManager>,
     pub(crate) omnibox_dropdown: SuggestionDropdownState,
     pub(crate) drm_banners: HashMap<TabId, DrmDetectionInfo>,
+    pub(crate) crashed_tabs: HashMap<TabId, String>,
     pub(crate) drm_launcher: Arc<dyn DrmLauncher>,
     pub(crate) compositing_stats: HashMap<TabId, CompositingStats>,
     pub(crate) active_overlay: ActiveOverlay,
@@ -279,7 +280,7 @@ pub(crate) struct BrowserWindow {
     pub(crate) pending_input_started_at: Option<Instant>,
     pub(crate) input_latencies_us: Vec<u64>,
     pub(crate) window_handle: AnyWindowHandle,
-    pub(crate) _appearance_sub: Subscription,
+    pub(crate) _subscriptions: Vec<Subscription>,
 }
 
 impl BrowserWindow {
@@ -557,16 +558,24 @@ impl BrowserWindow {
                 }),
                 cx,
             );
-            input.set_on_change(Arc::new(move |query, _window, cx| {
+            input.set_on_change(Arc::new(move |query, window, cx| {
                 if let Some(entity) = weak_for_change.upgrade() {
                     entity.update(cx, |this, cx| {
-                        this.refresh_omnibox_suggestions(&query, cx);
+                        let focused = this.omnibox.read(cx).is_focused(window);
+                        if SuggestionDropdownState::should_open_for_edit(focused, false, &query) {
+                            this.refresh_omnibox_suggestions(&query, cx);
+                        } else {
+                            this.dismiss_omnibox_dropdown(cx);
+                        }
                     });
                 }
             }));
-            input.set_on_arrow(Arc::new(move |delta, _window, cx| {
+            input.set_on_arrow(Arc::new(move |delta, window, cx| {
                 if let Some(entity) = weak_for_arrow.upgrade() {
                     entity.update(cx, |this, cx| {
+                        if !this.omnibox.read(cx).is_focused(window) {
+                            return;
+                        }
                         if !this.omnibox_dropdown.open && this.omnibox_dropdown.suggestions.is_empty()
                         {
                             let q = this.omnibox.read(cx).text().to_owned();
@@ -639,6 +648,11 @@ impl BrowserWindow {
                     }
                 });
             }
+        });
+
+        let omnibox_focus = omnibox.read(cx).focus_handle(cx);
+        let omnibox_blur_sub = cx.on_blur(&omnibox_focus, window, |this, _window, cx| {
+            this.dismiss_omnibox_dropdown(cx);
         });
 
         let keepassxc = Arc::new(KeePassXcClient::new().with_profile_dir(profile_dir.clone()));
@@ -818,6 +832,7 @@ impl BrowserWindow {
             downloads,
             omnibox_dropdown: SuggestionDropdownState::default(),
             drm_banners: HashMap::new(),
+            crashed_tabs: HashMap::new(),
             drm_launcher: Arc::new(SystemDrmLauncher),
             compositing_stats: HashMap::new(),
             active_overlay: ActiveOverlay::None,
@@ -892,7 +907,7 @@ impl BrowserWindow {
             pending_input_started_at: None,
             input_latencies_us: Vec::with_capacity(256),
             window_handle: window.window_handle(),
-            _appearance_sub: appearance_sub,
+            _subscriptions: vec![appearance_sub, omnibox_blur_sub],
         }
     }
 
@@ -1107,11 +1122,9 @@ impl Render for BrowserWindow {
             .on_action(cx.listener(|this, _: &JumpTab7, window, cx| this.jump_to_tab_slot(7, window, cx)))
             .on_action(cx.listener(|this, _: &JumpTab8, window, cx| this.jump_to_tab_slot(8, window, cx)))
             .on_action(cx.listener(|this, _: &JumpTab9, window, cx| this.jump_to_tab_slot(9, window, cx)))
-            .on_action(cx.listener(|this, _: &ReloadTab, _w, _cx| {
-                let tid = this.tabs.active_tab_id();
-                if let Some(sup) = &this.supervisor {
-                    sup.reload(tid);
-                }
+            .on_action(cx.listener(|this, _: &ReloadTab, window, cx| {
+                this.reload_or_respawn_tab(this.tabs.active_tab_id(), cx);
+                this.sync_viewport_size(window);
             }))
             .on_action(cx.listener(|this, _: &GoBack, _w, _cx| {
                 let tid = this.tabs.active_tab_id();

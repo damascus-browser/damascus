@@ -3736,6 +3736,7 @@ fn handle_control_command(
             }
         }
         ShellToEngine::EnableDevtools { enabled } => {
+            script::set_js_debugger_attached(enabled);
             shared.devtools_bridge.borrow().set_devtools_enabled(enabled);
         }
         ShellToEngine::SetAccessibilityActive { tab_id, active } => {

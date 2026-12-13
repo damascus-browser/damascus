@@ -244,6 +244,7 @@ pub struct EngineProcess {
     #[cfg(target_os = "macos")]
     pub surface_rx: Receiver<ReceivedSurfaceFrame>,
     stop: Arc<AtomicBool>,
+    disconnected: Arc<AtomicBool>,
     event_thread: Option<JoinHandle<()>>,
     #[cfg(target_os = "macos")]
     surface_thread: Option<JoinHandle<()>>,
@@ -574,6 +575,11 @@ impl EngineProcess {
             if let Some(scanner) = scanner_path {
                 cmd.env("GST_PLUGIN_SCANNER_1_0", scanner);
             }
+            // Avoid ORC JIT mmap failures inside no-JIT `gst-plugin-scanner` on macOS Hardened Runtime.
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("ORC_CODE").is_none() {
+                cmd.env("ORC_CODE", "backup");
+            }
         }
         for var in ["DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH"] {
             if let Ok(val) = std::env::var(var)
@@ -666,17 +672,31 @@ impl EngineProcess {
 
         let (event_tx, event_rx) = mpsc::channel();
         let control_wake_tx = wake_tx.clone();
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let event_stop = Arc::clone(&stop);
+        let event_disconnected = Arc::clone(&disconnected);
         let event_thread = thread::Builder::new()
             .name("engine-control-rx".into())
             .spawn(move || {
+                let mut clean_shutdown = false;
                 while let Ok(msg) = control_rx.recv() {
                     let is_shutdown = matches!(msg, EngineToShell::ShutdownAck);
                     let send_err = event_tx.send(msg).is_err();
                     if let Some(ref wake) = control_wake_tx {
                         wake.notify();
                     }
-                    if send_err || is_shutdown {
+                    if is_shutdown {
+                        clean_shutdown = true;
                         break;
+                    }
+                    if send_err {
+                        break;
+                    }
+                }
+                if !clean_shutdown && !event_stop.load(Ordering::Acquire) {
+                    event_disconnected.store(true, Ordering::Release);
+                    if let Some(ref wake) = control_wake_tx {
+                        wake.notify();
                     }
                 }
             })
@@ -724,6 +744,7 @@ impl EngineProcess {
             #[cfg(target_os = "macos")]
             surface_rx,
             stop,
+            disconnected,
             event_thread: Some(event_thread),
             #[cfg(target_os = "macos")]
             surface_thread: Some(surface_thread),
@@ -735,6 +756,23 @@ impl EngineProcess {
 
     pub fn send(&self, msg: ShellToEngine) {
         let _ = self.control_tx.send(msg);
+    }
+
+    /// Returns a crash reason if the renderer process exited or dropped its control IPC unexpectedly.
+    pub fn check_crashed(&mut self) -> Option<String> {
+        if self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(child) = self.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            self.child = None;
+            return Some(format!("renderer exited unexpectedly ({status})"));
+        }
+        if self.disconnected.load(Ordering::Acquire) {
+            return Some("renderer IPC channel disconnected unexpectedly".to_owned());
+        }
+        None
     }
     /// Synchronously terminates the child renderer process and cleans up ephemeral state.
     /// Used right before explicit process exit (`--smoke-test`, `ScenarioStep::Quit`, `Drop`)
@@ -1286,6 +1324,35 @@ impl EngineSupervisor {
         }
     }
 
+    /// Detects unexpectedly exited or IPC-disconnected renderer processes, removes their dead
+    /// supervisor handles so Reload/Navigate can cleanly respawn them, and returns affected tabs.
+    pub fn reap_crashed_containers(&mut self) -> Vec<(ContainerId, Vec<TabId>, String)> {
+        let mut crashed: Vec<(ContainerId, String)> = Vec::new();
+        for (cid, proc) in &mut self.processes {
+            if let Some(reason) = proc.check_crashed() {
+                crashed.push((cid.clone(), reason));
+            }
+        }
+        let mut reports = Vec::with_capacity(crashed.len());
+        for (cid, reason) in crashed {
+            warn!(container = cid.as_str(), %reason, "reaping crashed container renderer");
+            self.processes.remove(&cid);
+            let affected_tabs: Vec<TabId> = self
+                .tab_containers
+                .iter()
+                .filter_map(|(&tid, c)| (c == &cid).then_some(tid))
+                .collect();
+            reports.push((cid, affected_tabs, reason));
+        }
+        reports
+    }
+
+    /// Returns `true` if `tab_id` currently has a live container renderer process.
+    #[must_use]
+    pub fn has_live_process_for_tab(&self, tab_id: TabId) -> bool {
+        self.process_for_tab(tab_id).is_some()
+    }
+
     /// Synchronously shuts down and reaps all supervised renderer child processes.
     pub fn shutdown_all_sync(&mut self) {
         for (_, mut proc) in self.processes.drain() {
@@ -1561,5 +1628,43 @@ mod tests {
         assert_eq!(scanner.as_deref(), Some(scanner_exe.as_path()));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unexpected_renderer_disconnect_marks_container_crashed_and_allows_respawn() {
+        let (control_tx, _control_rx) = ipc_channel::ipc::channel::<ShellToEngine>().unwrap();
+        let (_event_tx, event_rx) = mpsc::channel::<EngineToShell>();
+        #[cfg(target_os = "macos")]
+        let (_surface_tx, surface_rx) = mpsc::channel::<ReceivedSurfaceFrame>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let disconnected = Arc::new(AtomicBool::new(false));
+
+        let mut proc = EngineProcess {
+            child: None,
+            control_tx,
+            event_rx,
+            #[cfg(target_os = "macos")]
+            surface_rx,
+            stop: Arc::clone(&stop),
+            disconnected: Arc::clone(&disconnected),
+            event_thread: None,
+            #[cfg(target_os = "macos")]
+            surface_thread: None,
+            privacy_thread: None,
+            privacy_connected: Arc::new(AtomicBool::new(false)),
+            ephemeral_dir: None,
+        };
+
+        // Healthy process reports no crash.
+        assert!(proc.check_crashed().is_none());
+
+        // Unexpected IPC disconnect while `stop == false` is immediately detected.
+        disconnected.store(true, Ordering::Release);
+        let reason = proc.check_crashed().expect("disconnect must trigger crash");
+        assert!(reason.contains("disconnected"), "{reason}");
+
+        // Intentional shutdown (`stop == true`) is NOT misclassified as a crash.
+        stop.store(true, Ordering::Release);
+        assert!(proc.check_crashed().is_none());
     }
 }

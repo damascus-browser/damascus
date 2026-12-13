@@ -5,7 +5,7 @@ use crate::agent_ui::AGENT_BANNER_HEIGHT;
 use crate::automation::NavTimingEntry;
 use crate::bus_dispatch::now_epoch_ms;
 use crate::engine_process::EngineSupervisor;
-use crate::storage::{self, OpenTabCandidate, SuggestionSource};
+use crate::storage::{self, SuggestionSource};
 use crate::tabs::TabManager;
 use crate::viewport_view::ViewportGesture;
 use crate::{
@@ -159,11 +159,29 @@ impl BrowserWindow {
         }
 
         let mut events = Vec::new();
-        if let Some(sup) = &self.supervisor {
+        let mut crashed_reports = Vec::new();
+        if let Some(sup) = &mut self.supervisor {
+            crashed_reports = sup.reap_crashed_containers();
             sup.drain_processes();
             while let Ok(ev) = sup.event_rx.try_recv() {
                 events.push(ev);
             }
+        }
+        let had_crashes = !crashed_reports.is_empty();
+        for (cid, affected_tabs, reason) in crashed_reports {
+            changed = true;
+            self.engine_ready = false;
+            self.engine_pid = None;
+            for tid in affected_tabs {
+                self.crashed_tabs.insert(tid, reason.clone());
+                if let Some(tab) = self.tabs.tab_mut(tid) {
+                    tab.nav.is_loading = false;
+                }
+            }
+            self.status_note = format!("Tab renderer crashed ({}): {reason}", cid.as_str());
+        }
+        if had_crashes && let Some(win) = window.as_deref() {
+            self.sync_viewport_size(win);
         }
 
         for ev in events {
@@ -177,10 +195,19 @@ impl BrowserWindow {
                 }
                 EngineToShell::NavigationChanged { tab_id, nav } => {
                     let is_active = tab_id == self.tabs.active_tab_id();
+                    let prev_url = self
+                        .tabs
+                        .tab(tab_id)
+                        .map(|t| t.nav.url.clone())
+                        .unwrap_or_default();
                     let nav_url = nav.url.clone();
-                    let nav_title = nav.title.clone();
                     let finished_loading = !nav.is_loading;
                     self.tabs.update_navigation(tab_id, nav);
+                    let effective_title = self
+                        .tabs
+                        .tab(tab_id)
+                        .map(|t| t.nav.title.clone())
+                        .unwrap_or_default();
 
                     if finished_loading {
                         if let Some(started) = self.nav_started_at.remove(&tab_id) {
@@ -196,7 +223,12 @@ impl BrowserWindow {
                                 .store
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let _ = store.record_visit(&nav_url, &nav_title, &container_id, false);
+                            let _ = store.record_visit(
+                                &nav_url,
+                                &effective_title,
+                                &container_id,
+                                false,
+                            );
                         }
                         self.maybe_save_session(false);
                     }
@@ -214,6 +246,9 @@ impl BrowserWindow {
                     }
 
                     if is_active {
+                        if nav_url != prev_url {
+                            self.dismiss_omnibox_dropdown(cx);
+                        }
                         self.status_note = nav_url.clone();
                         self.devtools_drawer.current_page_url = nav_url.clone();
                         if let Some(win) = window.as_deref() {
@@ -674,17 +709,12 @@ impl BrowserWindow {
 
 
     pub(crate) fn refresh_omnibox_suggestions(&mut self, query: &str, cx: &mut Context<Self>) {
-        let open_tabs: Vec<OpenTabCandidate> = self
-            .tabs
-            .tabs()
-            .iter()
-            .map(|t| OpenTabCandidate {
-                tab_id: t.id,
-                title: t.nav.title.clone(),
-                url: t.nav.url.clone(),
-                container_id: t.container_id.clone(),
-            })
-            .collect();
+        if query.trim().is_empty() {
+            self.dismiss_omnibox_dropdown(cx);
+            return;
+        }
+        let active_id = self.tabs.active_tab_id();
+        let open_tabs = crate::tabs::collect_switchable_open_tabs(self.tabs.tabs(), active_id);
         let items = {
             let store = self
                 .store
@@ -879,14 +909,18 @@ impl BrowserWindow {
     ) {
         let effective_url = self.sanitize_and_normalize(raw_input);
         let tab_id = self.tabs.active_tab_id();
-        self.drm_banners.remove(&tab_id);
+        self.dismiss_omnibox_dropdown(cx);
+        let had_crash_banner = self.crashed_tabs.remove(&tab_id).is_some();
+        let had_drm_banner = self.drm_banners.remove(&tab_id).is_some();
+        if had_crash_banner || had_drm_banner {
+            self.sync_viewport_size(window);
+        }
         self.hovered_link = None;
         self.find_result = FindInPageResult::default();
         self.nav_started_at.insert(tab_id, Instant::now());
         self.last_frame_at = None;
         if let Some(tab) = self.tabs.tab_mut(tab_id) {
-            tab.nav.url = effective_url.clone();
-            tab.nav.is_loading = true;
+            crate::tabs::begin_tab_navigation(tab, &effective_url);
             let cid = tab.container_id.clone();
             let title = tab.nav.title.clone();
             let store = self
@@ -903,7 +937,26 @@ impl BrowserWindow {
         });
         self.sync_active_tab_fingerprint_config();
         let matched_userscripts = self.userscript_ui.matched_payloads_for_tab(tab_id, &effective_url);
-        if let Some(sup) = &self.supervisor {
+        let tier = self.effective_tier_for_url(&effective_url);
+        let web_theme = self
+            .theme
+            .resolved_web_scheme(tier, Url::parse(&effective_url).ok().as_ref());
+        let cid = self
+            .tabs
+            .tab(tab_id)
+            .map(|t| t.container_id.clone())
+            .unwrap_or_else(ContainerId::default_container);
+        let is_active_tab = tab_id == self.tabs.active_tab_id();
+        if let Some(sup) = &mut self.supervisor {
+            let needs_respawn = !sup.has_live_process_for_tab(tab_id);
+            if needs_respawn {
+                if let Err(err) = sup.spawn_tab(tab_id, cid, web_theme, effective_url.clone()) {
+                    self.crashed_tabs.insert(tab_id, err.to_string());
+                    self.status_note = format!("Failed to respawn renderer: {err}");
+                } else if is_active_tab {
+                    sup.set_active_tab(tab_id);
+                }
+            }
             if !matched_userscripts.is_empty() {
                 sup.send_to_tab(
                     tab_id,
@@ -916,7 +969,9 @@ impl BrowserWindow {
             if self.mute_all_audio {
                 sup.set_muted(tab_id, true);
             }
-            sup.navigate(tab_id, effective_url);
+            if !needs_respawn {
+                sup.navigate(tab_id, effective_url);
+            }
         }
         self.close_transient_popovers();
         cx.notify();
@@ -925,14 +980,15 @@ impl BrowserWindow {
     pub(crate) fn navigate_active_tab_no_window(&mut self, raw_input: &str, cx: &mut Context<Self>) {
         let effective_url = self.sanitize_and_normalize(raw_input);
         let tab_id = self.tabs.active_tab_id();
+        self.dismiss_omnibox_dropdown(cx);
+        self.crashed_tabs.remove(&tab_id);
         self.drm_banners.remove(&tab_id);
         self.hovered_link = None;
         self.find_result = FindInPageResult::default();
         self.nav_started_at.insert(tab_id, Instant::now());
         self.last_frame_at = None;
         if let Some(tab) = self.tabs.tab_mut(tab_id) {
-            tab.nav.url = effective_url.clone();
-            tab.nav.is_loading = true;
+            crate::tabs::begin_tab_navigation(tab, &effective_url);
             let cid = tab.container_id.clone();
             let title = tab.nav.title.clone();
             let store = self
@@ -946,7 +1002,26 @@ impl BrowserWindow {
         }
         self.sync_active_tab_fingerprint_config();
         let matched_userscripts = self.userscript_ui.matched_payloads_for_tab(tab_id, &effective_url);
-        if let Some(sup) = &self.supervisor {
+        let tier = self.effective_tier_for_url(&effective_url);
+        let web_theme = self
+            .theme
+            .resolved_web_scheme(tier, Url::parse(&effective_url).ok().as_ref());
+        let cid = self
+            .tabs
+            .tab(tab_id)
+            .map(|t| t.container_id.clone())
+            .unwrap_or_else(ContainerId::default_container);
+        let is_active_tab = tab_id == self.tabs.active_tab_id();
+        if let Some(sup) = &mut self.supervisor {
+            let needs_respawn = !sup.has_live_process_for_tab(tab_id);
+            if needs_respawn {
+                if let Err(err) = sup.spawn_tab(tab_id, cid, web_theme, effective_url.clone()) {
+                    self.crashed_tabs.insert(tab_id, err.to_string());
+                    self.status_note = format!("Failed to respawn renderer: {err}");
+                } else if is_active_tab {
+                    sup.set_active_tab(tab_id);
+                }
+            }
             if !matched_userscripts.is_empty() {
                 sup.send_to_tab(
                     tab_id,
@@ -959,7 +1034,9 @@ impl BrowserWindow {
             if self.mute_all_audio {
                 sup.set_muted(tab_id, true);
             }
-            sup.navigate(tab_id, effective_url);
+            if !needs_respawn {
+                sup.navigate(tab_id, effective_url);
+            }
         }
         self.close_transient_popovers();
         cx.notify();
@@ -1167,6 +1244,7 @@ impl BrowserWindow {
             return;
         };
         self.drm_banners.remove(&tab_id);
+        self.crashed_tabs.remove(&tab_id);
         self.compositing_stats.remove(&tab_id);
         self.nav_started_at.remove(&tab_id);
         self.userscript_ui.forget_tab(tab_id);
@@ -1696,7 +1774,8 @@ impl BrowserWindow {
 
     pub(crate) fn sync_viewport_size(&mut self, window: &Window) {
         let active_id = self.tabs.active_tab_id();
-        let has_drm_banner = self.drm_banners.contains_key(&active_id);
+        let has_drm_banner = self.drm_banners.contains_key(&active_id)
+            || self.crashed_tabs.contains_key(&active_id);
         let chrome_height = TITLEBAR_HEIGHT
             + TOOLBAR_HEIGHT
             + if self.agent_ui.banner.active {
@@ -1750,6 +1829,7 @@ impl BrowserWindow {
 
     pub(crate) fn navigate_tab_by_id(&mut self, tab_id: TabId, raw_input: &str, cx: &mut Context<Self>) {
         let effective_url = self.sanitize_and_normalize(raw_input);
+        self.crashed_tabs.remove(&tab_id);
         self.drm_banners.remove(&tab_id);
         self.autofill_popover.close();
         if tab_id == self.tabs.active_tab_id() {
@@ -1759,8 +1839,7 @@ impl BrowserWindow {
         }
         self.nav_started_at.insert(tab_id, Instant::now());
         if let Some(tab) = self.tabs.tab_mut(tab_id) {
-            tab.nav.url = effective_url.clone();
-            tab.nav.is_loading = true;
+            crate::tabs::begin_tab_navigation(tab, &effective_url);
             let cid = tab.container_id.clone();
             let title = tab.nav.title.clone();
             let store = self
@@ -1774,7 +1853,26 @@ impl BrowserWindow {
         }
         self.sync_active_tab_fingerprint_config();
         let matched_userscripts = self.userscript_ui.matched_payloads_for_tab(tab_id, &effective_url);
-        if let Some(sup) = &self.supervisor {
+        let tier = self.effective_tier_for_url(&effective_url);
+        let web_theme = self
+            .theme
+            .resolved_web_scheme(tier, Url::parse(&effective_url).ok().as_ref());
+        let cid = self
+            .tabs
+            .tab(tab_id)
+            .map(|t| t.container_id.clone())
+            .unwrap_or_else(ContainerId::default_container);
+        let is_active_tab = tab_id == self.tabs.active_tab_id();
+        if let Some(sup) = &mut self.supervisor {
+            let needs_respawn = !sup.has_live_process_for_tab(tab_id);
+            if needs_respawn {
+                if let Err(err) = sup.spawn_tab(tab_id, cid, web_theme, effective_url.clone()) {
+                    self.crashed_tabs.insert(tab_id, err.to_string());
+                    self.status_note = format!("Failed to respawn renderer: {err}");
+                } else if is_active_tab {
+                    sup.set_active_tab(tab_id);
+                }
+            }
             if !matched_userscripts.is_empty() {
                 sup.send_to_tab(
                     tab_id,
@@ -1787,12 +1885,72 @@ impl BrowserWindow {
             if self.mute_all_audio {
                 sup.set_muted(tab_id, true);
             }
-            sup.navigate(tab_id, effective_url);
+            if !needs_respawn {
+                sup.navigate(tab_id, effective_url);
+            }
         }
         cx.notify();
     }
 
 
+
+    /// Reloads `tab_id`, automatically respawning its out-of-process renderer if it crashed.
+    pub(crate) fn reload_or_respawn_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let was_crashed = self.crashed_tabs.remove(&tab_id).is_some();
+        let Some((url, cid)) = self
+            .tabs
+            .tab(tab_id)
+            .map(|t| (t.nav.url.clone(), t.container_id.clone()))
+        else {
+            return;
+        };
+        let needs_respawn = was_crashed
+            || self
+                .supervisor
+                .as_ref()
+                .is_some_and(|s| !s.has_live_process_for_tab(tab_id));
+        if needs_respawn {
+            let tier = self.effective_tier_for_url(&url);
+            let web_theme = self
+                .theme
+                .resolved_web_scheme(tier, Url::parse(&url).ok().as_ref());
+            let matched = self.userscript_ui.matched_payloads_for_tab(tab_id, &url);
+            if let Some(sup) = &mut self.supervisor {
+                match sup.spawn_tab(tab_id, cid, web_theme, url.clone()) {
+                    Ok(()) => {
+                        if !matched.is_empty() {
+                            sup.send_to_tab(
+                                tab_id,
+                                ShellToEngine::SetUserscripts(UserscriptsBundle {
+                                    tab_id,
+                                    scripts: matched,
+                                }),
+                            );
+                        }
+                        if self.mute_all_audio {
+                            sup.set_muted(tab_id, true);
+                        }
+                        if tab_id == self.tabs.active_tab_id() {
+                            sup.set_active_tab(tab_id);
+                        }
+                        if let Some(tab) = self.tabs.tab_mut(tab_id) {
+                            tab.nav.is_loading = true;
+                        }
+                        self.status_note = format!("Respawned renderer and reloading {url}");
+                    }
+                    Err(err) => {
+                        self.crashed_tabs.insert(tab_id, err.to_string());
+                        self.status_note = format!("Failed to respawn renderer: {err}");
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(sup) = &self.supervisor {
+            sup.reload(tab_id);
+        }
+    }
 
     /// Reopens the most recently closed non-ephemeral tab (`Cmd+Shift+T` / `Ctrl+Shift+T`).
     pub(crate) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -1464,8 +1464,18 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected_idx = self.omnibox_dropdown.selected_index;
-        let dd_w = 620.0_f32.min((win_w - 32.0).max(280.0));
-        let dd_left = ((win_w - dd_w) * 0.5).max(16.0);
+        let (dd_left, dd_w) = match self.omnibox.read(cx).dropdown_anchor_x_and_width() {
+            Some((left, width)) => {
+                let max_w = (win_w - left - 12.0).max(260.0);
+                let w = width.clamp(320.0, 680.0).min(max_w);
+                let x = left.min((win_w - w - 12.0).max(12.0));
+                (x, w)
+            }
+            None => {
+                let w = (win_w - 520.0).clamp(320.0, 620.0).min((win_w - 24.0).max(260.0));
+                (114.0_f32.min((win_w - w - 12.0).max(12.0)), w)
+            }
+        };
 
         let mut dropdown = div()
             .id("omnibox-dropdown")

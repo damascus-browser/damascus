@@ -15,6 +15,7 @@ use gpui::{
 };
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 actions!(
     omnibox,
@@ -112,6 +113,13 @@ impl SuggestionDropdownState {
         self.open = false;
         self.selected_index = None;
     }
+
+    /// Guard determining whether a text change may open the autocomplete dropdown.
+    /// Programmatic URL syncs and unfocused navigation commits MUST NEVER open the dropdown.
+    #[must_use]
+    pub fn should_open_for_edit(is_focused: bool, programmatic_sync: bool, query: &str) -> bool {
+        is_focused && !programmatic_sync && !query.trim().is_empty()
+    }
 }
 
 pub struct OmniboxInput {
@@ -124,6 +132,9 @@ pub struct OmniboxInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// Monotonically incremented on programmatic URL sync, submit, and cancel so stale deferred
+    /// `emit_changed` callbacks never re-open the autocomplete dropdown after navigation.
+    edit_generation: Arc<AtomicU64>,
     palette: ChromePalette,
     on_submit: SubmitCallback,
     on_shift_submit: Option<SubmitCallback>,
@@ -152,6 +163,7 @@ impl OmniboxInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            edit_generation: Arc::new(AtomicU64::new(0)),
             palette,
             on_submit,
             on_shift_submit: None,
@@ -182,6 +194,21 @@ impl OmniboxInput {
         self.content.as_ref()
     }
 
+    #[must_use]
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
+    /// Screen-space `(left_x, width)` of the outer omnibox pill for pixel-aligned dropdown anchoring.
+    #[must_use]
+    pub fn dropdown_anchor_x_and_width(&self) -> Option<(f32, f32)> {
+        let b = self.last_bounds?;
+        // Compensate for `#omnibox-input`'s 10px horizontal padding.
+        let left = (f32::from(b.origin.x) - 10.0).max(12.0);
+        let width = (f32::from(b.size.width) + 20.0).max(280.0);
+        Some((left, width))
+    }
+
     pub fn set_palette(&mut self, palette: ChromePalette) {
         self.palette = palette;
     }
@@ -204,7 +231,7 @@ impl OmniboxInput {
     }
 
     /// Updates the displayed URL when navigation changes or tabs switch (unless the user is
-    /// actively editing while focused, unless `force` is true).
+    /// actively editing while focused, unless `force` is true). Never triggers `on_change`.
     pub fn sync_url(
         &mut self,
         url: &str,
@@ -215,6 +242,8 @@ impl OmniboxInput {
         if !force && self.focus_handle.is_focused(window) {
             return;
         }
+        // Invalidate any in-flight deferred edit callbacks so programmatic sync never opens dropdown.
+        self.edit_generation.fetch_add(1, Ordering::AcqRel);
         if self.content.as_ref() == url {
             return;
         }
@@ -223,7 +252,9 @@ impl OmniboxInput {
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
-        window.notify_text_input_changed(&self.focus_handle);
+        if self.focus_handle.is_focused(window) {
+            window.notify_text_input_changed(&self.focus_handle);
+        }
         cx.notify();
     }
 
@@ -540,6 +571,8 @@ impl OmniboxInput {
     }
 
     fn on_submit(&mut self, _: &OmniboxSubmit, window: &mut Window, cx: &mut Context<Self>) {
+        // Invalidate any queued `emit_changed` callbacks before navigating.
+        self.edit_generation.fetch_add(1, Ordering::AcqRel);
         let text = self.content.to_string();
         let cb = Arc::clone(&self.on_submit);
         // Defer outside `OmniboxInput`'s active entity lease so parent callbacks can safely
@@ -567,15 +600,24 @@ impl OmniboxInput {
     }
 
     fn emit_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
         if let Some(cb) = self.on_change.as_ref().map(Arc::clone) {
             let text = self.content.to_string();
+            let gen_counter = Arc::clone(&self.edit_generation);
+            let expected_gen = gen_counter.load(Ordering::Acquire);
+            let focus = self.focus_handle.clone();
             window.defer(cx, move |window, cx| {
-                cb(text, window, cx);
+                if gen_counter.load(Ordering::Acquire) == expected_gen && focus.is_focused(window) {
+                    cb(text, window, cx);
+                }
             });
         }
     }
 
     fn on_escape(&mut self, _: &OmniboxEscape, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_generation.fetch_add(1, Ordering::AcqRel);
         let cb = Arc::clone(&self.on_cancel);
         // Defer outside `OmniboxInput`'s active entity lease so cancel handlers can safely
         // re-sync the omnibox URL without triggering GPUI's `double_lease_panic`.
@@ -693,10 +735,12 @@ impl EntityInputHandler for OmniboxInput {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.marked_range = None;
-        window.notify_text_input_changed(&self.focus_handle);
-        self.emit_changed(window, cx);
-        cx.notify();
+        // AppKit invokes `unmarkText` on blur and after `notify_text_input_changed`; never treat
+        // unmarking IME composition as a fresh user edit or re-open the autocomplete dropdown.
+        if self.marked_range.take().is_some() {
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -1228,6 +1272,28 @@ mod tests {
         assert_eq!(clicked.tab_id, Some(target_tab));
         assert!(!dd.open);
         assert!(dd.selected().is_none());
+    }
+
+    #[test]
+    fn sync_url_and_unfocused_navigation_never_open_dropdown() {
+        // Programmatic `sync_url` or unfocused navigation commit MUST NOT open the dropdown.
+        assert!(!SuggestionDropdownState::should_open_for_edit(
+            false,
+            false,
+            "https://www.youtube.com/"
+        ));
+        assert!(!SuggestionDropdownState::should_open_for_edit(
+            true,
+            true,
+            "https://www.youtube.com/"
+        ));
+        assert!(!SuggestionDropdownState::should_open_for_edit(true, false, "   "));
+        // Only active, user-initiated typing while focused opens the dropdown.
+        assert!(SuggestionDropdownState::should_open_for_edit(
+            true,
+            false,
+            "youtube"
+        ));
     }
 
     #[test]

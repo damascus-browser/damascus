@@ -617,11 +617,10 @@ impl BrowserWindow {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| {
+                        cx.listener(|this, _, window, cx| {
                             let tid = this.tabs.active_tab_id();
-                            if let Some(sup) = &this.supervisor {
-                                sup.reload(tid);
-                            }
+                            this.reload_or_respawn_tab(tid, cx);
+                            this.sync_viewport_size(window);
                         }),
                     )
                     .child(if active_tab.nav.is_loading { "✕" } else { "↻" }),
@@ -1147,7 +1146,8 @@ impl BrowserWindow {
         (BOOKMARKS_BAR_HEIGHT, Some(bm_bar.into_any_element()))
     }
 
-    /// Renders section 3: Non-blocking DRM Handoff Banner with friendly copy and AA contrast.
+    /// Renders section 3: Non-blocking Crash Recovery Banner (if active tab renderer crashed)
+    /// or DRM Handoff Banner with friendly copy and AA contrast.
     pub(crate) fn render_drm_banner_if_present(
         &self,
         active_id: browser_core::TabId,
@@ -1155,6 +1155,87 @@ impl BrowserWindow {
         p: ChromePalette,
         cx: &mut Context<Self>,
     ) -> (f32, Option<AnyElement>) {
+        if let Some(reason) = self.crashed_tabs.get(&active_id) {
+            let el = div()
+                .id("renderer-crash-banner")
+                .h(px(DRM_BANNER_HEIGHT))
+                .w_full()
+                .bg(p.warning_bg)
+                .border_b_1()
+                .border_color(p.warning_border)
+                .px(px(14.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .text_xs()
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(format!("Tab renderer crashed — Reload ({reason})")),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("crash-reload-btn")
+                                .h(px(28.0))
+                                .px(px(12.0))
+                                .rounded(px(6.0))
+                                .bg(p.accent)
+                                .flex()
+                                .items_center()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.on_accent)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.reload_or_respawn_tab(active_id, cx);
+                                        this.sync_viewport_size(window);
+                                    }),
+                                )
+                                .child("Reload Tab"),
+                        )
+                        .child(
+                            div()
+                                .id("crash-dismiss-btn")
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(p.pill_bg)
+                                .hover(|s| s.bg(p.pill_hover_bg))
+                                .border_1()
+                                .border_color(p.control_border)
+                                .flex()
+                                .items_center()
+                                .text_color(p.text_primary)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.crashed_tabs.remove(&active_id);
+                                        this.sync_viewport_size(window);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Dismiss"),
+                        ),
+                )
+                .into_any_element();
+            return (DRM_BANNER_HEIGHT, Some(el));
+        }
+
         let Some(info) = drm_info else {
             return (0.0, None);
         };

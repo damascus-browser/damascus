@@ -242,7 +242,7 @@ is_non_system_dylib() {
         /System/*|/usr/lib/*|@executable_path/*|@loader_path/*|@rpath/*)
             return 1
             ;;
-        /*.dylib|/*.so)
+        /*.dylib|/*.dylib.*|/*.so|/*.so.*)
             return 0
             ;;
         *)
@@ -254,7 +254,7 @@ is_non_system_dylib() {
 bundle_binary_dylibs() {
     local target="$1"
     local rpath_prefix="$2"
-    local dep base dest
+    local dep base dest target_base
 
     while IFS= read -r dep; do
         [[ -z "${dep}" ]] && continue
@@ -266,15 +266,25 @@ bundle_binary_dylibs() {
             continue
         fi
         base="$(basename "${dep}")"
-        dest="${FRAMEWORKS_DIR}/${base}"
+        target_base="${base}"
+        dest="${FRAMEWORKS_DIR}/${target_base}"
+        # Disambiguate Nix GNU libiconv (exports `_libiconv`, used by libidn2/libunistring) from
+        # Apple-compat Nix libiconv (exports `_iconv`) so both ABIs coexist cleanly in Frameworks/.
+        if [[ "${base}" == "libiconv.2.dylib" && -f "${dest}" ]]; then
+            if nm -gU "${dep}" 2>/dev/null | grep -q " _libiconv$" \
+                && ! nm -gU "${dest}" 2>/dev/null | grep -q " _libiconv$"; then
+                target_base="libiconv-gnu.2.dylib"
+                dest="${FRAMEWORKS_DIR}/${target_base}"
+            fi
+        fi
         if [[ ! -f "${dest}" ]]; then
             cp -L "${dep}" "${dest}"
             chmod 755 "${dest}"
-            install_name_tool -id "@rpath/${base}" "${dest}"
+            install_name_tool -id "@rpath/${target_base}" "${dest}"
             # Recursively bundle transitive non-system dependencies of this dylib.
             bundle_binary_dylibs "${dest}" "@loader_path"
         fi
-        install_name_tool -change "${dep}" "${rpath_prefix}/${base}" "${target}"
+        install_name_tool -change "${dep}" "${rpath_prefix}/${target_base}" "${target}"
     done < <(otool -L "${target}" | tail -n +2 | awk '{print $1}')
 }
 
@@ -334,6 +344,7 @@ if [[ "${BUNDLE_DYLIBS}" -eq 1 ]]; then
                 if [[ ! -f "${pdest}" ]]; then
                     cp -L "${plugin}" "${pdest}"
                     chmod 755 "${pdest}"
+                    install_name_tool -id "@rpath/${pbase}" "${pdest}"
                     bundle_binary_dylibs "${pdest}" "@loader_path/.."
                     strip_external_rpaths_and_set_bundle_rpath "${pdest}" "@loader_path/.."
                 fi
@@ -409,7 +420,7 @@ if [[ "${SIGN_MODE}" != "none" ]]; then
     if [[ -d "${FRAMEWORKS_DIR}" ]]; then
         while IFS= read -r -d '' dylib; do
             sign_item "${RESOLVED_ID}" "" "${dylib}"
-        done < <(find "${FRAMEWORKS_DIR}" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
+        done < <(find "${FRAMEWORKS_DIR}" -type f \( -name '*.dylib' -o -name '*.dylib.*' -o -name '*.so' -o -name '*.so.*' \) -print0)
     fi
 
     # 6b. Sign inner helpers with role-scoped entitlements.
