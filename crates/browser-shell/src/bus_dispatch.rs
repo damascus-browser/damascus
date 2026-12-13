@@ -26,6 +26,7 @@ use credential_keepassxc::{
 };
 use gpui::{Context, Window};
 use privacy_broker::PrivacyTier;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;

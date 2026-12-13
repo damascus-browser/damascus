@@ -160,18 +160,43 @@ Systematically closing gaps from [docs/COMPATIBILITY_GAP.md](COMPATIBILITY_GAP.m
 
 ---
 
-## Pass 7 (Active Milestone) — Linux `knuth` VM Parity, Malleable Browser Co-Pilot Build & Shell LOC Hygiene
+## Completed: Pass 7 Core + Live Dogfooding Fixes — Browser Co-Pilot, WIT v2 Runtime, Linux Landlock Sandbox, Servo Perf Leap (`-24.4%` WL Geomean) & Self-Contained Signed `.app`
 
-### Remaining Pass 7 Core Deliverables
-- **Linux Compile/Test Parity & Wayland Zero-Copy Compositing (Live on `knuth` VM `192.168.122.6`):**
-  - Pull `origin/main` on `rust-browser-linux`, verify `nix develop --command cargo check/test --workspace`, and fix any Linux `#[cfg(target_os = "linux")]` compile gaps.
-  - Export `DMA-BUF` FD + DRM format modifiers + `sync_file` fence over `SCM_RIGHTS` into GPUI's `wgpu` renderer via `wgpu-hal` Vulkan (`VK_KHR_external_memory_fd` + `VK_EXT_image_drm_format_modifier`, Path A) with `wl_subsurface` + `xdg_popup` fallback (Path B), verified at 1.25×/1.5× fractional HiDPI.
-  - Replace fail-closed Linux sandbox stub with unprivileged namespaces (`CLONE_NEWUSER`/`CLONE_NEWNET`/`CLONE_NEWPID`) + **Landlock LSM (ABI v4–v6)** + **seccomp-bpf** (`seccompiler`), packaged as native distro packages and a Nix flake.
-- **Malleable Browser Co-Pilot (ADR-0008 v2.1):** Ship the Unified Browser Co-Pilot (`Cmd+Shift+K`) and Three-Tier DOM/Wasm Plugin runtime (`wit/browser-plugin-v2.wit`, ephemeral `wasmtime` Store dropped on idle, live Capability Diffs, 1-click rollback, `--safe-mode`, CI idle-overhead gates).
-- **Shell Module LOC Hygiene:** Trim the 4 extracted `browser-shell` modules currently above the `1,500 LOC` ceiling (`bus_dispatch.rs` 1,805, `tab_controller.rs` 1,961, `popovers.rs` 2,050, `devtools_ui.rs` 2,501) alongside Pass 7 work so every module stays within the `~1,200` / `<1,500 LOC` guardrail.
-- **Architectural & Engine Follow-Ups:** Parent-to-child macOS Mach send-right handoff (Lens 1 P1 #9), async cosmetic CSS IPC prefetch (Lens 2 P1 #1), generalized Flexbox/DOM optimization targeting `WL2` (`73.80 ms`), `WL3` (`21.10 ms`) & Speedometer (`43.5k → 60k+`), secondary open-source vaults (`KDBX4`, `Bitwarden/Vaultwarden`, `pass`/`passage`), Wave 3 standards (`media.mse_mediasource`, `css.container_queries`, `css.subgrid`), and **ADR-0009** (true per-world DOM reflectors / Xray isolation).
+**Status:** **Completed & Verified** (**301/301 tests PASS** [`247` workspace + `54` `servo-host`], **0 Clippy warnings** across workspace + `servo-host`, `scripts/check_licenses.py` PASS across `11` first-party `AGPL-3.0-only` crates & `1,325` third-party versions, `codesign --verify --deep --strict` VALID on self-contained `dist/RustinetExplorer.app` with **228** bundled GStreamer plugins & **0** external `/nix/store`/`/opt/homebrew` dylib deps, `main.rs` = `1,483 LOC`, `copilot_ui.rs` = `987 LOC`).
+
+### What Shipped
+- **Browser Co-Pilot GPUI Side Panel & Two-Plane WIT v2 Runtime (`crates/browser-shell/src/copilot_ui.rs`, `crates/plugin-forge/src/{copilot,wit_host,sandbox}.rs`, `wit/browser-plugin-v2.wit`):**
+  - Shipped the lazy zero-init Browser Co-Pilot side panel (`Cmd+Shift+A`) supporting Mode 1 (Configure), Mode 2 (Debug This Page with deterministic `"What Leaves This Device"` pre-egress redaction preview), and Mode 3 (Customize This Site) plus a `500 ms` click-hijack guard on security approval sheets.
+  - Shipped Mode 1 Atomic `ConfigDiffLedger` (`>= 20` rollback generations, optimistic `base_generation`, monotonic stricter-only plugin rules, 10 permanently human-only categories), Mode 2 → Mode 3 `TypedDebugHandoff` (browser-regenerated selectors, typed `SafeCssRule`, tainted-lineage cap), and Two-Plane WIT v2 runtime (`InstancePre`/`.cwasm` caching + immediate Store drop, `kv`/`alarms`/`tabs` `http(s)`-only/`request-host-permission`/`ui-node` v2 with Unicode bidi-control stripping).
+- **Linux Renderer Sandbox & Headless Wayland Parity (`crates/browser-ipc/src/{sandbox,dmabuf_surface}.rs`, `crates/engine-host/**`):**
+  - Implemented real fail-closed Linux renderer sandboxing (`PR_SET_NO_NEW_PRIVS` + Landlock LSM ABI v1–v3 FS ruleset & ABI v4+ TCP `BIND`/`CONNECT` rules via raw `libc::syscall`), `memfd_create`/`SCM_RIGHTS` IPC roundtrip, and Linux zero-warning compile/test parity ready for `knuth` VM (`192.168.122.6`).
+- **Generalized Servo Performance Leap (`patches/servo/servo-layout`, `patches/servo/servo-script`, [docs/BENCHMARKS.md](BENCHMARKS.md)):**
+  - Shipped 4 general, spec-compliant engine improvements (`UpdateScrollNode` deferred display-list, parallel table cell measure + nested `par_iter` fix, raw in-place attribute/`style` fast paths, targeted non-layout `getComputedStyle`), cutting **`WL Geomean` −24.4%** (`23.80 → 17.99 ms`), **`WL2` −40.8%** (`78.10 → 46.20 ms`), **`WL3` −63.0%** (`28.90 → 10.70 ms`, now beating Firefox!), **`WL4` −38.0%** (`21.30 → 13.20 ms`, beating Safari!), lifting Speedometer **`+5.7%`**, and cutting Cold Load **`−3.5%`**.
+- **All 4 Live Dogfooding Fixes & Self-Contained Signed `.app` (`viewport_view.rs`, `omnibox.rs`, `theme.rs`, `engine_process.rs`, `build.rs`, `scripts/bundle_macos.sh`):**
+  - `RustBrowserViewportView` AppKit `hitTest:` overlay passthrough fixing `"Switch to Tab"` clicks & omnibox dismissal.
+  - Strengthened Light Mode contrast (`#111827` / `#374151`) + live `window.appearance()` sync + explicit `.text_color()` on all deferred popovers.
+  - Silenced proactive FairPlay DRM nag banners (moved manual Safari handoff to Command Palette on demand).
+  - Fixed self-contained `--bundle-dylibs` `dist/RustinetExplorer.app` with 228 relocated/signed GStreamer plugins in dot-free `Contents/Frameworks/gstreamer/` + `Contents/Helpers/gst-plugin-scanner`, `0` external dylib deps, POSIX `find` replacing Nix-bash `compgen`, and `codesign --verify --deep --strict` PASS.
+
+---
+
+## Pass 8 (Next Milestone) — Full Media Standards & Native DRM Parity
+
+- **Pass 8A — W3C MSE (`MediaSource` + `SourceBuffer` → GStreamer `appsrc`) & Complete Codec Coverage:**
+  - Implement W3C Media Source Extensions (`MediaSource`, `SourceBuffer`, `SourceBufferList`) wired into GStreamer `appsrc` in `patches/servo/` + `engines/servo-host`, closing `media.mse_mediasource` (`130 → 131+/157`, cutting P0 blockers to `<= 5`) and natively unlocking YouTube VOD, YouTube Live ("live chat"), Twitch, and Vimeo.
+  - Add `gst-libav` and `dav1d` to `flake.nix` and `scripts/bundle_macos.sh` for complete best-in-class codec coverage (`AV1`, `HEVC`, `VP9`, `H.264`, `Opus`, `AAC`, `FLAC`).
+- **Pass 8B — W3C EME + ClearKey + Isolated `cdm-host` & Commercial DRM Readiness:**
+  - Implement W3C Encrypted Media Extensions (`navigator.requestMediaKeySystemAccess`, `MediaKeys`, `MediaKeySession`, `encrypted` event) + ClearKey end-to-end.
+  - Build an isolated out-of-process **`cdm-host`** (Firefox GMP-style Chromium `CDM_10/11` ABI) + Google Widevine CWIP/VMP onboarding checklist for commercial streaming sites, paired with a reactive-only Firefox-style *"Play DRM-controlled content"* opt-in bar.
+
+---
+
+## Pass 9 / Backlog — Linux Wayland DMA-BUF, Shell LOC Hygiene & Remaining Daily-Driver Polish
+
+- **Linux Wayland Zero-Copy Compositing (`knuth` VM `192.168.122.6`):** Export `DMA-BUF` FD + DRM format modifiers + `sync_file` fence over `SCM_RIGHTS` into GPUI's `wgpu` renderer via `wgpu-hal` Vulkan (`VK_KHR_external_memory_fd` + `VK_EXT_image_drm_format_modifier`, Path A) with `wl_subsurface` + `xdg_popup` fallback (Path B), verified at 1.25×/1.5× fractional HiDPI, plus native Linux distro packaging & Nix flake binary outputs.
+- **Shell Module LOC Hygiene:** Trim the 4 extracted `browser-shell` modules currently above the `1,500 LOC` ceiling (`bus_dispatch.rs` 1,805, `tab_controller.rs` 1,961, `popovers.rs` 2,050, `devtools_ui.rs` 2,501) so every module stays within the `~1,200` / `<1,500 LOC` guardrail.
+- **Architectural & Engine Follow-Ups:** Parent-to-child macOS Mach send-right handoff (Lens 1 P1 #9), async cosmetic CSS IPC prefetch (Lens 2 P1 #1), secondary open-source vaults (`KDBX4`, `Bitwarden/Vaultwarden`, `pass`/`passage`), Wave 3 standards (`css.container_queries`, `css.subgrid`), and **ADR-0009** (true per-world DOM reflectors / Xray isolation).
 - **Remaining Daily-Driver & Accessibility Polish:** Vertical/Horizontal tabs toggle, Pinned Tabs, Split View, Workspaces/Profiles, Tab Search, Reader Mode, Print / Save-to-PDF, Per-Site Permissions UI, and native GPUI `NSAccessibility`/AT-SPI2 role bridging.
-- **Optional v2 Linux In-Tab DRM Upgrade:** Upstream Servo MSE + W3C EME + `seccomp-bpf`-sandboxed minimal C++ Widevine L3 CDM ABI shim (`libwidevinecdm.so`, best-effort bonus keeping v1 handoff as guaranteed fallback).
 - **Deferred:** Web3 Wallets ([ADR 0007](adr/0007-deferred-web3-wallets.md)) and Windows port (once macOS and Linux hit v1 stability).
 
 ---
@@ -179,9 +204,9 @@ Systematically closing gaps from [docs/COMPATIBILITY_GAP.md](COMPATIBILITY_GAP.m
 ## Engineering & Codebase Manageability Guardrails
 
 To keep the codebase crisp, auditable, and fast to iterate on for a 1–2 engineer team:
-1. **Per-File Modularity Budget (`~1,200 LOC` target / `1,500 LOC` hard ceiling):** Keep `browser-shell` and new subsystem files cohesive and under `~1,200 LOC` (`main.rs` stays a slim coordinator `< 1,500 LOC`, currently `1,456 LOC`); split proactively before any file crosses the ceiling.
+1. **Per-File Modularity Budget (`~1,200 LOC` target / `1,500 LOC` hard ceiling):** Keep `browser-shell` and new subsystem files cohesive and under `~1,200 LOC` (`main.rs` stays a slim coordinator `< 1,500 LOC`, currently `1,483 LOC`; `copilot_ui.rs` = `987 LOC`); split proactively before any file crosses the ceiling.
 2. **Non-Regression Watermark Gates (Enforced Every Pass):**
    - **Web Standards:** `>= 130/157 (82.8%)` PASS and `<= 6` P0 blockers (`scripts/compat_audit.py --browsers rust_browser`).
-   - **Quality & Safety:** `0` Clippy warnings (`-D warnings` across workspace + `servo-host`), `100%` passing unit/integration tests (currently `290/290`), `0/58` WCAG 2.1 AA contrast failures, and `scripts/check_licenses.py` PASS (`AGPL-3.0-only` first-party + `MPL-2.0` preserved in `patches/servo/`).
-   - **Performance & Zero-Copy:** `cpu_readback_count == 0`, `dropped_frames == 0`, `>= 119.5 FPS` on 120Hz scrolling, and non-regression across Startup / Warm Load (`<= 8.77 ms` 3-run) / 3-run Speedometer (`>= 33,241`) / 5-workload `WL Geomean` (`<= 22.93 ms`) / RSS.
+   - **Quality & Safety:** `0` Clippy warnings (`-D warnings` across workspace + `servo-host`), `100%` passing unit/integration tests (currently `301/301`), `0/58` WCAG 2.1 AA contrast failures, and `scripts/check_licenses.py` PASS (`AGPL-3.0-only` first-party + `MPL-2.0` preserved in `patches/servo/`).
+   - **Performance & Zero-Copy:** `cpu_readback_count == 0`, `dropped_frames == 0`, `>= 119.5 FPS` on 120Hz scrolling, and non-regression across Startup / Warm Load (`<= 8.77 ms` 3-run) / 5-workload `WL Geomean` (`<= 17.99 ms`) / RSS.
    - **Patchset Hygiene:** Keep `patches/servo/` strictly `< 15` atomic, upstreamable commits with live behavioral probes in `compat_audit.py`.

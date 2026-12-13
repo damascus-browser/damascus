@@ -20,7 +20,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use tracing::{debug, info, warn};
+#[cfg(target_os = "macos")]
+use tracing::debug;
+use tracing::{info, warn};
 
 #[cfg(target_os = "macos")]
 use browser_ipc::mach_surface::{MachSurfaceReceiver, ReceivedSurfaceFrame};
@@ -325,6 +327,109 @@ fn container_profile_dir(app_data_dir: &Path, container_id: &ContainerId) -> Pat
         .join(sanitize_container_dir_name(container_id.as_str()))
 }
 
+fn push_unique_existing_dir(out: &mut Vec<String>, candidate: &Path) {
+    if candidate.is_dir() {
+        let s = candidate.to_string_lossy().into_owned();
+        if !out.iter().any(|p| p == &s) {
+            out.push(s);
+        }
+    }
+}
+
+/// Resolves `GST_PLUGIN_SYSTEM_PATH_1_0` and `GST_PLUGIN_SCANNER_1_0` for `servo-host`,
+/// prioritizing self-contained `.app` bundle plugins (`Contents/PlugIns/gstreamer-1.0` and
+/// `Contents/Helpers/gst-plugin-scanner`) so `env -i` launches work without `nix develop`.
+fn resolve_gstreamer_env_for_exes(
+    shell_exe: Option<&Path>,
+    servo_exe: &Path,
+    runtime_plugin_path: Option<&str>,
+    runtime_scanner: Option<&str>,
+) -> (Option<String>, Option<PathBuf>) {
+    let mut gst_paths: Vec<String> = Vec::new();
+    let mut scanner_path: Option<PathBuf> = None;
+
+    // 1. Self-contained macOS `.app` bundle (`Contents/Frameworks/gstreamer` [codesign-compliant],
+    //    legacy `Contents/PlugIns/gstreamer-1.0` fallback, and `Contents/Helpers/gst-plugin-scanner`).
+    for exe in shell_exe.into_iter().chain(std::iter::once(servo_exe)) {
+        if let Some(contents_dir) = exe.parent().and_then(Path::parent) {
+            push_unique_existing_dir(&mut gst_paths, &contents_dir.join("Frameworks/gstreamer"));
+            push_unique_existing_dir(&mut gst_paths, &contents_dir.join("PlugIns/gstreamer-1.0"));
+            if scanner_path.is_none() {
+                let bundled_scanner = contents_dir.join("Helpers/gst-plugin-scanner");
+                if bundled_scanner.is_file() {
+                    scanner_path = Some(bundled_scanner);
+                }
+            }
+        }
+    }
+
+    // 2. Runtime environment override (`GST_PLUGIN_SYSTEM_PATH_1_0` / `GST_PLUGIN_SCANNER_1_0`)
+    if let Some(existing) = runtime_plugin_path {
+        for part in existing.split(':').filter(|s| !s.trim().is_empty()) {
+            let p = Path::new(part.trim());
+            push_unique_existing_dir(&mut gst_paths, p);
+        }
+    }
+    if scanner_path.is_none()
+        && let Some(raw_scanner) = runtime_scanner
+        && !raw_scanner.trim().is_empty()
+    {
+        let p = PathBuf::from(raw_scanner.trim());
+        if p.is_file() {
+            scanner_path = Some(p);
+        }
+    }
+
+    // 3. `pkg-config` fallback (only when neither bundle nor runtime env supplied plugins)
+    if gst_paths.is_empty()
+        && let Some(core_dir) = cached_pkgconfig_gst_plugins_dir()
+    {
+        push_unique_existing_dir(&mut gst_paths, Path::new(core_dir));
+    }
+
+    // 4. Build-time Nix / devShell plugin & scanner paths (still existing on disk)
+    if let Some(build_paths) = option_env!("BUILD_GST_PLUGIN_PATH") {
+        for part in build_paths.split(':').filter(|s| !s.trim().is_empty()) {
+            push_unique_existing_dir(&mut gst_paths, Path::new(part.trim()));
+        }
+    }
+    if scanner_path.is_none()
+        && let Some(build_scanner) = option_env!("BUILD_GST_PLUGIN_SCANNER")
+    {
+        let p = PathBuf::from(build_scanner.trim());
+        if p.is_file() {
+            scanner_path = Some(p);
+        }
+    }
+
+    // 5. Standard macOS Homebrew & Linux system GStreamer fallback directories
+    for fallback in [
+        "/opt/homebrew/lib/gstreamer-1.0",
+        "/usr/local/lib/gstreamer-1.0",
+        "/usr/lib/gstreamer-1.0",
+        "/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
+        "/usr/lib/aarch64-linux-gnu/gstreamer-1.0",
+    ] {
+        push_unique_existing_dir(&mut gst_paths, Path::new(fallback));
+    }
+    if scanner_path.is_none() {
+        for fallback in [
+            "/opt/homebrew/libexec/gstreamer-1.0/gst-plugin-scanner",
+            "/usr/local/libexec/gstreamer-1.0/gst-plugin-scanner",
+            "/usr/libexec/gstreamer-1.0/gst-plugin-scanner",
+        ] {
+            let p = PathBuf::from(fallback);
+            if p.is_file() {
+                scanner_path = Some(p);
+                break;
+            }
+        }
+    }
+
+    let plugin_env = (!gst_paths.is_empty()).then(|| gst_paths.join(":"));
+    (plugin_env, scanner_path)
+}
+
 fn cached_pkgconfig_gst_plugins_dir() -> Option<&'static str> {
     static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
@@ -451,23 +556,23 @@ impl EngineProcess {
             None
         };
 
-        // Propagate GStreamer plugin & dynamic library paths for `servo-host` media playback.
+        // Propagate GStreamer plugin & scanner paths for `servo-host` media playback
+        // (works in self-contained `.app` bundles even under `env -i` outside `nix develop`).
         if selection == EngineSelection::Servo {
-            let mut gst_paths: Vec<String> = Vec::new();
-            if let Some(core_dir) = cached_pkgconfig_gst_plugins_dir() {
-                gst_paths.push(core_dir.to_owned());
+            let shell_exe = std::env::current_exe().ok();
+            let runtime_plugins = std::env::var("GST_PLUGIN_SYSTEM_PATH_1_0").ok();
+            let runtime_scanner = std::env::var("GST_PLUGIN_SCANNER_1_0").ok();
+            let (plugin_env, scanner_path) = resolve_gstreamer_env_for_exes(
+                shell_exe.as_deref(),
+                &exe_path,
+                runtime_plugins.as_deref(),
+                runtime_scanner.as_deref(),
+            );
+            if let Some(paths) = plugin_env {
+                cmd.env("GST_PLUGIN_SYSTEM_PATH_1_0", paths);
             }
-            if let Ok(existing) = std::env::var("GST_PLUGIN_SYSTEM_PATH_1_0")
-                && !existing.is_empty()
-            {
-                for part in existing.split(':').filter(|s| !s.is_empty()) {
-                    if !gst_paths.iter().any(|p| p == part) {
-                        gst_paths.push(part.to_owned());
-                    }
-                }
-            }
-            if !gst_paths.is_empty() {
-                cmd.env("GST_PLUGIN_SYSTEM_PATH_1_0", gst_paths.join(":"));
+            if let Some(scanner) = scanner_path {
+                cmd.env("GST_PLUGIN_SCANNER_1_0", scanner);
             }
         }
         for var in ["DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH"] {
@@ -1427,5 +1532,34 @@ mod tests {
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn resolve_gstreamer_env_prefers_app_bundle_plugins_and_scanner() {
+        let tmp = std::env::temp_dir().join(format!("rb-gst-bundle-{}", uuid::Uuid::new_v4()));
+        let macos_dir = tmp.join("RustinetExplorer.app/Contents/MacOS");
+        let helpers_dir = tmp.join("RustinetExplorer.app/Contents/Helpers");
+        let plugins_dir = tmp.join("RustinetExplorer.app/Contents/Frameworks/gstreamer");
+        fs::create_dir_all(&macos_dir).unwrap();
+        fs::create_dir_all(&helpers_dir).unwrap();
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        let shell_exe = macos_dir.join("browser-shell");
+        let servo_exe = helpers_dir.join("servo-host");
+        let scanner_exe = helpers_dir.join("gst-plugin-scanner");
+        fs::write(&shell_exe, b"shell").unwrap();
+        fs::write(&servo_exe, b"servo").unwrap();
+        fs::write(&scanner_exe, b"scanner").unwrap();
+
+        let (plugin_env, scanner) =
+            resolve_gstreamer_env_for_exes(Some(&shell_exe), &servo_exe, None, None);
+        let plugins_str = plugin_env.expect("bundled plugin path");
+        assert!(
+            plugins_str.starts_with(plugins_dir.to_str().unwrap()),
+            "expected bundled Frameworks/gstreamer first, got: {plugins_str}"
+        );
+        assert_eq!(scanner.as_deref(), Some(scanner_exe.as_path()));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

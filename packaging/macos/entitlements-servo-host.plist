@@ -1,18 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
-<!--
-  Scoped Hardened Runtime entitlements for `Contents/Helpers/servo-host` ONLY.
-
-  - `allow-jit` + `allow-unsigned-executable-memory`: Required by SpiderMonkey's
-    Baseline/Ion/Wasm JIT code pages inside the sandboxed Servo renderer process.
-  - `disable-library-validation`: Included ONLY so Nix-linked or user-installed
-    GStreamer plugin dylibs (`libgst*.dylib`) can load when they are not signed
-    by the same Developer ID Team ID. If you bundle and re-sign all GStreamer
-    plugins under `Contents/PlugIns/gstreamer-1.0/` with your Developer ID
-    certificate via `scripts/bundle_macos.sh --bundle-dylibs --sign`, you may
-    remove `disable-library-validation` for stricter Hardened Runtime enforcement.
--->
 <dict>
     <key>com.apple.security.cs.allow-jit</key>
     <true/>

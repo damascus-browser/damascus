@@ -1964,3 +1964,99 @@ fn pass7_gate0_compartment_cap_and_bounded_gm_inflight_busy_error() {
 
     shutdown_and_assert_clean(host);
 }
+
+#[test]
+fn pass7_servo_perf_targeted_computed_style_and_scroll_spec_compliance() {
+    let server = TestHttpServer::start(|path| match path {
+        "/perf-spec" => HttpResponseSpec::html(
+            "<!DOCTYPE html><html><head><title>Perf Spec</title>\
+             <style>\
+               #wrap { height: 80px; overflow: auto; }\
+               #parent { color: rgb(1, 2, 3); }\
+               .sib.active + .target { opacity: 0.25; }\
+               .box { width: 100px; height: 20px; }\
+             </style></head>\
+             <body>\
+               <div id='parent'>\
+                 <div id='sib' class='sib box'>s</div>\
+                 <div id='target' class='target box' style='opacity: 0.8'>t</div>\
+                 <div id='other' class='box'>o</div>\
+               </div>\
+               <div id='wrap'><table><tbody id='tb'></tbody></table></div>\
+             </body></html>",
+        ),
+        _ => HttpResponseSpec::not_found(),
+    });
+
+    let host = spawn_servo_host_headless();
+    let page_url = server.url("/perf-spec");
+    let tab_id = init_tab(&host, &page_url);
+    wait_nav_complete(&host, tab_id, "/perf-spec");
+
+    let raw = eval_js(
+        &host,
+        401,
+        tab_id,
+        "(() => {\
+           const parent = document.getElementById('parent');\
+           const sib = document.getElementById('sib');\
+           const target = document.getElementById('target');\
+           const other = document.getElementById('other');\
+           const wrap = document.getElementById('wrap');\
+           const tb = document.getElementById('tb');\
+           void parent.offsetHeight;\
+           /* 1. Mutate sibling + target inline styles + raw attr; read non-layout computed props. */\
+           other.style.backgroundColor = 'rgb(10, 20, 30)';\
+           target.style.opacity = '0.5';\
+           target.setAttribute('aria-selected', 'true');\
+           const op1 = getComputedStyle(target).opacity;\
+           const aria1 = target.getAttribute('aria-selected');\
+           /* 2. Sibling-selector dependency must still resolve accurately via live DOM. */\
+           target.style.removeProperty('opacity');\
+           sib.classList.add('active');\
+           const opSib = getComputedStyle(target).opacity;\
+           /* 3. Ancestor inherited property change must fall back and propagate to child. */\
+           parent.style.color = 'rgb(9, 8, 7)';\
+           const colInherited = getComputedStyle(target).color;\
+           /* 4. Layout-dependent property must flush and return used pixel value. */\
+           target.style.width = '144px';\
+           const wUsed = getComputedStyle(target).width;\
+           /* 5. Bulk table append + scrollTop write must clamp & read back accurately. */\
+           const frag = document.createDocumentFragment();\
+           for (let i = 0; i < 40; i++) {\
+             const tr = document.createElement('tr');\
+             for (let c = 0; c < 3; c++) {\
+               const td = document.createElement('td');\
+               td.textContent = 'r' + i + 'c' + c;\
+               tr.appendChild(td);\
+             }\
+             frag.appendChild(tr);\
+           }\
+           tb.appendChild(frag);\
+           wrap.scrollTop = 120;\
+           const st1 = wrap.scrollTop;\
+           wrap.scrollTop = 999999;\
+           const stClamped = wrap.scrollTop;\
+           return JSON.stringify({ op1, aria1, opSib, colInherited, wUsed, st1, stClamped, tbH: tb.offsetHeight });\
+         })()",
+    );
+    let unwrapped: String = serde_json::from_str(&raw).unwrap_or(raw);
+    let v: Value = serde_json::from_str(&unwrapped)
+        .unwrap_or_else(|e| panic!("failed to parse perf spec probe ({e}): {unwrapped}"));
+    assert_eq!(v["op1"], "0.5", "targeted inline opacity mismatch: {v}");
+    assert_eq!(v["aria1"], "true", "in-place raw attribute mismatch: {v}");
+    assert_eq!(v["opSib"], "0.25", "sibling selector opacity mismatch: {v}");
+    assert_eq!(
+        v["colInherited"], "rgb(9, 8, 7)",
+        "ancestor inherited color fallback mismatch: {v}"
+    );
+    assert_eq!(v["wUsed"], "144px", "layout-dependent width fallback mismatch: {v}");
+    assert_eq!(v["st1"], 120.0, "scrollTop immediate readback mismatch: {v}");
+    assert!(
+        v["stClamped"].as_f64().unwrap_or(0.0) > 120.0
+            && v["stClamped"].as_f64().unwrap_or(0.0) < v["tbH"].as_f64().unwrap_or(0.0),
+        "scrollTop max clamp mismatch: {v}"
+    );
+
+    shutdown_and_assert_clean(host);
+}

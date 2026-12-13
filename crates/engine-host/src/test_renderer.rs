@@ -20,6 +20,7 @@ const SWAPCHAIN_SLOTS: usize = 3;
 const FRAME_INTERVAL_WINDOW: usize = 120;
 
 #[derive(Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct ClickRipple {
     x: f32,
     y: f32,
@@ -27,6 +28,7 @@ struct ClickRipple {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct TestTabState {
     #[allow(dead_code)]
     container_id: ContainerId,

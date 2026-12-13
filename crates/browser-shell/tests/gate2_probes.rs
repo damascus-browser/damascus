@@ -152,8 +152,30 @@ impl Drop for ProbeHttpServer {
     }
 }
 
+fn gui_display_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_wlr_headless = std::env::var("WLR_BACKENDS")
+            .ok()
+            .is_some_and(|v| v.contains("headless"));
+        has_wayland || has_x11 || has_wlr_headless
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[test]
 fn download_path_traversal_proxy_bypass_and_ephemeral_isolation_probes() {
+    if !gui_display_available() {
+        eprintln!(
+            "SKIP(headless-linux): no WAYLAND_DISPLAY/DISPLAY/WLR_BACKENDS=headless for GUI gate2 shell probe (unit probes cover downloads/ephemeral storage)"
+        );
+        return;
+    }
     let server = ProbeHttpServer::start();
     let root = TempDirGuard::new("rb-gate2-shell");
     let nested = root.path().join("sandbox_parent");
@@ -206,6 +228,9 @@ fn download_path_traversal_proxy_bypass_and_ephemeral_isolation_probes() {
             "--capture-scenario",
             scenario_path.to_str().unwrap(),
         ])
+        .env("RUST_BROWSER_MUTE_AUDIO", "1")
+        .env("GST_AUDIO_SINK", "fakesink")
+        .env("GST_PLUGIN_FEATURE_RANK", "osxaudiosink:NONE,fakesink:MAX")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

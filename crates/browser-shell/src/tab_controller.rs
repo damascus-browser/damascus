@@ -238,8 +238,15 @@ impl BrowserWindow {
                     self.tabs.update_media(tab_id, media);
                 }
                 EngineToShell::DrmDetected { info } => {
-                    info!(tab = %info.tab_id, key_system = %info.key_system, "EME/DRM detected");
-                    self.drm_banners.insert(info.tab_id, info);
+                    // Never pop a proactive FairPlay/Safari nag banner on normal navigation or
+                    // speculative EME capability probes (e.g. nbc.com / YouTube). External DRM
+                    // handoff remains available on demand via the Command Palette (`Cmd+Shift+P`).
+                    tracing::debug!(
+                        tab = %info.tab_id,
+                        key_system = %info.key_system,
+                        trigger = ?info.trigger,
+                        "suppressed proactive DRM nag banner; external handoff available on demand"
+                    );
                 }
                 EngineToShell::CompositingTelemetry { tab_id, stats } => {
                     self.cpu_readback_count = self
@@ -696,13 +703,31 @@ impl BrowserWindow {
         cx.notify();
     }
 
+    pub(crate) fn dismiss_omnibox_dropdown(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.omnibox_dropdown.open
+            || matches!(
+                self.active_overlay,
+                crate::popovers::ActiveOverlay::OmniboxDropdown
+            );
+        self.omnibox_dropdown.dismiss();
+        if matches!(
+            self.active_overlay,
+            crate::popovers::ActiveOverlay::OmniboxDropdown
+        ) {
+            self.active_overlay = crate::popovers::ActiveOverlay::None;
+        }
+        if was_open {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn activate_omnibox_suggestion(
         &mut self,
         suggestion: storage::OmniboxSuggestion,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.omnibox_dropdown.dismiss();
+        self.dismiss_omnibox_dropdown(cx);
         match suggestion.source {
             SuggestionSource::OpenTab => {
                 if let Some(tid) = suggestion.tab_id {

@@ -101,6 +101,13 @@ impl SuggestionDropdownState {
         self.selected_index.and_then(|i| self.suggestions.get(i))
     }
 
+    /// Selects and consumes the suggestion at `idx`, dismissing the dropdown cleanly.
+    pub fn activate_index(&mut self, idx: usize) -> Option<OmniboxSuggestion> {
+        let item = self.suggestions.get(idx).cloned()?;
+        self.dismiss();
+        Some(item)
+    }
+
     pub fn dismiss(&mut self) {
         self.open = false;
         self.selected_index = None;
@@ -583,6 +590,7 @@ impl OmniboxInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.stop_propagation();
         let was_focused = self.focus_handle.is_focused(window);
         window.focus(&self.focus_handle, cx);
         self.is_selecting = true;
@@ -1035,6 +1043,7 @@ impl Render for OmniboxInput {
             .px(px(10.0))
             .rounded(px(7.0))
             .bg(p.pill_bg)
+            .text_color(p.text_primary)
             .border_2()
             .border_color(if is_focused { p.accent } else { p.border })
             .flex()
@@ -1186,6 +1195,37 @@ mod tests {
         assert_eq!(dd.move_selection(-1).unwrap().url, "https://c.example/");
 
         dd.dismiss();
+        assert!(!dd.open);
+        assert!(dd.selected().is_none());
+    }
+
+    #[test]
+    fn dropdown_click_selection_switches_to_open_tab_and_dismisses() {
+        let mut dd = SuggestionDropdownState::default();
+        let target_tab = TabId::new();
+        dd.set_suggestions(vec![
+            OmniboxSuggestion {
+                source: SuggestionSource::OpenTab,
+                title: "Docs — Rustinet Explorer".to_owned(),
+                url: "https://docs.rs/".to_owned(),
+                tab_id: Some(target_tab),
+                container_id: Some(ContainerId::default_container()),
+                frecency_score: 250.0,
+            },
+            OmniboxSuggestion {
+                source: SuggestionSource::History,
+                title: "Example".to_owned(),
+                url: "https://example.org/".to_owned(),
+                tab_id: None,
+                container_id: None,
+                frecency_score: 50.0,
+            },
+        ]);
+        assert!(dd.open);
+
+        let clicked = dd.activate_index(0).expect("click row 0");
+        assert_eq!(clicked.source, SuggestionSource::OpenTab);
+        assert_eq!(clicked.tab_id, Some(target_tab));
         assert!(!dd.open);
         assert!(dd.selected().is_none());
     }

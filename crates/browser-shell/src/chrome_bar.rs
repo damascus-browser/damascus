@@ -52,6 +52,7 @@ pub(crate) const CHROME_CONTROL_A11Y: &[ChromeControlA11y] = &[
     ChromeControlA11y { id: "downloads-btn", role: "button", label: "Show Downloads", shortcut_macos: "⌘⇧J", shortcut_linux: "Ctrl+J" },
     ChromeControlA11y { id: "shield-btn", role: "button", label: "Privacy Shield", shortcut_macos: "⌘,", shortcut_linux: "Ctrl+Shift+E" },
     ChromeControlA11y { id: "devtools-btn", role: "button", label: "Toggle Developer Tools", shortcut_macos: "⌘⌥I", shortcut_linux: "Ctrl+Shift+I" },
+    ChromeControlA11y { id: "copilot-btn", role: "button", label: "Toggle Browser Co-Pilot", shortcut_macos: "⌘⇧A", shortcut_linux: "Ctrl+Shift+A" },
     ChromeControlA11y { id: "cmd-palette-btn", role: "button", label: "Command Palette", shortcut_macos: "⌘⇧P", shortcut_linux: "Ctrl+Shift+P" },
 ];
 
@@ -488,6 +489,7 @@ impl BrowserWindow {
             .h(px(TITLEBAR_HEIGHT))
             .w_full()
             .bg(p.titlebar_bg)
+            .text_color(p.text_primary)
             .border_b_1()
             .border_color(p.border)
             .pl(left_inset)
@@ -550,7 +552,7 @@ impl BrowserWindow {
                     }),
                 );
         } else {
-            back_btn = back_btn.opacity(0.45);
+            back_btn = back_btn.opacity(0.6);
         }
 
         let mut fwd_btn = div()
@@ -581,7 +583,7 @@ impl BrowserWindow {
                     }),
                 );
         } else {
-            fwd_btn = fwd_btn.opacity(0.45);
+            fwd_btn = fwd_btn.opacity(0.6);
         }
 
         let mut toolbar = div()
@@ -589,6 +591,7 @@ impl BrowserWindow {
             .h(px(TOOLBAR_HEIGHT))
             .w_full()
             .bg(p.toolbar_bg)
+            .text_color(p.text_primary)
             .border_b_1()
             .border_color(p.border)
             .px(px(10.0))
@@ -952,6 +955,38 @@ impl BrowserWindow {
                         }),
                     )
                     .child(if compact { "Dev" } else { "DevTools" }),
+            )
+            .child(
+                div()
+                    .id("copilot-btn")
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(if self.copilot_ui.open {
+                        p.accent_soft
+                    } else {
+                        p.pill_bg
+                    })
+                    .border_1()
+                    .border_color(if self.copilot_ui.open {
+                        p.accent
+                    } else {
+                        p.control_border
+                    })
+                    .hover(|s| s.bg(p.pill_hover_bg))
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_copilot_panel(window, cx);
+                        }),
+                    )
+                    .child(if compact { "AI" } else { "Co-Pilot" }),
             )
             .child(
                 div()

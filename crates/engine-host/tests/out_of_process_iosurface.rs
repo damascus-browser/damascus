@@ -6,8 +6,10 @@
 
 use browser_core::{
     CompositingPath, ContainerId, EngineKind, InputEvent, Modifiers, MouseButton, ResolvedTheme,
-    RgbaColor, TabId, ViewportSize,
+    TabId, ViewportSize,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use browser_core::RgbaColor;
 use browser_ipc::{EngineControlServer, EngineToShell, ShellToEngine};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -236,6 +238,13 @@ fn out_of_process_engine_host_sandbox_self_test_and_sandboxed_iosurface_streamin
                 && stdout.contains("direct_network_blocked=true"),
             "unexpected sandbox self-test output: {stdout}"
         );
+    } else if cfg!(target_os = "linux") {
+        assert!(
+            stdout.contains("enforced=true")
+                && stdout.contains("passwd_blocked=true")
+                && stdout.contains("ssh_blocked=true"),
+            "unexpected Linux sandbox self-test output: {stdout}"
+        );
     }
 
     // 1b. Verify `--sandbox-self-test --proxy-port 55979` compiles `(remote ip "localhost:55979")`
@@ -347,4 +356,50 @@ fn out_of_process_engine_host_sandbox_self_test_and_sandboxed_iosurface_streamin
         status.success(),
         "sandboxed engine-host exited with non-zero status: {status}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_memfd_shm_frame_roundtrip_over_scm_rights() {
+    use browser_core::RenderedFrameMeta;
+    use browser_ipc::dmabuf_surface::{
+        DmaBufSurfaceFrame, create_memfd_buffer, recv_fd_over_unix, send_fd_over_unix,
+    };
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::net::UnixStream;
+
+    let (tx, rx) = UnixStream::pair().expect("UnixStream::pair");
+    let pixels = [0x11u8, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF];
+    let dmabuf_fd = create_memfd_buffer("rb-linux-frame", &pixels).expect("create memfd buffer");
+
+    let frame = DmaBufSurfaceFrame {
+        meta: RenderedFrameMeta {
+            tab_id: TabId::new(),
+            frame_id: 7,
+            physical_width: 2,
+            physical_height: 1,
+            scale_factor: 1.0,
+            background: RgbaColor::DARK_BG,
+            y_flipped: false,
+            compositing_path: CompositingPath::LinuxDmaBufZeroCopy,
+        },
+        dmabuf_fd,
+        stride: 8,
+        offset: 0,
+        drm_fourcc: u32::from_le_bytes(*b"AR24"),
+        drm_modifier: 0,
+        sync_fd: None,
+    };
+
+    send_fd_over_unix(&tx, frame.meta.frame_id as u8, &frame.dmabuf_fd)
+        .expect("send memfd over SCM_RIGHTS");
+    let (marker, received_fd) = recv_fd_over_unix(&rx).expect("recv memfd over SCM_RIGHTS");
+    assert_eq!(marker, 7);
+
+    let mut reader = File::from(received_fd);
+    reader.seek(SeekFrom::Start(0)).expect("seek memfd");
+    let mut readback = [0u8; 8];
+    reader.read_exact(&mut readback).expect("read memfd pixels");
+    assert_eq!(readback, pixels);
 }

@@ -88,12 +88,34 @@ fn wait_child_with_timeout(mut child: Child, timeout: Duration, label: &str) -> 
     }
 }
 
+/// Returns `true` when a desktop compositor is available for GPUI window creation.
+/// On headless Linux CI/SSH sessions (`WAYLAND_DISPLAY` and `DISPLAY` both unset and
+/// `WLR_BACKENDS` not set to `headless`), GUI window tests run pure-Rust/engine checks instead.
+fn gui_display_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_wlr_headless = std::env::var("WLR_BACKENDS")
+            .ok()
+            .is_some_and(|v| v.contains("headless"));
+        has_wayland || has_x11 || has_wlr_headless
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 fn run_browser_shell(args: &[&str], timeout: Duration, label: &str) -> (i32, String, String) {
     let bin = env!("CARGO_BIN_EXE_browser-shell");
     let child = Command::new(bin)
         .args(args)
         .env("RUST_LOG", "info")
         .env("NO_COLOR", "1")
+        .env("RUST_BROWSER_MUTE_AUDIO", "1")
+        .env("GST_AUDIO_SINK", "fakesink")
+        .env("GST_PLUGIN_FEATURE_RANK", "osxaudiosink:NONE,fakesink:MAX")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -620,6 +642,13 @@ fn smoke_test_servo_and_test_renderer_zero_copy() {
         servo_release.display()
     );
 
+    if !gui_display_available() {
+        eprintln!(
+            "SKIP(headless-linux): no WAYLAND_DISPLAY/DISPLAY/WLR_BACKENDS=headless for GPUI GUI smoke-test; verified servo-host binary exists"
+        );
+        return;
+    }
+
     // 1. Milestone-0 test-renderer smoke test
     let (code_tr, out_tr, err_tr) = run_browser_shell(
         &["--engine", "test-renderer", "--smoke-test"],
@@ -728,6 +757,13 @@ fn e2e_live_render_tab_groups_adblock_and_vision_capture() {
             }
             other => panic!("expected RedirectSanitized for utm_source link, got {other:?}"),
         }
+    }
+
+    if !gui_display_available() {
+        eprintln!(
+            "SKIP(headless-linux): no WAYLAND_DISPLAY/DISPLAY/WLR_BACKENDS=headless for live GPUI Vision capture E2E; HTTP Range + PrivacyBroker checks verified"
+        );
+        return;
     }
 
     let tmp = TempDirGuard::new("rust-browser-e2e");
@@ -1115,6 +1151,12 @@ fn cross_platform_linux_structural_checks() {
 
 #[test]
 fn e2e_m3_daily_driver_ux_bench_and_session_restore() {
+    if !gui_display_available() {
+        eprintln!(
+            "SKIP(headless-linux): no WAYLAND_DISPLAY/DISPLAY/WLR_BACKENDS=headless for M3 GUI scenario E2E"
+        );
+        return;
+    }
     let server = LocalFixtureServer::start();
     let base = server.base_url();
     let tmp = TempDirGuard::new("rust-browser-m3-e2e");

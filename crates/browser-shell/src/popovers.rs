@@ -8,7 +8,10 @@
 use crate::engine_process::EngineSupervisor;
 use crate::storage::SuggestionSource;
 use crate::theme::{ChromePalette, container_badge_style};
-use crate::{BrowserWindow, TITLEBAR_HEIGHT, TOOLBAR_HEIGHT, agent_ui, autofill_ui, forge_ui, ml_ui, userscript_ui};
+use crate::{
+    BrowserWindow, TITLEBAR_HEIGHT, TOOLBAR_HEIGHT, agent_ui, autofill_ui, copilot_ui, forge_ui,
+    ml_ui, userscript_ui,
+};
 use browser_core::{
     ContainerId, ContainerProfile, ContextMenuActionKind, ContextMenuPayload, DownloadState,
     FingerprintLevel, PrivacyFilterEvent, SinkDecision, TabId, TabLifecycleState, TabRecord,
@@ -39,6 +42,7 @@ pub(crate) enum ActiveOverlay {
         x: f32,
     },
     OmniboxDropdown,
+    Copilot,
     ForgeOverlay,
     UserscriptOverlay,
     AutofillPopover,
@@ -54,9 +58,11 @@ enum PaletteCommandKind {
     ToggleMuteActiveTab,
     ToggleTheme,
     TogglePrivacyShield,
+    OpenCopilot,
     OpenForge,
     OpenUserscripts,
     ToggleDevTools,
+    OpenInExternalBrowser,
     OpenLocalFile,
     SaveSession,
     CycleGroupColor(browser_core::TabGroupId),
@@ -160,6 +166,7 @@ impl BrowserWindow {
     pub(crate) fn has_transient_popovers_open(&self) -> bool {
         self.active_overlay != ActiveOverlay::None
             || self.omnibox_dropdown.open
+            || self.copilot_ui.open
             || self.forge_ui.open
             || self.userscript_ui.open
             || self.autofill_popover.open
@@ -174,10 +181,12 @@ impl BrowserWindow {
         if !matches!(next, ActiveOverlay::AutofillPopover) {
             self.autofill_popover.close();
         }
+        self.copilot_ui.open = matches!(next, ActiveOverlay::Copilot);
         self.forge_ui.open = matches!(next, ActiveOverlay::ForgeOverlay);
         self.userscript_ui.open = matches!(next, ActiveOverlay::UserscriptOverlay);
 
         match &next {
+            ActiveOverlay::Copilot => self.copilot_ui.on_open(),
             ActiveOverlay::HistoryPanel => self.refresh_history_cache(),
             ActiveOverlay::PrivacyShield => self.ml_ui.refresh_cached_count(),
             ActiveOverlay::ForgeOverlay => {
@@ -254,6 +263,21 @@ impl BrowserWindow {
 
     pub(crate) fn set_tab_context_menu(&mut self, tab_id: TabId, x: f32) {
         self.set_active_overlay(ActiveOverlay::TabContextMenu { tab_id, x });
+    }
+
+    pub(crate) fn toggle_copilot_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !matches!(self.active_overlay, ActiveOverlay::Copilot);
+        self.set_active_overlay(if next {
+            ActiveOverlay::Copilot
+        } else {
+            ActiveOverlay::None
+        });
+        if next {
+            window.focus(&self.overlay_focus_handle, cx);
+        } else if let Some(host) = &self.viewport_host {
+            window.focus(&host.focus_handle(cx), cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn toggle_forge_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -341,6 +365,15 @@ impl BrowserWindow {
                 kind: PaletteCommandKind::TogglePrivacyShield,
             },
             PaletteCommand {
+                id: "palette-copilot".to_owned(),
+                label: if cfg!(target_os = "macos") {
+                    "Co-Pilot: Open Browser Co-Pilot (⌘⇧A)".to_owned()
+                } else {
+                    "Co-Pilot: Open Browser Co-Pilot (Ctrl+Shift+A)".to_owned()
+                },
+                kind: PaletteCommandKind::OpenCopilot,
+            },
+            PaletteCommand {
                 id: "palette-forge-plugin".to_owned(),
                 label: if self.forge_ui.safe_mode {
                     "Plugins: Open Plugin Forge (Safe Mode)".to_owned()
@@ -366,6 +399,15 @@ impl BrowserWindow {
                     "View: Toggle Developer Tools (Ctrl+Shift+I)".to_owned()
                 },
                 kind: PaletteCommandKind::ToggleDevTools,
+            },
+            PaletteCommand {
+                id: "palette-open-external".to_owned(),
+                label: if cfg!(target_os = "macos") {
+                    "Media: Open Active Tab in Safari (DRM Handoff)".to_owned()
+                } else {
+                    "Media: Open Active Tab in External Browser (DRM Handoff)".to_owned()
+                },
+                kind: PaletteCommandKind::OpenInExternalBrowser,
             },
             PaletteCommand {
                 id: "palette-open-html".to_owned(),
@@ -496,6 +538,9 @@ impl BrowserWindow {
                 window.focus(&self.overlay_focus_handle, cx);
                 cx.notify();
             }
+            PaletteCommandKind::OpenCopilot => {
+                self.toggle_copilot_panel(window, cx);
+            }
             PaletteCommandKind::OpenForge => {
                 self.toggle_forge_overlay(window, cx);
             }
@@ -505,6 +550,26 @@ impl BrowserWindow {
             PaletteCommandKind::ToggleDevTools => {
                 self.close_transient_popovers();
                 self.toggle_devtools(cx);
+            }
+            PaletteCommandKind::OpenInExternalBrowser => {
+                let info = browser_core::DrmDetectionInfo {
+                    tab_id: active_id,
+                    url: self.tabs.active_tab().nav.url.clone(),
+                    key_system: "manual".to_owned(),
+                    trigger: browser_core::DrmTrigger::DomainRule,
+                    recommended_target: browser_core::DrmHandoffTarget::default_for_current_os(),
+                };
+                match self.drm_launcher.launch(&info) {
+                    Ok(cmd) => {
+                        self.status_note =
+                            format!("Opened in {} {}", cmd.program, cmd.args.join(" "));
+                    }
+                    Err(e) => {
+                        self.status_note = format!("Could not open external browser: {e}");
+                    }
+                }
+                self.close_transient_popovers();
+                cx.notify();
             }
             PaletteCommandKind::OpenLocalFile => {
                 self.close_transient_popovers();
@@ -733,6 +798,144 @@ impl BrowserWindow {
                     cx,
                 ));
             }
+            ActiveOverlay::Copilot => {
+                let active_url = active_tab.nav.url.clone();
+                let active_origin = Url::parse(&active_url)
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization())
+                    .unwrap_or_else(|| "https://example.org".to_owned());
+                out.push(copilot_ui::render_copilot_panel(
+                    &self.copilot_ui,
+                    p,
+                    top_chrome_offset,
+                    win_w,
+                    win_h,
+                    copilot_ui::CopilotPanelHandlers {
+                        on_close: cx.listener(|this, _, window, cx| {
+                            this.close_transient_popovers();
+                            if let Some(host) = &this.viewport_host {
+                                window.focus(&host.focus_handle(cx), cx);
+                            }
+                            cx.notify();
+                        }),
+                        on_select_tab: {
+                            let handle = cx.entity().downgrade();
+                            move |tab: copilot_ui::CopilotModeTab, _window: &mut Window, cx: &mut App| {
+                                let _ = handle.update(cx, |this, cx| {
+                                    this.copilot_ui.active_tab = tab;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                        on_cycle_provider: cx.listener(|this, _, _, cx| {
+                            let next = this.copilot_ui.provider.next();
+                            this.copilot_ui.set_provider(next);
+                            cx.notify();
+                        }),
+                        on_stage_config: cx.listener(|this, _, _, cx| {
+                            this.copilot_ui.stage_sample_config_diff();
+                            cx.notify();
+                        }),
+                        on_apply_config: cx.listener(|this, _, _, cx| {
+                            let confirmed = this.copilot_ui.red_weakening_confirmed;
+                            match this.copilot_ui.apply_pending_config_diff(confirmed) {
+                                Ok(gen_id) => {
+                                    this.status_note =
+                                        format!("Co-Pilot applied config generation #{gen_id}");
+                                }
+                                Err(err) => this.copilot_ui.status_message = err,
+                            }
+                            cx.notify();
+                        }),
+                        on_undo_config: cx.listener(|this, _, _, cx| {
+                            match this.copilot_ui.undo_last_config_generation() {
+                                Ok(rev) => {
+                                    this.status_note =
+                                        format!("Co-Pilot undid config generation #{}", rev.generation);
+                                }
+                                Err(err) => this.copilot_ui.status_message = err,
+                            }
+                            cx.notify();
+                        }),
+                        on_capture_debug: cx.listener(move |this, _, _, cx| {
+                            let active_id = this.tabs.active_tab_id();
+                            let network = this
+                                .devtools_drawer
+                                .network_entries
+                                .iter()
+                                .filter(|e| e.tab_id == active_id)
+                                .rev()
+                                .take(24)
+                                .map(|e| plugin_forge::redactor::NetworkRecordInput {
+                                    method: e.method.clone(),
+                                    url: e.url.clone(),
+                                    status: e.status,
+                                    request_headers: Vec::new(),
+                                    response_headers: Vec::new(),
+                                    request_body: None,
+                                    response_body: None,
+                                })
+                                .collect();
+                            let console = this
+                                .devtools_drawer
+                                .console_entries
+                                .iter()
+                                .filter(|e| e.tab_id == active_id)
+                                .rev()
+                                .take(32)
+                                .map(|e| format!("[{}] {}", e.level, e.message))
+                                .collect();
+                            let input = plugin_forge::redactor::DebugContextInput {
+                                page_url: active_url.clone(),
+                                network,
+                                console,
+                                dom_text: Vec::new(),
+                                form_fields: Vec::new(),
+                            };
+                            this.copilot_ui.capture_debug_preview(&input);
+                            cx.notify();
+                        }),
+                        on_review_debug: cx.listener(|this, _, _, cx| {
+                            if let Err(err) = this.copilot_ui.mark_debug_preview_reviewed() {
+                                this.copilot_ui.status_message = err;
+                            }
+                            cx.notify();
+                        }),
+                        on_send_debug: cx.listener(|this, _, _, cx| {
+                            match this.copilot_ui.confirm_debug_send() {
+                                Ok(_) => {
+                                    this.status_note = this.copilot_ui.status_message.clone();
+                                }
+                                Err(err) => this.copilot_ui.status_message = err,
+                            }
+                            cx.notify();
+                        }),
+                        on_stage_forge: cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = this
+                                .copilot_ui
+                                .stage_sample_forge_for_origin(&active_origin)
+                            {
+                                this.copilot_ui.status_message = err;
+                            }
+                            cx.notify();
+                        }),
+                        on_approve_forge: cx.listener(|this, _, _, cx| {
+                            match this
+                                .copilot_ui
+                                .approve_staged_forge_at(std::time::Instant::now())
+                            {
+                                Ok(msg) => this.status_note = msg,
+                                Err(err) => this.copilot_ui.status_message = err,
+                            }
+                            cx.notify();
+                        }),
+                        on_reject_forge: cx.listener(|this, _, _, cx| {
+                            this.copilot_ui.reject_staged_forge();
+                            cx.notify();
+                        }),
+                    },
+                ));
+            }
             ActiveOverlay::ForgeOverlay => {
                 let active_origin = Url::parse(&active_tab.nav.url)
                     .ok()
@@ -774,6 +977,7 @@ impl BrowserWindow {
                         let next = !this.forge_ui.safe_mode;
                         this.forge_ui.set_safe_mode(next);
                         this.userscript_ui.set_safe_mode(next);
+                        this.copilot_ui.set_safe_mode(next);
                         this.sync_all_tabs_userscripts();
                         this.status_note = this.forge_ui.status_message.clone();
                         cx.notify();
@@ -827,6 +1031,7 @@ impl BrowserWindow {
                         let next = !this.userscript_ui.safe_mode;
                         this.userscript_ui.set_safe_mode(next);
                         this.forge_ui.set_safe_mode(next);
+                        this.copilot_ui.set_safe_mode(next);
                         this.sync_all_tabs_userscripts();
                         this.status_note = this.userscript_ui.status_message.clone();
                         cx.notify();
@@ -1213,6 +1418,7 @@ impl BrowserWindow {
             .p(px(14.0))
             .rounded(px(12.0))
             .bg(p.overlay_bg)
+            .text_color(p.text_primary)
             .border_1()
             .border_color(p.accent)
             .shadow_lg()
@@ -1265,20 +1471,22 @@ impl BrowserWindow {
             .id("omnibox-dropdown")
             .occlude()
             .absolute()
-            .top(px(TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + 2.0))
+            .top(px(TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + 4.0))
             .left(px(dd_left))
             .w(px(dd_w))
             .max_h(px(max_popover_h))
             .overflow_y_scroll()
-            .p(px(6.0))
-            .rounded(px(10.0))
+            .p(px(8.0))
+            .rounded(px(12.0))
             .bg(p.overlay_bg)
-            .border_1()
-            .border_color(p.accent)
+            .text_color(p.text_primary)
+            .border_2()
+            .border_color(p.border)
             .shadow_lg()
             .flex()
             .flex_col()
-            .gap(px(3.0));
+            .gap(px(4.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         for (idx, item) in self.omnibox_dropdown.suggestions.iter().enumerate() {
             let is_sel = selected_idx == Some(idx);
@@ -1292,27 +1500,39 @@ impl BrowserWindow {
                 SuggestionSource::Bookmark => p.success,
                 SuggestionSource::History => p.text_muted,
             };
-            let item_clone = item.clone();
+            let title_display = if item.title.trim().is_empty() {
+                item.url.clone()
+            } else {
+                item.title.clone()
+            };
             dropdown = dropdown.child(
                 div()
                     .id(("omnibox-item", idx))
                     .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(if is_sel { p.accent_soft } else { p.toolbar_bg })
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if is_sel { p.accent_soft } else { p.surface_bg })
                     .hover(|s| s.bg(p.pill_hover_bg))
                     .border_1()
                     .border_color(if is_sel { p.accent } else { p.border })
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .text_xs()
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            this.activate_omnibox_suggestion(item_clone.clone(), window, cx);
+                            cx.stop_propagation();
+                            if let Some(chosen) = this.omnibox_dropdown.activate_index(idx) {
+                                this.activate_omnibox_suggestion(chosen, window, cx);
+                            } else {
+                                this.dismiss_omnibox_dropdown(cx);
+                            }
+                            if let Some(host) = &this.viewport_host {
+                                window.focus(&host.focus_handle(cx), cx);
+                            }
                         }),
                     )
                     .child(
@@ -1321,13 +1541,14 @@ impl BrowserWindow {
                             .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .gap(px(1.0))
+                            .gap(px(2.0))
                             .child(
                                 div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .child(item.title.clone()),
+                                    .child(title_display),
                             )
                             .child(
                                 div()
@@ -1340,11 +1561,14 @@ impl BrowserWindow {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
                             .bg(badge_bg)
+                            .border_1()
+                            .border_color(p.border)
                             .text_color(badge_color)
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .whitespace_nowrap()
                             .child(item.source.badge_label()),
                     ),
@@ -1376,6 +1600,7 @@ impl BrowserWindow {
             .p(px(12.0))
             .rounded(px(12.0))
             .bg(p.overlay_bg)
+            .text_color(p.text_primary)
             .border_1()
             .border_color(p.accent)
             .shadow_lg()
@@ -1589,6 +1814,7 @@ impl BrowserWindow {
             .p(px(12.0))
             .rounded(px(12.0))
             .bg(p.overlay_bg)
+            .text_color(p.text_primary)
             .border_1()
             .border_color(p.accent)
             .shadow_lg()
@@ -1709,6 +1935,7 @@ impl BrowserWindow {
             .p(px(10.0))
             .rounded(px(10.0))
             .bg(p.overlay_bg)
+            .text_color(p.text_primary)
             .border_1()
             .border_color(p.accent)
             .shadow_lg()
@@ -1782,6 +2009,7 @@ impl BrowserWindow {
             .p(px(6.0))
             .rounded(px(9.0))
             .bg(p.overlay_bg)
+            .text_color(p.text_primary)
             .border_1()
             .border_color(p.accent)
             .shadow_lg()
@@ -1938,6 +2166,7 @@ impl BrowserWindow {
             .p(px(6.0))
             .rounded(px(9.0))
             .bg(p.overlay_bg)
+            .text_color(p.text_primary)
             .border_1()
             .border_color(p.accent)
             .shadow_lg()

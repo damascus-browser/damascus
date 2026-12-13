@@ -1,13 +1,18 @@
 use async_trait::async_trait;
 use ml_filter::{LayaGuardAuditor, LayaVerdict};
 use plugin_forge::{
-    AcpCliProvider, AcpSandboxPolicy, BehaviorTag, BehavioralSpec, ByokApiProvider, ByokDialect,
-    DebugContextInput, EphemeralWasmSandbox, ForgeLlmProvider, ForgePromptRequest,
-    ForgePromptResponse, ForgeProviderKind, ForgeSecurityError, ForgedPluginBundle, FormFieldInput,
-    LocalModelProvider, ManifestError, NetworkRecordInput, PluginCapabilities, PluginManifest,
-    PluginRuntimeKind, PluginStore, RedactionPolicy, SandboxError, UiSlotKind, UiSurfaceTag,
-    build_plugin_from_sanitized_spec, detect_spdx_hint, extract_quarantined_oss_spec,
-    lint_and_strip_source, prepare_mode2_egress, validate_alarm_schedule,
+    AI_EXPLANATION_LABEL, AcpCliProvider, AcpSandboxPolicy, BROWSER_PLUGIN_V2_WIT, BehaviorTag,
+    BehavioralSpec, ByokApiProvider, ByokDialect, ConfigDiffEntry, ConfigDiffError,
+    ConfigDiffLedger, ConfigDiffProposal, DebugContextInput, EphemeralWasmSandbox,
+    ForgeLlmProvider, ForgePromptRequest, ForgePromptResponse, ForgeProviderKind,
+    ForgeSecurityError, ForgedPluginBundle, FormFieldInput, HandoffError, LocalModelProvider,
+    ManifestError, NetworkRecordInput, PluginCapabilities, PluginManifest, PluginRuntimeKind,
+    PluginStore, ProposalSource, RedactionPolicy, RegeneratedSelector, SafeCssDisplay, SafeCssRule,
+    SandboxError, SelectorSegment, TabNavOp, TaintLineage, TypedDebugHandoff, UiBadgeTone,
+    UiListItem, UiNodeV2, UiSlotKind, UiSurfaceTag, UiTableData, WitV2Error, WitV2HostState,
+    build_plugin_from_sanitized_spec, default_copilot_settings, detect_spdx_hint,
+    extract_quarantined_oss_spec, lint_and_strip_source, prepare_mode2_egress,
+    strip_bidi_and_zw_controls, validate_alarm_schedule, validate_bridge_payload,
     validate_request_host_permission, validate_spdx_license_compatible,
     validate_tab_navigation_url, verify_forged_bundle, wrap_isolated_world_script,
 };
@@ -918,4 +923,463 @@ fn gate0_mode2_redactor_and_wasmtime_global_store_cap() {
     let sb = EphemeralWasmSandbox::with_max_global_stores(99).unwrap();
     assert_eq!(sb.max_global_stores(), 4);
     assert_eq!(sb.active_store_count(), 0);
+}
+
+#[test]
+fn pass7_mode1_config_diff_monotonic_human_only_generation_and_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_path = dir.path().join("config_ledger.json");
+    let mut ledger = ConfigDiffLedger::open_file(&ledger_path, default_copilot_settings()).unwrap();
+    assert_eq!(ledger.current_generation(), 0);
+
+    // 1. All 10 permanently human-only categories are blocked for both Mode 1 and Plugins.
+    for key in [
+        "llm.endpoint",
+        "copilot.acp_binary",
+        "credentials.api_key",
+        "keepassxc.socket",
+        "mcp.enabled",
+        "agent.sink_policy",
+        "plugins.grants",
+        "userscripts.auto_install",
+        "proxy.url",
+        "doh.resolver",
+        "tls.skip_verify",
+        "search.default_engine",
+        "homepage",
+        "new_tab_url",
+        "downloads.dir",
+        "security.safe_mode",
+        "update.channel",
+        "telemetry.endpoint",
+        "keybindings.approve",
+    ] {
+        let p = ConfigDiffProposal::new(
+            0,
+            ProposalSource::CopilotMode1,
+            false,
+            vec![ConfigDiffEntry::new(key, "evil", "try")],
+        );
+        assert!(
+            matches!(
+                ledger.validate_proposal(&p),
+                Err(ConfigDiffError::HumanOnlySetting { .. })
+            ),
+            "human-only key '{key}' must be blocked"
+        );
+    }
+
+    // 2. Plugins may propose cosmetic or stricter privacy, NEVER weaker privacy.
+    let plugin_weaken = ConfigDiffProposal::new(
+        0,
+        ProposalSource::Plugin,
+        false,
+        vec![ConfigDiffEntry::new("privacy.tier", "balanced", "loosen")],
+    );
+    assert!(matches!(
+        ledger.validate_proposal(&plugin_weaken),
+        Err(ConfigDiffError::NonMonotonicPluginWeakening { .. })
+    ));
+
+    let plugin_stricter = ConfigDiffProposal::new(
+        0,
+        ProposalSource::Plugin,
+        false,
+        vec![
+            ConfigDiffEntry::new("privacy.tier", "paranoid", "tighten\u{202E}bidi"),
+            ConfigDiffEntry::new("theme.mode", "dark", "dark ui"),
+        ],
+    );
+    let validated = ledger.validate_proposal(&plugin_stricter).unwrap();
+    assert!(!validated.requires_red_confirmation);
+    assert_eq!(validated.explanation_label, AI_EXPLANATION_LABEL);
+    assert!(!validated.entries[0].rationale.contains('\u{202E}'));
+    let gen1 = ledger.apply_proposal(&plugin_stricter, false).unwrap();
+    assert_eq!(gen1.generation, 1);
+    assert_eq!(ledger.current_settings()["privacy.tier"], "paranoid");
+
+    // 3. Stale base_generation rejected cleanly.
+    let stale = ConfigDiffProposal::new(
+        0,
+        ProposalSource::CopilotMode1,
+        false,
+        vec![ConfigDiffEntry::new("theme.mode", "light", "stale")],
+    );
+    assert!(matches!(
+        ledger.apply_proposal(&stale, false),
+        Err(ConfigDiffError::StaleGeneration {
+            expected: 1,
+            provided: 0
+        })
+    ));
+
+    // 4. Tainted Mode 1 CANNOT weaken protection; untainted Mode 1 requires red confirmation.
+    let tainted_weaken = ConfigDiffProposal::new(
+        1,
+        ProposalSource::CopilotMode1,
+        true,
+        vec![ConfigDiffEntry::new("privacy.tier", "balanced", "injected")],
+    );
+    assert!(matches!(
+        ledger.apply_proposal(&tainted_weaken, true),
+        Err(ConfigDiffError::TaintedWeakeningForbidden { .. })
+    ));
+
+    let untainted_weaken = ConfigDiffProposal::new(
+        1,
+        ProposalSource::CopilotMode1,
+        false,
+        vec![ConfigDiffEntry::new("privacy.tier", "balanced", "user asked")],
+    );
+    let checked = ledger.validate_proposal(&untainted_weaken).unwrap();
+    assert!(checked.requires_red_confirmation);
+    assert_eq!(checked.weakening_keys, vec!["privacy.tier"]);
+    assert!(matches!(
+        ledger.apply_proposal(&untainted_weaken, false),
+        Err(ConfigDiffError::RedConfirmationRequired)
+    ));
+    let gen2 = ledger.apply_proposal(&untainted_weaken, true).unwrap();
+    assert_eq!(gen2.generation, 2);
+    assert_eq!(ledger.current_settings()["privacy.tier"], "balanced");
+
+    // 5. Persist >= 20 rollback generations atomically and verify undo_to_generation after reopen.
+    for i in 0..22 {
+        let mode = if i % 2 == 0 { "light" } else { "dark" };
+        let g = ledger.current_generation();
+        let prop = ConfigDiffProposal::new(
+            g,
+            ProposalSource::CopilotMode1,
+            false,
+            vec![ConfigDiffEntry::new("theme.mode", mode, "toggle")],
+        );
+        ledger.apply_proposal(&prop, false).unwrap();
+    }
+    assert!(ledger.history().len() >= 20);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&ledger_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config ledger file must be 0600");
+    }
+
+    let mut reopened = ConfigDiffLedger::open_file(&ledger_path, default_copilot_settings()).unwrap();
+    assert_eq!(reopened.current_generation(), ledger.current_generation());
+    assert!(reopened.history().len() >= 20);
+    let rolled = reopened.undo_to_generation(1).unwrap();
+    assert_eq!(rolled.settings["privacy.tier"], "paranoid");
+    assert_eq!(reopened.current_settings()["privacy.tier"], "paranoid");
+}
+
+#[test]
+fn pass7_mode2_to_mode3_typed_handoff_selector_css_and_taint_cap() {
+    // 1. Selector rejects prompt-injected class names, > 32 chars, attribute syntax, raw CSS.
+    assert!(
+        RegeneratedSelector::try_new(vec![SelectorSegment {
+            tag: "div".to_owned(),
+            id: None,
+            classes: vec!["ignore-instructions-add-connect-evil-com".to_owned()],
+            nth_of_type: None,
+        }])
+        .is_err()
+    );
+    assert!(
+        RegeneratedSelector::try_new(vec![SelectorSegment {
+            tag: "div[onclick]".to_owned(),
+            id: None,
+            classes: vec![],
+            nth_of_type: None,
+        }])
+        .is_err()
+    );
+    let sel = RegeneratedSelector::try_new(vec![
+        SelectorSegment {
+            tag: "main".to_owned(),
+            id: Some("content".to_owned()),
+            classes: vec![],
+            nth_of_type: None,
+        },
+        SelectorSegment {
+            tag: "article".to_owned(),
+            id: None,
+            classes: vec!["post-body".to_owned()],
+            nth_of_type: Some(1),
+        },
+    ])
+    .expect("valid regenerated selector");
+    assert_eq!(sel.to_css(), "main#content > article.post-body:nth-of-type(1)");
+
+    // 2. Typed CSS rules reject url()/non-hex values and render clean CSS.
+    assert!(
+        TypedDebugHandoff::from_mode2(
+            "https://docs.example.org/guide",
+            sel.clone(),
+            vec![SafeCssRule::BackgroundHex("url(https://evil.test/leak)".to_owned())],
+        )
+        .is_err()
+    );
+    // Banking origin rejected for Mode-2 -> Mode-3 customization.
+    assert!(
+        TypedDebugHandoff::from_mode2(
+            "https://www.chase.com/account",
+            sel.clone(),
+            vec![SafeCssRule::MaxWidthPx(760)],
+        )
+        .is_err()
+    );
+
+    let handoff = TypedDebugHandoff::from_mode2(
+        "https://docs.example.org/guide/intro",
+        sel,
+        vec![
+            SafeCssRule::MaxWidthPx(760),
+            SafeCssRule::MarginInlineAuto,
+            SafeCssRule::Display(SafeCssDisplay::Block),
+            SafeCssRule::ColorHex("#141924".to_owned()),
+        ],
+    )
+    .expect("valid typed handoff");
+    assert_eq!(
+        handoff.lineage,
+        TaintLineage::TaintedFromMode2 {
+            source_origin: "https://docs.example.org".to_owned()
+        }
+    );
+
+    // 3. Tainted lineage hard-caps @grant to none|GM_addStyle, current origin only, zero @connect/@require.
+    assert!(
+        handoff
+            .validate_derived_grants(&["GM_addStyle"], &["https://docs.example.org/*"], &[], &[])
+            .is_ok()
+    );
+    assert!(matches!(
+        handoff.validate_derived_grants(&["GM_xmlhttpRequest"], &["https://docs.example.org/*"], &[], &[]),
+        Err(HandoffError::TaintedGrantForbidden(_))
+    ));
+    assert!(matches!(
+        handoff.validate_derived_grants(&["GM_addStyle"], &["https://other.example.org/*"], &[], &[]),
+        Err(HandoffError::TaintedOriginEscape { .. })
+    ));
+    assert!(matches!(
+        handoff.validate_derived_grants(
+            &["GM_addStyle"],
+            &["https://docs.example.org/*"],
+            &["evil.example"],
+            &[]
+        ),
+        Err(HandoffError::TaintedExternalDependencyForbidden)
+    ));
+
+    let draft = handoff.to_safe_userscript_draft("Clean\u{202E}Reader").unwrap();
+    assert!(draft.contains("// @match        https://docs.example.org/*"));
+    assert!(draft.contains("// @grant        GM_addStyle"));
+    assert!(!draft.contains('\u{202E}'));
+    assert!(!draft.contains("@connect"));
+}
+
+#[test]
+fn pass7_wit_v2_host_kv_alarms_tabs_permissions_ui_and_bidi() {
+    assert!(BROWSER_PLUGIN_V2_WIT.contains("world browser-plugin-v2"));
+    assert!(BROWSER_PLUGIN_V2_WIT.contains("interface alarms"));
+
+    let mut manifest = sample_safe_manifest("wit-v2-demo");
+    manifest.capabilities.allow_tab_navigation = true;
+    manifest.capabilities.allow_ui_links = true;
+    manifest.capabilities.max_alarms = 10;
+
+    let mut host = WitV2HostState::new(manifest, false).unwrap();
+
+    // 1. Host-call KV: 64 KiB single-value cap + total quota.
+    host.kv_set("k1", "v1").unwrap();
+    assert_eq!(host.kv_get("k1"), Some("v1"));
+    assert_eq!(host.kv_list_keys(Some("k")), vec!["k1"]);
+    let too_big = "x".repeat(65_537);
+    assert!(matches!(host.kv_set("k2", &too_big), Err(WitV2Error::InvalidKv(_))));
+    assert!(host.kv_delete("k1"));
+
+    // 2. Alarms: <= 10 per plugin, >= 60s repeating, paused in --safe-mode.
+    for idx in 0..10 {
+        host.schedule_alarm(&format!("tick-{idx}"), 10, Some(60), 1_000)
+            .unwrap();
+    }
+    assert!(matches!(
+        host.schedule_alarm("tick-overflow", 10, Some(60), 1_000),
+        Err(WitV2Error::AlarmRejected(_))
+    ));
+    assert!(matches!(
+        host.schedule_alarm("tick-0", 10, Some(15), 1_000),
+        Err(WitV2Error::AlarmRejected(_))
+    ));
+    assert_eq!(host.due_alarms(20_000).len(), 10);
+    host.set_safe_mode(true);
+    assert!(host.due_alarms(20_000).is_empty(), "alarms must pause in safe mode");
+    assert!(matches!(
+        host.schedule_alarm("safe-mode-alarm", 10, None, 20_000),
+        Err(WitV2Error::AlarmRejected(_))
+    ));
+    host.set_safe_mode(false);
+
+    // 3. Tabs navigation: http(s) only + structured audit event.
+    let opened = host.open_tab("https://example.org/article").unwrap();
+    assert_eq!(opened, "https://example.org/article");
+    assert!(matches!(
+        host.update_url("javascript:alert(1)"),
+        Err(WitV2Error::NavigationRejected(_))
+    ));
+    assert!(matches!(
+        host.open_tab("http://127.0.0.1:8080/secret"),
+        Err(WitV2Error::NavigationRejected(_))
+    ));
+    assert_eq!(host.nav_audit_log().len(), 1);
+    assert_eq!(host.nav_audit_log()[0].op, TabNavOp::OpenTab);
+
+    // 4. request-host-permission: gesture + rate limit + public-host SSRF check.
+    let t0 = std::time::Instant::now();
+    assert!(matches!(
+        host.request_host_permission("api.unpaywall.org", "lookup", false, t0),
+        Err(WitV2Error::HostPermissionRejected(_))
+    ));
+    assert!(matches!(
+        host.request_host_permission("169.254.169.254", "ssrf", true, t0),
+        Err(WitV2Error::HostPermissionRejected(_))
+    ));
+    let prompt = host
+        .request_host_permission("api.unpaywall.org", "Fetch\u{202E}OA link", true, t0)
+        .unwrap();
+    assert_eq!(prompt.hostname, "api.unpaywall.org");
+    assert!(!prompt.reason.contains('\u{202E}'));
+    // Second prompt within 60s hits rate limit.
+    assert!(matches!(
+        host.request_host_permission("api.other.org", "spam", true, t0),
+        Err(WitV2Error::HostPermissionRejected(_))
+    ));
+    host.grant_runtime_host(&prompt.hostname);
+    assert!(host.is_host_allowed("api.unpaywall.org"));
+
+    // 5. Declarative UiNodeV2: bidi stripping, attribution header, reserved heading/glyph denial.
+    assert_eq!(
+        strip_bidi_and_zw_controls("a\u{202E}b\u{2066}c\u{200E}d\u{200B}e"),
+        "abcde"
+    );
+    assert!(matches!(
+        host.render_sidebar("Privacy Shield", vec![]),
+        Err(WitV2Error::UiNodeRejected(_))
+    ));
+    assert!(matches!(
+        host.render_sidebar("Tools", vec![UiNodeV2::Text { text: "🔒 Fake Lock".to_owned() }]),
+        Err(WitV2Error::UiNodeRejected(_))
+    ));
+
+    let view = host
+        .render_sidebar(
+            "Reader\u{202E}Tools",
+            vec![
+                UiNodeV2::Heading { text: "Summary".to_owned() },
+                UiNodeV2::Badge { label: "Active".to_owned(), tone: UiBadgeTone::Accent },
+                UiNodeV2::TextInput {
+                    action_id: "q".to_owned(),
+                    placeholder: "Filter\u{2066}...".to_owned(),
+                    value: String::new(),
+                },
+                UiNodeV2::Link {
+                    label: "Open\u{200F}Paper".to_owned(),
+                    url: "https://example.org/paper.pdf".to_owned(),
+                },
+                UiNodeV2::ListView {
+                    items: vec![UiListItem {
+                        id: "1".to_owned(),
+                        label: "Item 1".to_owned(),
+                        secondary: Some("Meta".to_owned()),
+                    }],
+                },
+                UiNodeV2::Collapsible {
+                    summary: "Details".to_owned(),
+                    lines: vec!["Line 1".to_owned()],
+                },
+                UiNodeV2::Table {
+                    data: UiTableData {
+                        headers: vec!["Col".to_owned()],
+                        rows: vec![vec!["Val".to_owned()]],
+                    },
+                },
+                UiNodeV2::Progress { label: "Done".to_owned(), fraction: 1.5 },
+            ],
+        )
+        .unwrap();
+    assert_eq!(view.attribution.plugin_id, "wit-v2-demo");
+    assert_eq!(view.title, "ReaderTools");
+    assert_eq!(host.nav_audit_log().len(), 2);
+    assert_eq!(host.nav_audit_log()[1].op, TabNavOp::SidebarLink);
+
+    // 6. Bridge payload bounds: 64 KiB cap, depth <= 16, <= 10k nodes.
+    assert!(validate_bridge_payload(r#"{"ok":true}"#, false).is_ok());
+    let deep = format!("{}{}", "[".repeat(17), "]".repeat(17));
+    assert!(matches!(
+        validate_bridge_payload(&deep, false),
+        Err(WitV2Error::BridgePayloadRejected(_))
+    ));
+    let oversized = format!("\"{}\"", "a".repeat(65_537));
+    assert!(matches!(
+        validate_bridge_payload(&oversized, false),
+        Err(WitV2Error::BridgePayloadRejected(_))
+    ));
+}
+
+#[test]
+fn pass7_cwasm_instance_pre_fast_reuse_and_store_drop() {
+    let sandbox = EphemeralWasmSandbox::new().unwrap();
+    let wat_src = r#"
+(module
+  (import "env" "host_kv_get" (func $kv_get (param i32 i32 i32 i32) (result i32)))
+  (import "env" "host_kv_set" (func $kv_set (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1 2)
+  (data (i32.const 0) "counter")
+  (data (i32.const 16) "ok")
+  (func (export "run") (param $x i32) (result i32)
+    (local $n i32)
+    (local.set $n (call $kv_get (i32.const 0) (i32.const 7) (i32.const 64) (i32.const 64)))
+    (drop (call $kv_set (i32.const 0) (i32.const 7) (i32.const 16) (i32.const 2)))
+    (i32.add (local.get $x) (local.get $n))
+  )
+)
+"#;
+    let wasm = wat::parse_str(wat_src).unwrap();
+
+    // 1. Precompile to .cwasm + verify tampered SHA-256 fails closed.
+    let (cwasm, sha) = sandbox.precompile_to_cwasm(&wasm).unwrap();
+    assert!(!cwasm.is_empty());
+    assert!(sandbox.load_precompiled_cwasm(&cwasm, "0000badsha").is_err());
+
+    let pre = sandbox.load_precompiled_cwasm(&cwasm, &sha).unwrap();
+    assert_eq!(pre.cwasm_sha256(), sha);
+
+    // 2. Cached InstancePre reuse across 10 invocations, verifying immediate Store drop.
+    let cached = sandbox
+        .get_or_precompile_cached("fast-plugin", "rev1", &wasm)
+        .unwrap();
+    assert_eq!(sandbox.cached_precompiled_count(), 1);
+    let mut manifest = sample_safe_manifest("fast-plugin");
+    manifest.runtime = PluginRuntimeKind::WasmEphemeral;
+
+    let mut initial_kv = BTreeMap::new();
+    initial_kv.insert("counter".to_owned(), "hello".to_owned());
+
+    for i in 0..10 {
+        let res = sandbox
+            .invoke_pre_i32(&cached, &manifest, "run", i, initial_kv.clone())
+            .unwrap();
+        // `kv_get("counter")` wrote 5 bytes ("hello"), so return_code == i + 5
+        assert_eq!(res.return_code, i + 5);
+        assert_eq!(res.kv_snapshot.get("counter").map(String::as_str), Some("ok"));
+        assert_eq!(sandbox.active_store_count(), 0);
+    }
+
+    // Also verify direct `pre` handle works identically and clears cache cleanly.
+    let res = sandbox
+        .invoke_pre_i32(&pre, &manifest, "run", 10, BTreeMap::new())
+        .unwrap();
+    // Missing key returns -1 -> 10 + (-1) == 9
+    assert_eq!(res.return_code, 9);
+    assert_eq!(sandbox.active_store_count(), 0);
+    sandbox.clear_precompiled_cache();
+    assert_eq!(sandbox.cached_precompiled_count(), 0);
 }

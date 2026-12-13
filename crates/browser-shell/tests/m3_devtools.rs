@@ -405,8 +405,30 @@ fn devtools_contracts_and_mcp_tool_catalog_invariants() {
     assert_eq!(cmp_tools.len(), 3, "Compact MCP must expose 3 meta-tools");
 }
 
+fn gui_display_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_wlr_headless = std::env::var("WLR_BACKENDS")
+            .ok()
+            .is_some_and(|v| v.contains("headless"));
+        has_wayland || has_x11 || has_wlr_headless
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[test]
 fn live_bus_ctl_mcp_bidi_rdp_and_ephemeral_agent_tabs_e2e() {
+    if !gui_display_available() {
+        eprintln!(
+            "SKIP(headless-linux): no WAYLAND_DISPLAY/DISPLAY/WLR_BACKENDS=headless for live GPUI Bus/BiDi E2E"
+        );
+        return;
+    }
     let tmp = TempDirGuard::new("rb-m3-devtools");
     let home_dir = tmp.path().join("home");
     let profile_dir = tmp.path().join("profile");
@@ -836,6 +858,12 @@ fn ensure_engine_host_bin() {
 
 #[test]
 fn browser_shell_mcp_stdio_stdout_is_pure_json_rpc() {
+    if !gui_display_available() {
+        eprintln!(
+            "SKIP(headless-linux): no WAYLAND_DISPLAY/DISPLAY/WLR_BACKENDS=headless for GPUI --mcp-stdio E2E"
+        );
+        return;
+    }
     let tmp = TempDirGuard::new("rb-mcp-stdio");
     let home_dir = tmp.path().join("home");
     let profile_dir = tmp.path().join("profile");
@@ -919,6 +947,12 @@ fn browser_shell_mcp_stdio_stdout_is_pure_json_rpc() {
 
 #[test]
 fn live_bus_screenshot_with_and_without_set_of_mark_does_not_crash() {
+    if !gui_display_available() {
+        eprintln!(
+            "SKIP(headless-linux): no WAYLAND_DISPLAY/DISPLAY/WLR_BACKENDS=headless for live GPUI screenshot E2E"
+        );
+        return;
+    }
     let tmp = TempDirGuard::new("rb-m3-shot");
     let home_dir = tmp.path().join("home");
     let profile_dir = tmp.path().join("profile");

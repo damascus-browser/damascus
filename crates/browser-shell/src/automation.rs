@@ -7,6 +7,7 @@ use privacy_broker::PrivacyTier;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 /// Parsed CLI options for `browser-shell`.

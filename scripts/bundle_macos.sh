@@ -8,7 +8,7 @@
 #     Helpers/servo-host
 #     Helpers/engine-host
 #     Frameworks/          (optional: non-system dylibs when --bundle-dylibs is passed)
-#     PlugIns/gstreamer-1.0/ (optional: GStreamer plugins when --bundle-dylibs is passed)
+#     Frameworks/gstreamer/ (optional: GStreamer plugins when --bundle-dylibs is passed; dot-free for codesign)
 #
 # Signing order is strictly inside-out with Hardened Runtime (`--options runtime --timestamp`):
 #   1. Bundled dylibs/plugins (if any)
@@ -173,7 +173,7 @@ CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 HELPERS_DIR="${CONTENTS_DIR}/Helpers"
 FRAMEWORKS_DIR="${CONTENTS_DIR}/Frameworks"
-GST_PLUGINS_DIR="${CONTENTS_DIR}/PlugIns/gstreamer-1.0"
+GST_PLUGINS_DIR="${CONTENTS_DIR}/Frameworks/gstreamer"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[dry-run] Plists validated cleanly with plutil -lint:"
@@ -303,12 +303,30 @@ if [[ "${BUNDLE_DYLIBS}" -eq 1 ]]; then
     strip_external_rpaths_and_set_bundle_rpath "${HELPERS_DIR}/engine-host" "@executable_path/../Frameworks"
     strip_external_rpaths_and_set_bundle_rpath "${HELPERS_DIR}/servo-host" "@executable_path/../Frameworks"
 
-    if [[ -n "${GST_PLUGIN_SYSTEM_PATH_1_0:-}" ]]; then
-        echo "==> Bundling GStreamer plugins from GST_PLUGIN_SYSTEM_PATH_1_0..."
+    GST_SOURCES="${GST_PLUGIN_SYSTEM_PATH_1_0:-}"
+    if [[ -z "${GST_SOURCES}" ]] && command -v nix >/dev/null 2>&1 && [[ -f "${REPO_ROOT}/flake.nix" ]]; then
+        GST_SOURCES="$(nix develop "${REPO_ROOT}" --command printenv GST_PLUGIN_SYSTEM_PATH_1_0 2>/dev/null || true)"
+    fi
+    if [[ -z "${GST_SOURCES}" ]] && command -v pkg-config >/dev/null 2>&1; then
+        GST_SOURCES="$(pkg-config --variable=pluginsdir gstreamer-1.0 2>/dev/null || true)"
+    fi
+    if [[ -z "${GST_SOURCES}" ]]; then
+        for fallback in /opt/homebrew/lib/gstreamer-1.0 /usr/local/lib/gstreamer-1.0; do
+            [[ -d "${fallback}" ]] && GST_SOURCES="${fallback}" && break
+        done
+    fi
+
+    if [[ -n "${GST_SOURCES}" ]]; then
+        echo "==> Bundling GStreamer plugins into Contents/Frameworks/gstreamer/..."
         mkdir -p "${GST_PLUGINS_DIR}"
-        IFS=':' read -r -a gst_dirs <<< "${GST_PLUGIN_SYSTEM_PATH_1_0}"
+        SCANNER_SRC="${GST_PLUGIN_SCANNER_1_0:-}"
+        IFS=':' read -r -a gst_dirs <<< "${GST_SOURCES}"
         for gdir in "${gst_dirs[@]}"; do
             [[ -d "${gdir}" ]] || continue
+            if [[ -z "${SCANNER_SRC}" ]]; then
+                cand_scanner="$(cd "${gdir}/../.." 2>/dev/null && pwd)/libexec/gstreamer-1.0/gst-plugin-scanner"
+                [[ -x "${cand_scanner}" ]] && SCANNER_SRC="${cand_scanner}"
+            fi
             for plugin in "${gdir}"/*.dylib "${gdir}"/*.so; do
                 [[ -f "${plugin}" ]] || continue
                 pbase="$(basename "${plugin}")"
@@ -316,10 +334,36 @@ if [[ "${BUNDLE_DYLIBS}" -eq 1 ]]; then
                 if [[ ! -f "${pdest}" ]]; then
                     cp -L "${plugin}" "${pdest}"
                     chmod 755 "${pdest}"
-                    bundle_binary_dylibs "${pdest}" "@loader_path/../../Frameworks"
+                    bundle_binary_dylibs "${pdest}" "@loader_path/.."
+                    strip_external_rpaths_and_set_bundle_rpath "${pdest}" "@loader_path/.."
                 fi
             done
         done
+        if [[ -z "${SCANNER_SRC}" ]]; then
+            for cand in /opt/homebrew/libexec/gstreamer-1.0/gst-plugin-scanner /usr/local/libexec/gstreamer-1.0/gst-plugin-scanner; do
+                [[ -x "${cand}" ]] && SCANNER_SRC="${cand}" && break
+            done
+        fi
+        if [[ -n "${SCANNER_SRC}" && -x "${SCANNER_SRC}" ]]; then
+            echo "==> Bundling gst-plugin-scanner into Contents/Helpers/..."
+            cp -L "${SCANNER_SRC}" "${HELPERS_DIR}/gst-plugin-scanner"
+            chmod 755 "${HELPERS_DIR}/gst-plugin-scanner"
+            bundle_binary_dylibs "${HELPERS_DIR}/gst-plugin-scanner" "@executable_path/../Frameworks"
+            strip_external_rpaths_and_set_bundle_rpath "${HELPERS_DIR}/gst-plugin-scanner" "@executable_path/../Frameworks"
+        fi
+        bundled_count="$(find "${GST_PLUGINS_DIR}" -maxdepth 1 -type f \( -name '*.dylib' -o -name '*.so' \) | wc -l | tr -d ' ')"
+        echo "  [gstreamer] bundled ${bundled_count} plugins into Contents/Frameworks/gstreamer/"
+        missing_codecs=()
+        for key in coreelements playback isomp4 matroska vpx opus videoconvertscale audioconvert audioresample app typefindfunctions autodetect; do
+            if ! find "${GST_PLUGINS_DIR}" -maxdepth 1 -name "libgst${key}.*" -print -quit | grep -q .; then
+                missing_codecs+=("${key}")
+            fi
+        done
+        if [[ "${#missing_codecs[@]}" -gt 0 ]]; then
+            echo "  [gstreamer] note: optional/missing core plugins: ${missing_codecs[*]}" >&2
+        fi
+    else
+        echo "warning: no GStreamer plugin directories found; audio/video codecs will not be bundled." >&2
     fi
 else
     echo "==> Checking external non-system dylib dependencies (pass --bundle-dylibs to relocate):"
@@ -361,19 +405,17 @@ if [[ "${SIGN_MODE}" != "none" ]]; then
         echo "==> Signing with ad-hoc identity (-)"
     fi
 
-    # 6a. Sign bundled dylibs and GStreamer plugins first.
+    # 6a. Sign bundled dylibs and GStreamer plugins first (Contents/Frameworks/** covers gstreamer/).
     if [[ -d "${FRAMEWORKS_DIR}" ]]; then
         while IFS= read -r -d '' dylib; do
             sign_item "${RESOLVED_ID}" "" "${dylib}"
         done < <(find "${FRAMEWORKS_DIR}" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
     fi
-    if [[ -d "${GST_PLUGINS_DIR}" ]]; then
-        while IFS= read -r -d '' plugin; do
-            sign_item "${RESOLVED_ID}" "" "${plugin}"
-        done < <(find "${GST_PLUGINS_DIR}" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
-    fi
 
     # 6b. Sign inner helpers with role-scoped entitlements.
+    if [[ -x "${HELPERS_DIR}/gst-plugin-scanner" ]]; then
+        sign_item "${RESOLVED_ID}" "${SHELL_ENTITLEMENTS}" "${HELPERS_DIR}/gst-plugin-scanner"
+    fi
     sign_item "${RESOLVED_ID}" "${SHELL_ENTITLEMENTS}" "${HELPERS_DIR}/engine-host"
     sign_item "${RESOLVED_ID}" "${ACTIVE_SERVO_ENTITLEMENTS}" "${HELPERS_DIR}/servo-host"
 

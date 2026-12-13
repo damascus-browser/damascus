@@ -22,7 +22,31 @@ Additional harnesses:
 
 ---
 
-## 2. Pass 6 Generalized Multi-Workload Suite & Post-`#172` Speedometer Gains (macOS arm64, `--release`, Strictly Muted)
+## 2. Pass 7 Generalized Servo Performance Leap (`WL2`, `WL3`, `WL4` & `WL Geomean`)
+
+Pass 7 (`#213`) targeted the two generalized bottlenecks surfaced by Pass 6's anti-overfitting 5-workload suite (`WL2 Table/Feed Append` and `WL3 Non-Geo Style Mutation`) with **4 spec-compliant, non-overfitted upstream Servo improvements** (`patches/servo/servo-layout` + `patches/servo/servo-script`, `MPL-2.0` preserved):
+
+1. **Deferred `DisplayList` on `ReflowGoal::UpdateScrollNode` (`servo-layout/layout_impl.rs`, `servo-script/dom/window/window.rs`):** Builds only `StackingContextTree` (which owns `scroll_tree`) during synchronous `scrollTop = ...` mid-JS, deferring WebRender `DisplayList` construction & IPC to the once-per-frame `UpdateTheRendering` paint.
+2. **Parallel Table Cell Measures & Nested `par_iter` Fix (`servo-layout/table/layout.rs`):** Parallelizes `TableLayout::compute_cell_measures` across rows (`height >= 16`) and eliminates redundant nested `row_slots.par_iter()` inside outer `par_iter()` for narrow rows (`< 32` cols).
+3. **In-Place Raw Attribute & `style` Fast Paths (`servo-script/dom/element/{attributes/storage,element}.rs`, `css/cssstyledeclaration.rs`, `document/document.rs`):** Keeps mutated attributes in `AttributeEntry::Raw` instead of materializing GC `Attr` reflectors on every `setAttribute`, removes duplicate `will_mutate_attr` calls, and runs an in-place fast path for `el.style.<prop> = ...` when no mutation observer, custom element callback, `attr()` reference, or DevTools watcher is active.
+4. **Targeted Non-Layout `getComputedStyle` Resolution (`servo-layout/{query,layout_impl}.rs`, `servo-script/{lib,dom/window/window,dom/document/document}.rs`):** Resolves pure-computed non-layout CSS properties directly against the live DOM via `StyleResolverForElement` when only `PendingRestyles` exist (clean ancestor chain, no active animations/transitions or size-container ancestors), avoiding unrelated sibling flushes.
+
+### Muted Pass 7 Before vs. After Benchmark Delta (`scripts/bench_4browser.py`, 3 Measured Runs + 1 Warmup)
+
+| Metric | Pass 7 Before (median) | **Pass 7 After (median)** | Delta & Incumbent Standing |
+|---|---:|---:|---|
+| **WL2: Table / Feed Append (500 rows, ms)** *(lower)* | `78.10` | **`46.20`** | **−40.8%** (nearly catches Safari `44.0 ms` / Chrome `40.0 ms`) |
+| **WL3: Non-Geometric Style Mutation (ms)** *(lower)* | `28.90` | **`10.70`** | **−63.0% (2.70× faster — now beats Firefox `15.0 ms`!)** |
+| **WL4: Shadow DOM / Web Components Churn (ms)** *(lower)* | `21.30` | **`13.20`** | **−38.0% (beats Safari `17.0 ms`!)** |
+| **WL Geomean (5-Workload Suite, ms)** *(lower)* | `23.80` | **`17.99`** | **−24.4% (1.32× faster across all 5 general workloads)** |
+| **Speedometer 3.1 (local)** *(higher)* | `29,850.75` | **`31,537.45`** | **+5.7%** |
+| **Cold Load (ms)** *(lower)* | `45.90` | **`44.28`** | **−3.5%** (beats all 3 incumbents by `−50%` to `−87%`) |
+
+*(Isolated `WL1` verified `25.60 ms` vs. `26.10 ms` before; full-suite `WL1` median `35.40 ms` / `WL5` `8.23 ms` with identical DOM checksum `187738`, `0` CPU readbacks, `0` dropped frames.)*
+
+---
+
+## 3. Pass 6 Generalized Multi-Workload Suite & Post-`#172` Speedometer Gains (macOS arm64, `--release`, Strictly Muted)
 
 Pass 6 introduced an **anti-overfitting 5-workload generalized DOM/Layout benchmark suite** in `scripts/bench_4browser.py` (`WL1 Dashboard Reflow`, `WL2 Table/Feed Append`, `WL3 Non-Geo Style Mutation`, `WL4 Shadow DOM Churn`, `WL5 Multi-Asset Warm Load`, plus geometric mean `WL Geomean`) alongside Speedometer, and landed generalized Servo layout/DOM optimizations (`#172`) with zero Speedometer-specific hacks.
 
@@ -62,7 +86,7 @@ Executed strictly muted with zero concurrent CPU load (1 warmup + 3 measured run
 
 ---
 
-## 3. Pass 5 Verified Speedometer Profile & Performance Standing (macOS arm64, `--release`, Strictly Muted)
+## 4. Pass 5 Verified Speedometer Profile & Performance Standing (macOS arm64, `--release`, Strictly Muted)
 
 Building on Pass 4 (`8302e91`) and the Pre-Pass-5 Security Hardening Gate (`02a5e5a`), Pass 5 delivered **Servo Wave 2 Web Standards** (`76.4% → 82.2%`, **+9 probes / 7 P0s closed**, leaving only **6 P0 blockers**), **8-module shell decomposition + WCAG 2.1 AA overhaul**, **lazy `dom_bridge` + deferred `form_detector`** (Lens 2 P1 #3), and a full **6-phase Speedometer 3.1-class profile** ([docs/SPEEDOMETER_PROFILE.md](SPEEDOMETER_PROFILE.md)).
 
@@ -88,7 +112,7 @@ Building on Pass 4 (`8302e91`) and the Pre-Pass-5 Security Hardening Gate (`02a5
 
 ---
 
-## 4. Pass 4 Verified Performance Progress (macOS arm64, `--release`, Strictly Muted)
+## 5. Pass 4 Verified Performance Progress (macOS arm64, `--release`, Strictly Muted)
 
 Building on Pass 3 (`79f15fd`), Pass 4 delivered **Web Standards Wave 1** (`66.2% → 76.4%`, +16 probes / +10 P0s flipped to PASS), **Controllable Fingerprint Resistance (`0–4`)**, **Native Tampermonkey/Greasemonkey Userscripts**, and **Servo GC / layout parallelism tuning** (`js_mem_gc_incremental_enabled = false`, `js_mem_gc_urgent_threshold_mb = 64`, `layout_parallelism_job_size_minimum = 128`):
 
@@ -106,7 +130,7 @@ Building on Pass 3 (`79f15fd`), Pass 4 delivered **Web Standards Wave 1** (`66.2
 
 ---
 
-## 5. Pass 3 Verified 4-Browser Median Scorecard (macOS arm64, `--release`, 1 Warmup + 3 Measured Runs)
+## 6. Pass 3 Verified 4-Browser Median Scorecard (macOS arm64, `--release`, 1 Warmup + 3 Measured Runs)
 
 Executed strictly muted (`GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX`, `GST_AUDIO_SINK=fakesink`, `RUST_BROWSER_MUTE_AUDIO=1`) against Safari 27.2 (`safaridriver --enable`), Firefox 153, and windowed Chrome 158, using the unbiased 40-cycle layout-flushing Speedometer fixture (`scripts/bench_4browser.py`). Positive `%` means `rust-browser` is better than the peer browser.
 
@@ -142,7 +166,7 @@ Executed strictly muted (`GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX
 
 ---
 
-## 6. Pass 2 Architecture & Performance Optimizations (M4/M5)
+## 7. Pass 2 Architecture & Performance Optimizations (M4/M5)
 
 1. **Quad-Buffered Zero-Copy Swapchain (`engines/servo-host/src/rendering_context.rs`)**:
    - Expanded `SWAPCHAIN_SLOTS` from `3` to `4` so 120Hz scrolling avoids `IOSurfaceIsInUse()` stalls (`dropped_busy_frames -> 0`) while keeping `cpu_readback_count == 0`.
@@ -158,7 +182,7 @@ Executed strictly muted (`GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX
 
 ---
 
-## 7. Pass 2 Verified 4-Browser Median Scorecard (macOS arm64, `--release`, 1 Warmup + 3 Measured Runs)
+## 8. Pass 2 Verified 4-Browser Median Scorecard (macOS arm64, `--release`, 1 Warmup + 3 Measured Runs)
 
 Executed strictly muted (`GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX`, `GST_AUDIO_SINK=fakesink`, `RUST_BROWSER_MUTE_AUDIO=1`) with Safari Remote Automation (`safaridriver --enable`), Firefox, and windowed Chrome. Positive `%` means `rust-browser` is better than the peer browser.
 
@@ -191,7 +215,7 @@ Executed strictly muted (`GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX
 
 ---
 
-## 8. Pass 1 Baseline Reference (macOS arm64, Release Builds, 5 Measured Runs)
+## 9. Pass 1 Baseline Reference (macOS arm64, Release Builds, 5 Measured Runs)
 
 | Metric | `rust-browser` (Median / p95) | Firefox 153.9.0esr (Median / p95) | Notes |
 |---|---|---|---|
@@ -206,7 +230,7 @@ Executed strictly muted (`GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX
 
 ---
 
-## 9. Scenario Suites (`scripts/scenarios/`)
+## 10. Scenario Suites (`scripts/scenarios/`)
 
 Reproducible `--capture-scenario` suites live under `scripts/scenarios/` (all configured with `mute_tab` defense-in-depth alongside automatic scenario muting):
 - `scripts/scenarios/bench_local.json`: Offline local HTML/scroll benchmark scenario (`18` steps).

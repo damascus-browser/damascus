@@ -1,20 +1,28 @@
-//! Real ephemeral `wasmtime` sandbox with Cranelift JIT, CPU fuel metering,
-//! `StoreLimitsBuilder` linear-memory caps, global & per-plugin Store concurrency caps
-//! (`<= 4` globally, `1` per plugin), capability-gated host imports, and guaranteed `Store`
-//! teardown after every invocation (zero linear-memory leaks).
+//! Real ephemeral `wasmtime` sandbox with Cranelift JIT, precompiled `.cwasm` +
+//! `wasmtime::InstancePre` caching (`< 1 ms` warm instantiation), CPU fuel metering,
+//! `StoreLimitsBuilder` linear-memory caps, global (`<= 4`) & per-plugin (`1`) Store
+//! concurrency caps, capability-gated host imports, and guaranteed `Store` teardown
+//! immediately after every invocation (zero linear-memory leaks).
 
 use crate::manifest::{MAX_FUEL_HARD_CAP, MAX_MEMORY_BYTES_HARD_CAP, PluginManifest};
-use anyhow::{Result, anyhow};
+use crate::wit_host::MAX_KV_VALUE_BYTES;
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use thiserror::Error;
-use wasmtime::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{
+    Caller, Config, Engine, InstancePre, Linker, Module, Precompiled, Store, StoreLimits,
+    StoreLimitsBuilder,
+};
 
-/// Embedded canonical WIT contract shipped with `plugin-forge`.
+/// Embedded legacy v0.1 WIT contract shipped with `plugin-forge`.
 pub const BROWSER_PLUGIN_WIT: &str = include_str!("../wit/browser-plugin.wit");
+/// Embedded ADR-0008 v2.1 Two-Plane WIT v2 contract shipped with `plugin-forge`.
+pub const BROWSER_PLUGIN_V2_WIT: &str = include_str!("../wit/browser-plugin-v2.wit");
 /// Hard ceiling on simultaneously active Plane B `Store` instances across the entire browser
 /// (ADR-0008 v2 §2.4: 2–4 globally, 1 per plugin).
 pub const MAX_GLOBAL_ACTIVE_STORES: usize = 4;
@@ -66,7 +74,8 @@ impl Drop for ActiveStoreGuard {
     }
 }
 
-struct HostState {
+/// Per-invocation Wasmtime host state (dropped immediately when the ephemeral `Store` drops).
+pub struct HostState {
     limits: StoreLimits,
     network_allowlist: Vec<String>,
     storage_quota_bytes: usize,
@@ -77,13 +86,38 @@ struct HostState {
     _active_guard: ActiveStoreGuard,
 }
 
-/// Ephemeral Wasmtime runtime enforcing fuel, memory, concurrency, and capability boundaries.
-/// Every invocation spins up a fresh `Store` and guarantees it drops before returning.
+/// Reusable pre-linked Wasmtime handle backed by [`InstancePre`] and a verified `.cwasm` digest.
+#[derive(Clone)]
+pub struct PrecompiledPlugin {
+    instance_pre: Arc<InstancePre<HostState>>,
+    cwasm_sha256: String,
+}
+
+impl std::fmt::Debug for PrecompiledPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrecompiledPlugin")
+            .field("cwasm_sha256", &self.cwasm_sha256)
+            .finish()
+    }
+}
+
+impl PrecompiledPlugin {
+    /// Hex SHA-256 digest of the precompiled `.cwasm` artifact backing this handle.
+    #[must_use]
+    pub fn cwasm_sha256(&self) -> &str {
+        &self.cwasm_sha256
+    }
+}
+
+/// Ephemeral Wasmtime runtime enforcing fuel, memory, concurrency, and capability boundaries,
+/// with a shared [`Linker`] + `.cwasm` / [`InstancePre`] cache for `< 1 ms` warm invocation.
 pub struct EphemeralWasmSandbox {
     engine: Engine,
+    linker: Linker<HostState>,
     max_global_stores: usize,
     active_stores: Arc<AtomicUsize>,
     active_plugins: Arc<Mutex<HashSet<String>>>,
+    precompiled_cache: Mutex<HashMap<String, PrecompiledPlugin>>,
     total_invocations: Arc<AtomicUsize>,
 }
 
@@ -92,14 +126,15 @@ impl std::fmt::Debug for EphemeralWasmSandbox {
         f.debug_struct("EphemeralWasmSandbox")
             .field("max_global_stores", &self.max_global_stores)
             .field("active_stores", &self.active_store_count())
+            .field("cached_precompiled", &self.cached_precompiled_count())
             .field("total_invocations", &self.total_invocation_count())
             .finish()
     }
 }
 
 impl EphemeralWasmSandbox {
-    /// Initializes a Cranelift-backed Wasmtime engine with fuel metering and a global cap of
-    /// [`MAX_GLOBAL_ACTIVE_STORES`] (`4`) concurrent `Store`s.
+    /// Initializes a Cranelift-backed Wasmtime engine with fuel metering, a shared pre-bound
+    /// [`Linker`], and a global cap of [`MAX_GLOBAL_ACTIVE_STORES`] (`4`) concurrent `Store`s.
     pub fn new() -> Result<Self> {
         Self::with_max_global_stores(MAX_GLOBAL_ACTIVE_STORES)
     }
@@ -110,11 +145,16 @@ impl EphemeralWasmSandbox {
         config.consume_fuel(true);
         let engine = Engine::new(&config)
             .map_err(|e| anyhow!("creating wasmtime Engine: {e}"))?;
+        let mut linker: Linker<HostState> = Linker::new(&engine);
+        register_host_imports(&mut linker)
+            .map_err(|e| anyhow!("registering shared wasmtime host linker: {e}"))?;
         Ok(Self {
             engine,
+            linker,
             max_global_stores: max_global.clamp(1, MAX_GLOBAL_ACTIVE_STORES),
             active_stores: Arc::new(AtomicUsize::new(0)),
             active_plugins: Arc::new(Mutex::new(HashSet::new())),
+            precompiled_cache: Mutex::new(HashMap::new()),
             total_invocations: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -131,6 +171,15 @@ impl EphemeralWasmSandbox {
         self.active_stores.load(Ordering::SeqCst)
     }
 
+    /// Number of precompiled `InstancePre` handles cached in memory.
+    #[must_use]
+    pub fn cached_precompiled_count(&self) -> usize {
+        self.precompiled_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     #[must_use]
     pub fn total_invocation_count(&self) -> usize {
         self.total_invocations.load(Ordering::SeqCst)
@@ -142,7 +191,102 @@ impl EphemeralWasmSandbox {
             .map_err(|e| anyhow!("compiling plugin wasm module: {e}"))
     }
 
-    fn acquire_store_slot(&self, plugin_id: &str) -> std::result::Result<ActiveStoreGuard, SandboxError> {
+    /// Precompiles `.wasm` bytes into native `.cwasm` artifact bytes + hex SHA-256 digest for
+    /// fast disk/memory reload without re-running Cranelift compilation.
+    pub fn precompile_to_cwasm(&self, wasm_bytes: &[u8]) -> Result<(Vec<u8>, String)> {
+        let cwasm = self
+            .engine
+            .precompile_module(wasm_bytes)
+            .map_err(|e| anyhow!("precompiling plugin to .cwasm: {e}"))?;
+        let digest = hex_sha256(&cwasm);
+        Ok((cwasm, digest))
+    }
+
+    /// Loads a trusted precompiled `.cwasm` artifact produced by this [`Engine`] (verifying
+    /// `expected_sha256` and [`Engine::detect_precompiled`]) into a pre-linked [`PrecompiledPlugin`].
+    pub fn load_precompiled_cwasm(
+        &self,
+        cwasm_bytes: &[u8],
+        expected_sha256: &str,
+    ) -> Result<PrecompiledPlugin> {
+        let actual = hex_sha256(cwasm_bytes);
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            bail!(
+                ".cwasm SHA-256 mismatch: expected {expected_sha256}, got {actual}"
+            );
+        }
+        if Engine::detect_precompiled(cwasm_bytes) != Some(Precompiled::Module) {
+            bail!("bytes are not a valid Wasmtime precompiled .cwasm module");
+        }
+        // SAFETY: `cwasm_bytes` was SHA-256 verified against the trusted digest produced by
+        // `precompile_to_cwasm` for this host Engine and passed `Engine::detect_precompiled`.
+        let module = unsafe { Module::deserialize(&self.engine, cwasm_bytes) }
+            .map_err(|e| anyhow!("deserializing precompiled .cwasm: {e}"))?;
+        let pre = self
+            .linker
+            .instantiate_pre(&module)
+            .map_err(|e| anyhow!("creating InstancePre from .cwasm: {e}"))?;
+        Ok(PrecompiledPlugin {
+            instance_pre: Arc::new(pre),
+            cwasm_sha256: actual,
+        })
+    }
+
+    /// Pre-links an already-compiled [`Module`] into a fast [`PrecompiledPlugin`] (`InstancePre`).
+    pub fn prepare_module(&self, module: &Module) -> Result<PrecompiledPlugin> {
+        let cwasm = module
+            .serialize()
+            .map_err(|e| anyhow!("serializing module for .cwasm digest: {e}"))?;
+        let pre = self
+            .linker
+            .instantiate_pre(module)
+            .map_err(|e| anyhow!("creating InstancePre: {e}"))?;
+        Ok(PrecompiledPlugin {
+            instance_pre: Arc::new(pre),
+            cwasm_sha256: hex_sha256(&cwasm),
+        })
+    }
+
+    /// Returns a cached [`PrecompiledPlugin`] keyed by `(plugin_id, revision_key)`, precompiling
+    /// via `.cwasm` + `InstancePre` on first use.
+    pub fn get_or_precompile_cached(
+        &self,
+        plugin_id: &str,
+        revision_key: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<PrecompiledPlugin> {
+        let cache_key = format!("{plugin_id}@{revision_key}");
+        if let Some(hit) = self
+            .precompiled_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let (cwasm, sha) = self.precompile_to_cwasm(wasm_bytes)?;
+        let pre = self.load_precompiled_cwasm(&cwasm, &sha)?;
+        let mut cache = self
+            .precompiled_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(cache_key, pre.clone());
+        Ok(pre)
+    }
+
+    /// Clears all cached `InstancePre` entries (e.g., on `--safe-mode` or memory pressure).
+    pub fn clear_precompiled_cache(&self) {
+        self.precompiled_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn acquire_store_slot(
+        &self,
+        plugin_id: &str,
+    ) -> std::result::Result<ActiveStoreGuard, SandboxError> {
         let mut set = self
             .active_plugins
             .lock()
@@ -162,6 +306,25 @@ impl EphemeralWasmSandbox {
         })
     }
 
+    /// Executes `entry_fn` via a pre-linked [`PrecompiledPlugin`] (`InstancePre`, `< 1 ms` warm
+    /// instantiation) and unconditionally drops the ephemeral `Store` on return.
+    pub fn invoke_pre_i32(
+        &self,
+        pre: &PrecompiledPlugin,
+        manifest: &PluginManifest,
+        entry_fn: &str,
+        arg: i32,
+        initial_kv: BTreeMap<String, String>,
+    ) -> std::result::Result<SandboxExecutionResult, SandboxError> {
+        self.invoke_inner(
+            |store| pre.instance_pre.instantiate(store),
+            manifest,
+            entry_fn,
+            arg,
+            initial_kv,
+        )
+    }
+
     /// Executes `entry_fn` (signature `(i32) -> i32`) inside a brand-new ephemeral `Store`
     /// bounded by `manifest.capabilities.max_fuel` (`<= 100M`), `max_memory_bytes` (`<= 64 MiB`),
     /// and global/per-plugin concurrency caps. The `Store` is unconditionally dropped on return.
@@ -173,6 +336,26 @@ impl EphemeralWasmSandbox {
         arg: i32,
         initial_kv: BTreeMap<String, String>,
     ) -> std::result::Result<SandboxExecutionResult, SandboxError> {
+        self.invoke_inner(
+            |store| self.linker.instantiate(store, module),
+            manifest,
+            entry_fn,
+            arg,
+            initial_kv,
+        )
+    }
+
+    fn invoke_inner<F>(
+        &self,
+        instantiate: F,
+        manifest: &PluginManifest,
+        entry_fn: &str,
+        arg: i32,
+        initial_kv: BTreeMap<String, String>,
+    ) -> std::result::Result<SandboxExecutionResult, SandboxError>
+    where
+        F: FnOnce(&mut Store<HostState>) -> std::result::Result<wasmtime::Instance, wasmtime::Error>,
+    {
         manifest
             .validate_hard_security_invariants()
             .map_err(|e| SandboxError::Runtime(anyhow!(e)))?;
@@ -212,10 +395,7 @@ impl EphemeralWasmSandbox {
             .set_fuel(max_fuel)
             .map_err(|e| SandboxError::Runtime(anyhow!(e)))?;
 
-        let mut linker: Linker<HostState> = Linker::new(&self.engine);
-        register_host_imports(&mut linker)?;
-
-        let instance = match linker.instantiate(&mut store, module) {
+        let instance = match instantiate(&mut store) {
             Ok(inst) => inst,
             Err(err) => {
                 let msg = err.to_string();
@@ -275,6 +455,18 @@ impl EphemeralWasmSandbox {
     }
 }
 
+fn hex_sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 fn register_host_imports(linker: &mut Linker<HostState>) -> std::result::Result<(), SandboxError> {
     linker
         .func_wrap(
@@ -313,6 +505,48 @@ fn register_host_imports(linker: &mut Linker<HostState>) -> std::result::Result<
         )
         .map_err(|e| SandboxError::Runtime(anyhow!(e)))?;
 
+    // `env.host_kv_get(k_ptr, k_len, out_ptr, out_cap) -> i32` (>= 0 bytes written, -1 missing/too big)
+    linker
+        .func_wrap(
+            "env",
+            "host_kv_get",
+            |mut caller: Caller<'_, HostState>,
+             k_ptr: i32,
+             k_len: i32,
+             out_ptr: i32,
+             out_cap: i32|
+             -> i32 {
+                let Some(key) = read_guest_utf8(&mut caller, k_ptr, k_len, 256) else {
+                    return -1;
+                };
+                if out_ptr < 0 || out_cap < 0 {
+                    return -1;
+                }
+                let Some(val) = caller.data().kv.get(&key).cloned() else {
+                    return -1;
+                };
+                let bytes = val.as_bytes();
+                let cap = (out_cap as usize).min(MAX_KV_VALUE_BYTES);
+                if bytes.len() > cap {
+                    return -1;
+                }
+                let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return -1;
+                };
+                let start = out_ptr as usize;
+                let Some(end) = start.checked_add(bytes.len()) else {
+                    return -1;
+                };
+                let data = mem.data_mut(&mut caller);
+                if end > data.len() {
+                    return -1;
+                }
+                data[start..end].copy_from_slice(bytes);
+                bytes.len() as i32
+            },
+        )
+        .map_err(|e| SandboxError::Runtime(anyhow!(e)))?;
+
     linker
         .func_wrap(
             "env",
@@ -323,10 +557,14 @@ fn register_host_imports(linker: &mut Linker<HostState>) -> std::result::Result<
              v_ptr: i32,
              v_len: i32|
              -> i32 {
+                if v_len < 0 || (v_len as usize) > MAX_KV_VALUE_BYTES {
+                    return 0;
+                }
                 let Some(key) = read_guest_utf8(&mut caller, k_ptr, k_len, 256) else {
                     return 0;
                 };
-                let Some(val) = read_guest_utf8(&mut caller, v_ptr, v_len, 65_536) else {
+                let Some(val) = read_guest_utf8(&mut caller, v_ptr, v_len, MAX_KV_VALUE_BYTES)
+                else {
                     return 0;
                 };
                 let state = caller.data_mut();

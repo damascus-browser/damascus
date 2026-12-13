@@ -1,0 +1,173 @@
+package rust-browser:plugin@2.0.0;
+
+/// ADR-0008 v2.1 Two-Plane WIT v2 interface contract.
+interface types {
+    type tab-id = string;
+    type group-id = string;
+    /// UTF-8 JSON; host enforces <= 64 KiB default (256 KiB declared), depth <= 16, <= 10k nodes.
+    type json-payload = string;
+
+    record plugin-error {
+        code: string,
+        message: string,
+    }
+
+    record tab-summary {
+        id: tab-id,
+        title: string,
+        url: string,
+        active: bool,
+        pinned: bool,
+        muted: bool,
+        discarded: bool,
+        group-id: option<group-id>,
+    }
+
+    enum http-method { get, head, post, put, patch, delete, options }
+
+    record http-header { name: string, value: string }
+
+    record http-request {
+        method: http-method,
+        url: string,
+        headers: list<http-header>,
+        body: option<list<u8>>,
+        timeout-ms: option<u32>,
+    }
+
+    record http-response {
+        status: u16,
+        headers: list<http-header>,
+        body: list<u8>,
+    }
+
+    record list-item {
+        id: string,
+        label: string,
+        secondary: option<string>,
+    }
+
+    record table-data {
+        headers: list<string>,
+        rows: list<list<string>>,
+    }
+
+    variant ui-node {
+        heading(string),
+        text(string),
+        badge(tuple<string, string>),
+        button(tuple<string, string>),
+        toggle(tuple<string, string, bool>),
+        text-input(tuple<string, string, string>),
+        link(tuple<string, string>),
+        list-view(list<list-item>),
+        collapsible(tuple<string, list<string>>),
+        table(table-data),
+        progress(tuple<string, f32>),
+        divider,
+    }
+}
+
+interface kv-storage {
+    use types.{plugin-error};
+    get: func(key: string) -> result<option<string>, plugin-error>;
+    set: func(key: string, value: string) -> result<_, plugin-error>;
+    delete: func(key: string) -> result<bool, plugin-error>;
+    list-keys: func(prefix: option<string>) -> result<list<string>, plugin-error>;
+}
+
+interface plane-a-bridge {
+    use types.{tab-id, json-payload, plugin-error};
+    send-to-plane-a: func(
+        tab: tab-id,
+        channel: string,
+        payload: json-payload,
+        coalesce-key: option<string>,
+    ) -> result<_, plugin-error>;
+}
+
+interface tabs {
+    use types.{tab-id, group-id, tab-summary, plugin-error};
+    list-tabs: func() -> result<list<tab-summary>, plugin-error>;
+    open-tab: func(url: string, active: bool) -> result<tab-id, plugin-error>;
+    close-tab: func(tab: tab-id) -> result<_, plugin-error>;
+    reload-tab: func(tab: tab-id) -> result<_, plugin-error>;
+    update-url: func(tab: tab-id, url: string) -> result<_, plugin-error>;
+    move-tab: func(tab: tab-id, index: u32) -> result<_, plugin-error>;
+    discard-tab: func(tab: tab-id) -> result<_, plugin-error>;
+    focus-tab: func(tab: tab-id) -> result<_, plugin-error>;
+    set-muted: func(tab: tab-id, muted: bool) -> result<_, plugin-error>;
+    create-group: func(title: string, tab-ids: list<tab-id>) -> result<group-id, plugin-error>;
+}
+
+interface alarms {
+    use types.{plugin-error};
+    schedule: func(name: string, delay-secs: u64, period-secs: option<u64>) -> result<_, plugin-error>;
+    clear: func(name: string) -> result<bool, plugin-error>;
+}
+
+interface ui-slots {
+    use types.{ui-node, plugin-error};
+    set-toolbar-badge: func(text: option<string>, tooltip: string) -> result<_, plugin-error>;
+    render-sidebar: func(title: string, nodes: list<ui-node>) -> result<_, plugin-error>;
+    register-command: func(command-id: string, title: string) -> result<_, plugin-error>;
+    notify: func(message: string) -> result<_, plugin-error>;
+}
+
+interface declarative-net {
+    use types.{plugin-error};
+    record net-rule {
+        id: string,
+        url-filter: string,
+        action: string,
+        header-name: option<string>,
+        header-value: option<string>,
+    }
+    sync-rules: func(rules: list<net-rule>) -> result<u32, plugin-error>;
+}
+
+interface http-fetch {
+    use types.{http-request, http-response, plugin-error};
+    fetch: func(req: http-request) -> result<http-response, plugin-error>;
+    request-host-permission: func(hostname: string, reason: string) -> result<bool, plugin-error>;
+}
+
+interface bookmarks-history {
+    use types.{plugin-error};
+    record bookmark-entry { url: string, title: string }
+    list-bookmarks: func(limit: u32) -> result<list<bookmark-entry>, plugin-error>;
+    add-bookmark: func(url: string, title: string) -> result<_, plugin-error>;
+    search-history: func(query: string, limit: u32) -> result<list<bookmark-entry>, plugin-error>;
+}
+
+interface config-diff {
+    use types.{plugin-error};
+    record setting-change {
+        key: string,
+        new-value: string,
+        rationale: string,
+    }
+    propose-config-diff: func(base-generation: u64, changes: list<setting-change>) -> result<u64, plugin-error>;
+}
+
+world browser-plugin-v2 {
+    import types;
+    import kv-storage;
+    import plane-a-bridge;
+    import tabs;
+    import alarms;
+    import ui-slots;
+    import declarative-net;
+    import http-fetch;
+    import bookmarks-history;
+    import config-diff;
+
+    use types.{tab-id, json-payload, plugin-error};
+
+    export on-install: func() -> result<_, plugin-error>;
+    export on-plane-a-message: func(tab: tab-id, origin: string, channel: string, payload: json-payload) -> result<_, plugin-error>;
+    export on-ui-event: func(action-id: string, value: option<string>) -> result<_, plugin-error>;
+    export on-tab-event: func(kind: string, tab: tab-id, url: string) -> result<_, plugin-error>;
+    export on-alarm: func(name: string) -> result<_, plugin-error>;
+    export on-command: func(command-id: string) -> result<_, plugin-error>;
+}

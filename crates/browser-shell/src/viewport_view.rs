@@ -9,8 +9,12 @@
 //!   lossless `32BGRA` `IOSurface` frames onto a child `content_layer` with
 //!   `CATransform3D::new_scale(1.0, -1.0, 1.0)` when `frame.meta.y_flipped` is true.
 
-use browser_core::{InputEvent, RgbaColor};
-use gpui::{Action, App, FocusHandle, Focusable, Hsla, Rgba, Window};
+#[cfg(target_os = "macos")]
+use browser_core::RgbaColor;
+use browser_core::InputEvent;
+#[cfg(target_os = "macos")]
+use gpui::{Focusable, Hsla, Rgba};
+use gpui::{Action, App, FocusHandle, Window};
 use std::sync::{Arc, Mutex};
 
 /// Navigation gesture detected by the viewport host (two-finger horizontal trackpad swipe).
@@ -30,6 +34,7 @@ pub type ViewportGestureCallback = Box<dyn Fn(ViewportGesture) + Send + Sync>;
 pub type ViewportContextMenuCallback = Box<dyn Fn(f32, f32) + Send + Sync>;
 
 /// Platform-neutral scroll gesture phase for trackpad two-finger swipe detection.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GesturePhase {
     Began,
@@ -39,6 +44,7 @@ pub enum GesturePhase {
 }
 
 /// Stateful horizontal two-finger swipe accumulator (`|accum_x| >= 90.0` and `|accum_x| > |accum_y| * 1.5`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 pub struct SwipeTracker {
     accum_x: f64,
@@ -136,6 +142,7 @@ mod macos {
         context_menu_sink: Arc<Mutex<Option<ViewportContextMenuCallback>>>,
         swipe_tracker: RefCell<SwipeTracker>,
         ime: RefCell<ImeClientState>,
+        overlay_passthrough: Cell<bool>,
     }
 
     define_class!(
@@ -162,6 +169,7 @@ mod macos {
                     context_menu_sink: Arc::new(Mutex::new(None)),
                     swipe_tracker: RefCell::new(SwipeTracker::default()),
                     ime: RefCell::new(ImeClientState::default()),
+                    overlay_passthrough: Cell::new(false),
                 });
                 let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
 
@@ -217,6 +225,16 @@ mod macos {
                     let _: () = msg_send![super(self), layout];
                 }
                 self.sync_content_layer_frame();
+            }
+
+            #[unsafe(method(hitTest:))]
+            fn hit_test(&self, point: NSPoint) -> *mut NSView {
+                // When a GPUI overlay (Omnibox dropdown, Command Palette, Privacy Shield, etc.)
+                // covers the viewport, yield AppKit hit-testing so clicks reach GPUI directly.
+                if self.ivars().overlay_passthrough.get() {
+                    return std::ptr::null_mut();
+                }
+                unsafe { msg_send![super(self), hitTest: point] }
             }
 
             #[unsafe(method(mouseDown:))]
@@ -711,6 +729,11 @@ mod macos {
             })
         }
 
+        /// Yields AppKit hit-testing to GPUI whenever a chrome overlay covers the viewport.
+        pub fn set_overlay_passthrough(&self, passthrough: bool) {
+            self.ns_view.ivars().overlay_passthrough.set(passthrough);
+        }
+
         /// Registers the callback that receives pointer, scroll, pinch, key, and IME events.
         pub fn set_input_sink(&self, callback: ViewportInputCallback) {
             let mut guard = self
@@ -869,6 +892,7 @@ pub struct ViewportSurfaceHost {
     focus_handle: FocusHandle,
     #[allow(dead_code)]
     input_sink: Arc<Mutex<Option<ViewportInputCallback>>>,
+    #[allow(dead_code)]
     gesture_sink: Arc<Mutex<Option<ViewportGestureCallback>>>,
     #[allow(dead_code)]
     context_menu_sink: Arc<Mutex<Option<ViewportContextMenuCallback>>>,
@@ -884,6 +908,8 @@ impl ViewportSurfaceHost {
             context_menu_sink: Arc::new(Mutex::new(None)),
         })
     }
+
+    pub fn set_overlay_passthrough(&self, _passthrough: bool) {}
 
     pub fn set_input_sink(&self, callback: ViewportInputCallback) {
         let mut guard = self
@@ -909,6 +935,7 @@ impl ViewportSurfaceHost {
         *guard = Some(callback);
     }
 
+    #[allow(dead_code)]
     pub fn trigger_gesture(&self, gesture: ViewportGesture) {
         let guard = self
             .gesture_sink
@@ -931,10 +958,12 @@ impl ViewportSurfaceHost {
         false
     }
 
+    #[allow(dead_code)]
     pub fn present_frame(&self, _meta: &browser_core::RenderedFrameMeta, _cx: &mut App) {}
 }
 
 /// Converts a browser-core 8-bit [`RgbaColor`] to GPUI's [`Hsla`].
+#[cfg(target_os = "macos")]
 #[must_use]
 pub fn rgba_to_hsla(c: RgbaColor) -> Hsla {
     Rgba {

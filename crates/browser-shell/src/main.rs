@@ -15,6 +15,7 @@ mod automation_runner;
 mod bus_dispatch;
 mod bus_host;
 mod chrome_bar;
+mod copilot_ui;
 mod devtools_rdp;
 mod devtools_ui;
 mod downloads;
@@ -68,9 +69,9 @@ use menus::{
     LoadSessionFile, NewPrivateTab, NewTab, NewTabGroup, NextTab, OpenHtmlFile, OverlayConfirm,
     OverlayDown, OverlayUp, PrevTab, QuitApp, ReloadTab, ReopenClosedTab, SaveSessionFile,
     ToggleBookmark, ToggleBookmarksBar, ToggleCommandPalette, ToggleContainerPicker,
-    ToggleDevTools, ToggleDownloadsPopover, ToggleFindBar, ToggleForgePanel, ToggleHistoryPanel,
-    ToggleMuteTab, TogglePrivacyShield, ToggleTheme, ToggleUserscriptsPanel, ZoomIn, ZoomOut,
-    ZoomReset,
+    ToggleCopilotPanel, ToggleDevTools, ToggleDownloadsPopover, ToggleFindBar, ToggleForgePanel,
+    ToggleHistoryPanel, ToggleMuteTab, TogglePrivacyShield, ToggleTheme, ToggleUserscriptsPanel,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 use omnibox::{OmniboxInput, SuggestionDropdownState};
 use popovers::ActiveOverlay;
@@ -264,7 +265,8 @@ pub(crate) struct BrowserWindow {
     pub(crate) rdp_client: Arc<Mutex<Option<RdpClient>>>,
     pub(crate) devtools_async_tx: mpsc::Sender<DevtoolsAsyncResult>,
     pub(crate) devtools_async_rx: Receiver<DevtoolsAsyncResult>,
-    // Pass 3/4: Trusted Plugin Forge, Native Userscripts & Layered System-1 ML UI
+    // Pass 3/4/7: Trusted Browser Co-Pilot, Plugin Forge, Native Userscripts & ML UI
+    pub(crate) copilot_ui: copilot_ui::CopilotPanelState,
     pub(crate) forge_ui: forge_ui::ForgePanelState,
     pub(crate) userscript_ui: userscript_ui::UserscriptPanelState,
     pub(crate) gm_async_tx: mpsc::Sender<UserscriptGmAsyncResult>,
@@ -327,6 +329,7 @@ impl BrowserWindow {
                 host.reserve_action::<ToggleDownloadsPopover>();
                 host.reserve_action::<ToggleContainerPicker>();
                 host.reserve_action::<ToggleDevTools>();
+                host.reserve_action::<ToggleCopilotPanel>();
                 host.reserve_action::<OpenHtmlFile>();
                 host.reserve_action::<SaveSessionFile>();
                 host.reserve_action::<LoadSessionFile>();
@@ -526,7 +529,7 @@ impl BrowserWindow {
                             {
                                 this.activate_omnibox_suggestion(selected, window, cx);
                             } else {
-                                this.omnibox_dropdown.dismiss();
+                                this.dismiss_omnibox_dropdown(cx);
                                 this.navigate_active_tab(&raw_url, window, cx);
                             }
                         });
@@ -539,8 +542,7 @@ impl BrowserWindow {
                     if let Some(entity) = weak_for_cancel.upgrade() {
                         entity.update(cx, |this, cx| {
                             if this.omnibox_dropdown.open {
-                                this.omnibox_dropdown.dismiss();
-                                cx.notify();
+                                this.dismiss_omnibox_dropdown(cx);
                                 return;
                             }
                             let current = this.tabs.active_tab().nav.url.clone();
@@ -789,6 +791,7 @@ impl BrowserWindow {
         let mut nav_started_at = HashMap::new();
         nav_started_at.insert(initial_tab, launch_started);
 
+        let copilot_ui = copilot_ui::CopilotPanelState::new(cli.safe_mode);
         let forge_ui = forge_ui::ForgePanelState::new(profile_dir.clone(), cli.safe_mode);
         let userscript_ui =
             userscript_ui::UserscriptPanelState::new(profile_dir.clone(), cli.safe_mode);
@@ -877,6 +880,7 @@ impl BrowserWindow {
             rdp_client,
             devtools_async_tx,
             devtools_async_rx,
+            copilot_ui,
             forge_ui,
             userscript_ui,
             gm_async_tx,
@@ -897,6 +901,17 @@ impl BrowserWindow {
 impl Render for BrowserWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_viewport_size(window);
+        // Re-sync OS Light/Dark appearance if macOS resolved `NSWindow` appearance after construction.
+        if self.theme.set_os_appearance(window.appearance()) {
+            self.apply_theme_to_shell_and_tabs(cx);
+        }
+        // Yield macOS NSView hit-testing to GPUI whenever any overlay covers the viewport.
+        if let Some(host) = &self.viewport_host {
+            let overlay_open = self.has_transient_popovers_open()
+                || self.find_bar_open
+                || self.agent_ui.pending_sink_prompt.is_some();
+            host.set_overlay_passthrough(overlay_open);
+        }
 
         let p = self.theme.palette();
         let active_tab = self.tabs.active_tab().clone();
@@ -971,7 +986,16 @@ impl Render for BrowserWindow {
             .size_full()
             .flex()
             .flex_col()
+            .bg(p.toolbar_bg)
             .text_color(p.text_primary)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.omnibox_dropdown.open {
+                        this.dismiss_omnibox_dropdown(cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
                 let next = !this.is_command_palette_open();
                 this.set_command_palette_open(next);
@@ -1033,6 +1057,9 @@ impl Render for BrowserWindow {
             .on_action(cx.listener(|this, _: &ToggleDevTools, window, cx| {
                 this.toggle_devtools(cx);
                 this.sync_viewport_size(window);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCopilotPanel, window, cx| {
+                this.toggle_copilot_panel(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleForgePanel, window, cx| {
                 this.toggle_forge_overlay(window, cx);

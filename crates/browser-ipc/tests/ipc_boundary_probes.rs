@@ -3,10 +3,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use browser_core::{
-    CompositingPath, ContainerId, ContextMenuActionKind, ContextMenuPayload, FindInPageQuery,
-    FindInPageResult, FramePacingMetrics, PrivacyDecisionKind, PrivacyFilterEvent,
-    RenderedFrameMeta, ResourceKind, RgbaColor, TabId,
+    ContainerId, ContextMenuActionKind, ContextMenuPayload, FindInPageQuery, FindInPageResult,
+    FramePacingMetrics, PrivacyDecisionKind, PrivacyFilterEvent, ResourceKind, TabId,
 };
+#[cfg(target_os = "macos")]
+use browser_core::{CompositingPath, RenderedFrameMeta, RgbaColor};
 use browser_ipc::sandbox::{
     SandboxAuditResult, SandboxConfig, apply_renderer_sandbox, run_sandbox_self_test_probes,
 };
@@ -553,6 +554,11 @@ fn privacy_response_cache_ttl_and_sandbox_contract() {
             assert!(
                 audit.enforced && audit.passwd_blocked && audit.ssh_blocked && audit.direct_network_blocked,
                 "expected macOS Seatbelt enforcement in child process: {audit:?}"
+            );
+        } else if cfg!(target_os = "linux") {
+            assert!(
+                audit.enforced && audit.passwd_blocked && audit.ssh_blocked,
+                "expected Linux Landlock enforcement in child process: {audit:?}"
             );
         } else {
             assert!(!audit.enforced);

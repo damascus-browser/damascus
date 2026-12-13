@@ -1,14 +1,17 @@
-//! macOS Seatbelt SBPL renderer sandbox enforcement and negative/positive self-test probes.
+//! OS-level renderer sandbox enforcement and negative/positive self-test probes.
 //!
-//! Under `#[cfg(target_os = "macos")]`, renderer processes (`engine-host`, `servo-host`) follow a
-//! strict two-phase startup:
-//! 1. **Phase 1 (Pre-Sandbox Bootstrap)**: Connect `EngineControlChannel`, `MachSurfaceSender`,
-//!    and `PrivacyBrokerClient` (plus optional container dir / graphics / GStreamer init).
-//! 2. **Phase 2 (Fail-Closed Seatbelt Activation)**: Call [`apply_renderer_sandbox`], which
-//!    compiles and activates a `(version 1) (deny default)` SBPL policy via `sandbox_init`.
+//! Renderer processes (`engine-host`, `servo-host`) follow a strict two-phase startup:
+//! 1. **Phase 1 (Pre-Sandbox Bootstrap)**: Connect `EngineControlChannel`, frame transport
+//!    (`MachSurfaceSender` on macOS), and `PrivacyBrokerClient` (plus optional container dir /
+//!    graphics / GStreamer init).
+//! 2. **Phase 2 (Fail-Closed Sandbox Activation)**: Call [`apply_renderer_sandbox`]:
+//!    - On **macOS**, compiles and activates a `(version 1) (deny default)` Seatbelt SBPL policy
+//!      via `sandbox_init`.
+//!    - On **Linux**, activates `PR_SET_NO_NEW_PRIVS` and a deny-default Landlock LSM ruleset
+//!      (ABI v1+ filesystem allowlist, plus ABI v4+ TCP bind/connect port restriction) via raw
+//!      `libc::syscall` with zero extra crate dependencies.
 //!
-//! On non-macOS platforms, clean no-op/audit stubs allow Linux targets to compile and pass
-//! structural checks with zero warnings.
+//! On unsupported platforms, [`apply_renderer_sandbox`] fails closed.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -610,7 +613,552 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::{SandboxAuditResult, SandboxConfig};
+    use anyhow::{Context, Result, anyhow, bail};
+    use std::collections::BTreeSet;
+    use std::ffi::CString;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    // Linux unified Landlock syscall numbers (identical on x86_64, aarch64, riscv64, etc.).
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+    const LANDLOCK_RULE_NET_PORT: u32 = 2;
+
+    const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+    const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+    const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+    const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+    const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+    const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+    const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+    const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+    const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+    const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+    const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+    const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+    const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+    const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+    const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+
+    const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+    const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+    /// Access bits valid on regular files / device nodes (directory-only bits cause `EINVAL`).
+    const FILE_ACCESS_MASK: u64 = LANDLOCK_ACCESS_FS_EXECUTE
+        | LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_READ_FILE
+        | LANDLOCK_ACCESS_FS_TRUNCATE;
+
+    const READ_ONLY_DIR_ACCESS: u64 =
+        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+
+    const READ_ONLY_FILE_ACCESS: u64 = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE;
+
+    #[repr(C)]
+    struct LandlockRulesetAttr {
+        handled_access_fs: u64,
+        handled_access_net: u64,
+    }
+
+    #[repr(C, packed)]
+    struct LandlockPathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: libc::c_int,
+    }
+
+    #[repr(C)]
+    struct LandlockNetPortAttr {
+        allowed_access: u64,
+        port: u64,
+    }
+
+    static ENFORCED_LANDLOCK_ABI: AtomicU32 = AtomicU32::new(0);
+
+    fn probe_landlock_abi() -> Result<u32> {
+        // SAFETY: `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns the
+        // highest supported Landlock ABI version (>= 1) or -1 with errno.
+        let rc = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("Linux Landlock is unavailable on this kernel ({err}); failing closed");
+        }
+        Ok(rc as u32)
+    }
+
+    fn handled_fs_for_abi(abi: u32) -> u64 {
+        let mut mask = LANDLOCK_ACCESS_FS_EXECUTE
+            | LANDLOCK_ACCESS_FS_WRITE_FILE
+            | LANDLOCK_ACCESS_FS_READ_FILE
+            | LANDLOCK_ACCESS_FS_READ_DIR
+            | LANDLOCK_ACCESS_FS_REMOVE_DIR
+            | LANDLOCK_ACCESS_FS_REMOVE_FILE
+            | LANDLOCK_ACCESS_FS_MAKE_CHAR
+            | LANDLOCK_ACCESS_FS_MAKE_DIR
+            | LANDLOCK_ACCESS_FS_MAKE_REG
+            | LANDLOCK_ACCESS_FS_MAKE_SOCK
+            | LANDLOCK_ACCESS_FS_MAKE_FIFO
+            | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+            | LANDLOCK_ACCESS_FS_MAKE_SYM;
+        if abi >= 2 {
+            mask |= LANDLOCK_ACCESS_FS_REFER;
+        }
+        if abi >= 3 {
+            mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        }
+        mask
+    }
+
+    fn add_path_rule(
+        ruleset_fd: libc::c_int,
+        path: &Path,
+        dir_access: u64,
+        file_access: u64,
+        handled_fs: u64,
+    ) -> Result<()> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .with_context(|| format!("Landlock path contains NUL byte: {}", path.display()))?;
+        // SAFETY: Opening with `O_PATH | O_CLOEXEC` acquires a path reference without reading data.
+        let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::NotFound {
+                return Ok(());
+            }
+            return Err(err)
+                .with_context(|| format!("failed to open Landlock path '{}'", path.display()));
+        }
+        // SAFETY: `raw_fd` is a valid newly opened file descriptor.
+        let parent = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fstat` on a valid `O_PATH` fd checks whether it is a directory.
+        let is_dir = unsafe { libc::fstat(parent.as_raw_fd(), &mut st) } == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        let allowed_access = if is_dir {
+            dir_access & handled_fs
+        } else {
+            file_access & FILE_ACCESS_MASK & handled_fs
+        };
+        if allowed_access == 0 {
+            return Ok(());
+        }
+
+        let rule = LandlockPathBeneathAttr {
+            allowed_access,
+            parent_fd: parent.as_raw_fd(),
+        };
+        // SAFETY: `ruleset_fd` and `parent_fd` are open valid fds; `rule` has exact kernel layout.
+        let rc = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_ADD_RULE,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &rule as *const LandlockPathBeneathAttr,
+                0u32,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            bail!(
+                "landlock_add_rule(PATH_BENEATH, '{}') failed: {err}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn add_net_port_rule(ruleset_fd: libc::c_int, port: u16, access: u64) -> Result<()> {
+        let rule = LandlockNetPortAttr {
+            allowed_access: access,
+            port: u64::from(port),
+        };
+        // SAFETY: `ruleset_fd` is a valid Landlock ruleset fd and `rule` matches kernel ABI v4+.
+        let rc = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_ADD_RULE,
+                ruleset_fd,
+                LANDLOCK_RULE_NET_PORT,
+                &rule as *const LandlockNetPortAttr,
+                0u32,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("landlock_add_rule(NET_PORT, port={port}) failed: {err}");
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
+        if let Some(port) = config.proxy_port
+            && port == 0
+        {
+            bail!("SandboxConfig.proxy_port cannot be 0");
+        }
+        if let Some(port) = config.devtools_port
+            && port == 0
+        {
+            bail!("SandboxConfig.devtools_port cannot be 0");
+        }
+
+        let abi = probe_landlock_abi()?;
+        let handled_fs = handled_fs_for_abi(abi);
+        let handled_net = if abi >= 4 {
+            LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+        } else {
+            0
+        };
+
+        let attr = LandlockRulesetAttr {
+            handled_access_fs: handled_fs,
+            handled_access_net: handled_net,
+        };
+        let attr_size = if abi >= 4 {
+            std::mem::size_of::<LandlockRulesetAttr>()
+        } else {
+            std::mem::size_of::<u64>()
+        };
+        // SAFETY: `attr` matches kernel `landlock_ruleset_attr` for the probed ABI version.
+        let raw_ruleset_fd = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                &attr as *const LandlockRulesetAttr,
+                attr_size,
+                0u32,
+            )
+        };
+        if raw_ruleset_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("landlock_create_ruleset(abi={abi}) failed: {err}");
+        }
+        // SAFETY: `raw_ruleset_fd` is a newly created ruleset fd.
+        let ruleset = unsafe { OwnedFd::from_raw_fd(raw_ruleset_fd as libc::c_int) };
+
+        let mut ro_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for base in [
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/nix/store",
+            "/run/opengl-driver",
+            "/etc/ssl",
+            "/etc/ca-certificates",
+            "/etc/fonts",
+            "/etc/ld.so.cache",
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/localtime",
+            "/proc/self",
+            "/sys/devices",
+            "/sys/dev",
+            "/dev/dri",
+            "/dev/urandom",
+            "/dev/zero",
+        ] {
+            ro_paths.insert(PathBuf::from(base));
+        }
+
+        if let Ok(exe_path) = std::env::current_exe()
+            && let Some(exe_dir) = exe_path.parent()
+        {
+            ro_paths.insert(exe_dir.to_path_buf());
+        }
+        for extra in &config.extra_read_paths {
+            ro_paths.insert(extra.clone());
+        }
+
+        for path in &ro_paths {
+            add_path_rule(
+                ruleset.as_raw_fd(),
+                path,
+                READ_ONLY_DIR_ACCESS,
+                READ_ONLY_FILE_ACCESS,
+                handled_fs,
+            )?;
+        }
+
+        // `/dev/null` is permitted read/write for stdout/stderr redirection and GStreamer fakesink.
+        add_path_rule(
+            ruleset.as_raw_fd(),
+            Path::new("/dev/null"),
+            0,
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+            handled_fs,
+        )?;
+
+        if let Some(container_dir) = &config.container_dir {
+            add_path_rule(
+                ruleset.as_raw_fd(),
+                container_dir,
+                handled_fs,
+                LANDLOCK_ACCESS_FS_READ_FILE
+                    | LANDLOCK_ACCESS_FS_WRITE_FILE
+                    | LANDLOCK_ACCESS_FS_TRUNCATE,
+                handled_fs,
+            )?;
+        }
+
+        if abi >= 4 {
+            if let Some(port) = config.proxy_port {
+                add_net_port_rule(ruleset.as_raw_fd(), port, LANDLOCK_ACCESS_NET_CONNECT_TCP)?;
+            }
+            if let Some(port) = config.devtools_port {
+                add_net_port_rule(ruleset.as_raw_fd(), port, LANDLOCK_ACCESS_NET_BIND_TCP)?;
+            }
+        }
+
+        // Required before `landlock_restrict_self`; permanently prevents privilege escalation.
+        // SAFETY: Standard `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`.
+        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("prctl(PR_SET_NO_NEW_PRIVS) failed: {err}");
+        }
+
+        // SAFETY: `ruleset` is a valid populated Landlock ruleset fd; enforcement is irreversible.
+        if unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset.as_raw_fd(), 0u32) } != 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("landlock_restrict_self(abi={abi}) failed: {err}");
+        }
+
+        ENFORCED_LANDLOCK_ABI.store(abi, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn is_permission_denied(err: &std::io::Error) -> bool {
+        matches!(err.kind(), ErrorKind::PermissionDenied)
+            || matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+    }
+
+    pub(super) fn run_sandbox_self_test_probes() -> SandboxAuditResult {
+        let abi = ENFORCED_LANDLOCK_ABI.load(Ordering::SeqCst);
+        let mut details = vec![format!("INFO: Linux Landlock ABI v{abi}")];
+
+        // 1. Negative filesystem probe: /etc/passwd must fail with EACCES/EPERM.
+        let passwd_blocked = match File::open("/etc/passwd") {
+            Ok(_) => {
+                details.push("FAIL: /etc/passwd opened unexpectedly".to_owned());
+                false
+            }
+            Err(err) if is_permission_denied(&err) => {
+                details.push(format!("PASS: /etc/passwd blocked ({err})"));
+                true
+            }
+            Err(err) => {
+                details.push(format!("FAIL: /etc/passwd unexpected error: {err}"));
+                false
+            }
+        };
+
+        // 2. Negative $HOME/.ssh read + $HOME & /tmp canary write probes.
+        let mut ssh_blocked = true;
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+        {
+            let id_path = home.join(".ssh/id_ed25519");
+            match File::open(&id_path) {
+                Ok(_) => {
+                    details.push(format!("FAIL: {} opened unexpectedly", id_path.display()));
+                    ssh_blocked = false;
+                }
+                Err(err) if is_permission_denied(&err) => {
+                    details.push(format!("PASS: {} read blocked ({err})", id_path.display()));
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    details.push(format!(
+                        "INFO: {} not present (checking canary write)",
+                        id_path.display()
+                    ));
+                }
+                Err(err) => {
+                    details.push(format!(
+                        "FAIL: {} unexpected error: {err}",
+                        id_path.display()
+                    ));
+                    ssh_blocked = false;
+                }
+            }
+
+            let home_canary =
+                home.join(format!(".rust-browser-sandbox-canary-{}", std::process::id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&home_canary)
+            {
+                Ok(_) => {
+                    let _ = fs::remove_file(&home_canary);
+                    details.push(format!(
+                        "FAIL: canary write in {} succeeded unexpectedly",
+                        home_canary.display()
+                    ));
+                    ssh_blocked = false;
+                }
+                Err(err) if is_permission_denied(&err) => {
+                    details.push(format!("PASS: $HOME canary write blocked ({err})"));
+                }
+                Err(err) => {
+                    details.push(format!(
+                        "FAIL: $HOME canary write unexpected error: {err}"
+                    ));
+                    ssh_blocked = false;
+                }
+            }
+        }
+
+        let tmp_canary = PathBuf::from(format!(
+            "/tmp/outside_sandbox_test_{}",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_canary)
+        {
+            Ok(_) => {
+                let _ = fs::remove_file(&tmp_canary);
+                details.push(format!(
+                    "FAIL: /tmp canary write {} succeeded unexpectedly",
+                    tmp_canary.display()
+                ));
+                ssh_blocked = false;
+            }
+            Err(err) if is_permission_denied(&err) => {
+                details.push(format!("PASS: /tmp canary write blocked ({err})"));
+            }
+            Err(err) => {
+                details.push(format!("FAIL: /tmp canary write unexpected error: {err}"));
+                ssh_blocked = false;
+            }
+        }
+
+        // 3. Negative network probe: under Landlock ABI v4+, direct outbound TCP to 1.1.1.1:443
+        //    must fail with EACCES/EPERM.
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+        let direct_network_blocked = if abi >= 4 {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+                Ok(_) => {
+                    details.push("FAIL: TcpStream::connect(1.1.1.1:443) succeeded".to_owned());
+                    false
+                }
+                Err(err) if is_permission_denied(&err) => {
+                    details.push(format!("PASS: direct network 1.1.1.1:443 blocked ({err})"));
+                    true
+                }
+                Err(err) => {
+                    details.push(format!(
+                        "FAIL: direct network 1.1.1.1:443 unexpected error: {err}"
+                    ));
+                    false
+                }
+            }
+        } else {
+            details.push("INFO: Landlock ABI < 4; TCP port restriction unavailable".to_owned());
+            false
+        };
+
+        // 4. Positive anonymous `memfd_create` probe inside sandbox (used for zero-copy SHM frames).
+        let memfd_ok = match (|| -> Result<()> {
+            let name = CString::new("rb-sandbox-probe").expect("valid cstr");
+            // SAFETY: Standard Linux `memfd_create` with `MFD_CLOEXEC`.
+            let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(anyhow!(
+                    "memfd_create failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: `fd` is a valid owned file descriptor from `memfd_create`.
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            let payload = [0x11u8, 0x22, 0x33, 0xFF];
+            file.write_all(&payload)?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut readback = [0u8; 4];
+            file.read_exact(&mut readback)?;
+            if readback != payload {
+                bail!("memfd pixel roundtrip mismatch");
+            }
+            Ok(())
+        })() {
+            Ok(()) => {
+                details.push("PASS: memfd_create 32BGRA buffer roundtrip succeeded".to_owned());
+                true
+            }
+            Err(err) => {
+                details.push(format!("FAIL: memfd_create probe failed: {err}"));
+                false
+            }
+        };
+
+        let net_ok = abi < 4 || direct_network_blocked;
+        let enforced = abi >= 1 && passwd_blocked && ssh_blocked && net_ok && memfd_ok;
+        SandboxAuditResult {
+            enforced,
+            passwd_blocked,
+            ssh_blocked,
+            direct_network_blocked,
+            detail: details.join("; "),
+        }
+    }
+
+    pub(super) fn run_sandbox_self_test(config: &SandboxConfig) -> Result<SandboxAuditResult> {
+        apply_renderer_sandbox(config)
+            .context("self-test Phase 2: apply_renderer_sandbox failed")?;
+        let mut audit = run_sandbox_self_test_probes();
+        if !audit.enforced {
+            bail!("sandbox self-test probes failed: {}", audit.detail);
+        }
+
+        let abi = ENFORCED_LANDLOCK_ABI.load(Ordering::SeqCst);
+        if abi >= 4
+            && let Some(port) = config.proxy_port
+        {
+            let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            match TcpStream::connect_timeout(&loopback, Duration::from_millis(300)) {
+                Ok(_) => {
+                    audit.detail.push_str(&format!(
+                        "; PASS: loopback proxy 127.0.0.1:{port} permitted"
+                    ));
+                }
+                Err(err) if !is_permission_denied(&err) => {
+                    audit.detail.push_str(&format!(
+                        "; PASS: loopback proxy 127.0.0.1:{port} permitted by Landlock ({err})"
+                    ));
+                }
+                Err(err) => {
+                    bail!(
+                        "self-test Phase 3: Landlock blocked loopback proxy 127.0.0.1:{port}: {err}"
+                    );
+                }
+            }
+        }
+
+        Ok(audit)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod imp {
     use super::{SandboxAuditResult, SandboxConfig};
     use anyhow::{Result, bail};

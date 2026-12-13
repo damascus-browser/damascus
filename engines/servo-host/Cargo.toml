@@ -65,6 +65,7 @@ objc2-core-foundation = "=0.3.2"
 objc2-io-surface = "0.3.2"
 
 [patch.crates-io]
+servo-layout = { path = "../../patches/servo/servo-layout" }
 servo-net = { path = "../../patches/servo/servo-net" }
 servo-script = { path = "../../patches/servo/servo-script" }
 servo-script-bindings = { path = "../../patches/servo/servo-script-bindings" }
