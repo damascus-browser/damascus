@@ -1093,6 +1093,20 @@ pub fn build_dom_bridge_userscript(bridge_nonce: &str) -> String {
     )
 }
 
+/// Builds the subframe-only `UserScript` registered in `UserContentManager` so cross-origin
+/// `<iframe>`s can answer `CaptureSnapshot`/`ActOnElementRef` `postMessage` requests without
+/// eagerly executing or allocating the agent bridge on top-level documents (`window === window.top`).
+///
+/// Top-level documents receive [`build_dom_bridge_userscript`] lazily on the first agent/DevTools
+/// RPC (`EvalJs { await_promise: true }`, `CaptureSnapshot`, `ActOnElementRef`, `WaitSettled`).
+#[must_use]
+pub fn build_dom_bridge_subframe_userscript(bridge_nonce: &str) -> String {
+    let full = build_dom_bridge_userscript(bridge_nonce);
+    format!(
+        "(() => {{ if (typeof window === 'undefined' || window === window.top || window.__rustBrowserBridge) return; {full} }})();"
+    )
+}
+
 /// Builds the JS expression evaluated inside Servo to capture DOM + `[eN]` refs.
 #[must_use]
 pub fn build_capture_snapshot_js(include_dom: bool, include_ax: bool) -> String {
@@ -1463,6 +1477,10 @@ mod tests {
         let fetch_idx = script.find("window.fetch = function()").unwrap();
         let xhr_idx = script.find("XMLHttpRequest.prototype.send = function()").unwrap();
         assert!(hooks_idx < fetch_idx && hooks_idx < xhr_idx);
+
+        let subframe = build_dom_bridge_subframe_userscript("nonce-lazy");
+        assert!(subframe.contains("window === window.top"));
+        assert!(subframe.contains("window.__rustBrowserBridge"));
     }
 
     #[test]

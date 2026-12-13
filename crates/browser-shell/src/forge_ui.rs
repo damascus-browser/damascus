@@ -31,9 +31,9 @@ impl ForgePanelState {
     #[must_use]
     pub fn new(profile_dir: PathBuf, safe_mode: bool) -> Self {
         let status_message = if safe_mode {
-            "Safe Mode active (--safe-mode): all user plugins are disabled.".to_owned()
+            "Safe Mode is on. All custom plugins are paused.".to_owned()
         } else {
-            "Trusted Chrome Forge ready (strictly isolated from external MCP sessions).".to_owned()
+            "Plugins cannot read cookies, passwords, or send data without your approval.".to_owned()
         };
         Self {
             open: false,
@@ -59,6 +59,7 @@ impl ForgePanelState {
     }
 
     /// Opens or closes the Forge overlay from trusted chrome (`Cmd+Shift+P -> Forge Plugin`).
+    #[allow(dead_code)]
     pub fn toggle(&mut self) {
         self.open = !self.open;
         if self.open
@@ -195,6 +196,8 @@ pub fn render_forge_overlay<FClose, FPreview, FApprove, FReject, FSafe>(
     state: &ForgePanelState,
     p: ChromePalette,
     top_offset: f32,
+    win_w: f32,
+    win_h: f32,
     on_close: FClose,
     on_preview: FPreview,
     on_approve: FApprove,
@@ -208,16 +211,22 @@ where
     FReject: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     FSafe: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 {
+    let modal_w = 560.0_f32.min((win_w - 32.0).max(280.0));
+    let modal_left = ((win_w - modal_w) * 0.5).max(16.0);
+    let modal_max_h = (win_h - top_offset - 36.0).max(220.0);
+
     let mut modal = div()
         .id("plugin-forge-overlay")
         .occlude()
         .absolute()
-        .top(px(top_offset + 18.0))
-        .left(px(160.0))
-        .w(px(580.0))
+        .top(px(top_offset + 14.0))
+        .left(px(modal_left))
+        .w(px(modal_w))
+        .max_h(px(modal_max_h))
+        .overflow_y_scroll()
         .p(px(16.0))
         .rounded(px(12.0))
-        .bg(p.toolbar_bg)
+        .bg(p.overlay_bg)
         .border_1()
         .border_color(if state.safe_mode {
             p.warning_border
@@ -242,11 +251,11 @@ where
                             div()
                                 .text_sm()
                                 .text_color(p.text_primary)
-                                .child("Plugin Forge (Trusted Chrome)"),
+                                .child("Plugin Forge"),
                         )
                         .child(
                             div()
-                                .px(px(6.0))
+                                .px(px(7.0))
                                 .py(px(2.0))
                                 .rounded(px(4.0))
                                 .bg(if state.safe_mode {
@@ -261,21 +270,26 @@ where
                                     p.accent
                                 })
                                 .child(if state.safe_mode {
-                                    "SAFE MODE"
+                                    "Safe Mode"
                                 } else {
-                                    "MCP-ISOLATED"
+                                    "Local Only"
                                 }),
                         ),
                 )
                 .child(
                     div()
                         .id("forge-close-btn")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
                         .bg(p.pill_bg)
+                        .hover(|s| s.bg(p.pill_hover_bg))
+                        .border_1()
+                        .border_color(p.control_border)
+                        .flex()
+                        .items_center()
                         .text_xs()
-                        .text_color(p.text_muted)
+                        .text_color(p.text_primary)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, on_close)
                         .child("Close"),
@@ -283,16 +297,20 @@ where
         )
         .child(
             div()
-                .p(px(8.0))
+                .p(px(10.0))
                 .rounded(px(8.0))
                 .bg(p.pill_bg)
                 .text_xs()
                 .text_color(p.text_muted)
-                .child(format!(
-                    "Active plugins: {}  •  Hard bans: cookies=DENIED, password_inputs=DENIED, default_egress=[]\n{}",
-                    state.active_plugin_count(),
-                    state.status_message
-                )),
+                .child(if state.active_plugin_count() == 0 {
+                    format!("No active plugins. {}", state.status_message)
+                } else {
+                    format!(
+                        "{} active plugin(s). {}",
+                        state.active_plugin_count(),
+                        state.status_message
+                    )
+                }),
         )
         .child(
             div()
@@ -302,31 +320,36 @@ where
                 .child(
                     div()
                         .id("forge-preview-draft-btn")
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .h(px(30.0))
+                        .px(px(12.0))
                         .rounded(px(6.0))
                         .bg(p.accent_soft)
                         .border_1()
                         .border_color(p.accent)
+                        .flex()
+                        .items_center()
                         .text_xs()
                         .text_color(p.text_primary)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, on_preview)
-                        .child("Preview Capability Diff (Active Site Draft)"),
+                        .child("Preview Draft for This Site"),
                 )
                 .child(
                     div()
                         .id("forge-safe-mode-btn")
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .h(px(30.0))
+                        .px(px(12.0))
                         .rounded(px(6.0))
                         .bg(p.pill_bg)
+                        .hover(|s| s.bg(p.pill_hover_bg))
                         .border_1()
                         .border_color(if state.safe_mode {
                             p.warning_border
                         } else {
-                            p.border
+                            p.control_border
                         })
+                        .flex()
+                        .items_center()
                         .text_xs()
                         .text_color(p.text_primary)
                         .cursor_pointer()
@@ -348,10 +371,10 @@ where
             .bg(if has_egress {
                 p.warning_bg
             } else {
-                p.overlay_bg
+                p.toolbar_bg
             })
             .border_1()
-            .border_color(if has_egress { p.danger } else { p.border })
+            .border_color(if has_egress { p.danger } else { p.control_border })
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -360,17 +383,17 @@ where
                     .text_xs()
                     .text_color(if has_egress { p.danger } else { p.text_primary })
                     .child(format!(
-                        "Capability Diff: '{}' ({}){}",
+                        "Review Permissions: '{}' ({}) • {}",
                         diff.plugin_id,
                         if diff.is_new_plugin {
-                            "NEW PLUGIN"
+                            "New Plugin"
                         } else {
-                            "UPGRADE"
+                            "Update"
                         },
                         if has_egress {
-                            " — RED BANNER: NETWORK EGRESS REQUESTED"
+                            "Requests network access"
                         } else {
-                            " — Zero Network Egress"
+                            "No network access"
                         }
                     )),
             );
@@ -393,32 +416,35 @@ where
                 .child(
                     div()
                         .id("forge-approve-btn")
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .h(px(32.0))
+                        .px(px(12.0))
                         .rounded(px(6.0))
-                        .bg(p.accent_soft)
-                        .border_1()
-                        .border_color(p.success)
+                        .bg(p.accent)
+                        .flex()
+                        .items_center()
                         .text_xs()
-                        .text_color(p.text_primary)
+                        .text_color(p.on_accent)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, on_approve)
-                        .child("Approve & Commit Revision"),
+                        .child("Install Plugin"),
                 )
                 .child(
                     div()
                         .id("forge-reject-btn")
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .h(px(32.0))
+                        .px(px(12.0))
                         .rounded(px(6.0))
                         .bg(p.pill_bg)
+                        .hover(|s| s.bg(p.pill_hover_bg))
                         .border_1()
                         .border_color(p.danger)
+                        .flex()
+                        .items_center()
                         .text_xs()
                         .text_color(p.danger)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, on_reject)
-                        .child("Reject"),
+                        .child("Decline"),
                 ),
         );
 

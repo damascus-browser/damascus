@@ -302,8 +302,8 @@ pub fn build_form_detector_userscript(autofill_nonce: &str) -> String {
             document.addEventListener('DOMContentLoaded', () => {{\
                 if (document.querySelector && document.querySelector('form, input[type=password], input[type=email]')) {{\
                     attachObserver();\
+                    scanAndEmit(null);\
                 }}\
-                scanAndEmit(null);\
             }}, true);\
         }})();"
     )
@@ -878,6 +878,13 @@ mod tests {
         assert!(js.contains("if (!hasRelevant) return;"));
         assert!(js.contains("document.querySelector('form, input[type=password], input[type=email]')"));
         assert!(js.contains("attachObserver();"));
+        let dcl_idx = js.find("DOMContentLoaded").unwrap();
+        let dcl_tail = &js[dcl_idx..];
+        assert!(
+            dcl_tail.contains("attachObserver();scanAndEmit(null);")
+                || dcl_tail.contains("attachObserver();                    scanAndEmit(null);"),
+            "scanAndEmit(null) must be gated behind form/password/email querySelector"
+        );
 
         let wa_js = build_webauthn_hook_script("wa-lazy-1");
         assert!(wa_js.contains("const getHelpers = () =>"));

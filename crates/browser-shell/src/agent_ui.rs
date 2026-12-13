@@ -110,11 +110,11 @@ pub fn render_agent_active_bar(
     let (bar_bg, bar_border, badge_bg, badge_fg) = match p.theme {
         ResolvedTheme::Dark => (
             rgb(0x211b36),
-            rgb(0xa855f7),
+            rgb(0xc084fc),
             if banner.paused {
                 rgb(0xf59e0b)
             } else {
-                rgb(0xa855f7)
+                rgb(0xc084fc)
             },
             rgb(0x0f172a),
         ),
@@ -122,9 +122,9 @@ pub fn render_agent_active_bar(
             rgb(0xf5f3ff),
             rgb(0x7c3aed),
             if banner.paused {
-                rgb(0xd97706)
+                rgb(0x92400e)
             } else {
-                rgb(0x7c3aed)
+                rgb(0x6d28d9)
             },
             rgb(0xffffff),
         ),
@@ -207,7 +207,7 @@ pub fn render_agent_active_bar(
                 .border_color(p.warning_border)
                 .text_color(p.warning_border)
                 .whitespace_nowrap()
-                .child("Tainted Tab"),
+                .child("Untrusted Content"),
         );
     }
 
@@ -220,13 +220,15 @@ pub fn render_agent_active_bar(
             .child(
                 div()
                     .id("agent-pause-btn")
-                    .px(px(9.0))
-                    .py(px(4.0))
+                    .h(px(28.0))
+                    .px(px(10.0))
                     .rounded(px(6.0))
                     .bg(p.pill_bg)
                     .hover(|s| s.bg(p.pill_hover_bg))
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(p.control_border)
+                    .flex()
+                    .items_center()
                     .text_color(p.text_primary)
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, on_pause_resume)
@@ -235,12 +237,14 @@ pub fn render_agent_active_bar(
             .child(
                 div()
                     .id("agent-takeover-btn")
-                    .px(px(9.0))
-                    .py(px(4.0))
+                    .h(px(28.0))
+                    .px(px(10.0))
                     .rounded(px(6.0))
                     .bg(p.accent_soft)
                     .border_1()
                     .border_color(p.accent)
+                    .flex()
+                    .items_center()
                     .text_color(p.accent)
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, on_take_over)
@@ -249,11 +253,13 @@ pub fn render_agent_active_bar(
             .child(
                 div()
                     .id("agent-stop-close-btn")
-                    .px(px(9.0))
-                    .py(px(4.0))
+                    .h(px(28.0))
+                    .px(px(10.0))
                     .rounded(px(6.0))
-                    .bg(p.danger)
-                    .text_color(rgb(0xffffff))
+                    .bg(p.danger_solid_bg)
+                    .flex()
+                    .items_center()
+                    .text_color(p.danger_solid_fg)
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, on_stop_close)
                     .child("Stop & Close Agent Tabs"),
@@ -265,22 +271,30 @@ pub fn render_agent_active_bar(
 pub fn render_sink_approval_sheet(
     req: &SinkApprovalRequest,
     p: ChromePalette,
+    win_w: f32,
+    win_h: f32,
     on_deny: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_allow_once: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_allow_session: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let (title, detail) = describe_sink(&req.sink);
+    let sheet_w = 520.0_f32.min((win_w - 32.0).max(280.0));
+    let sheet_left = ((win_w - sheet_w) * 0.5).max(16.0);
+    let sheet_max_h = (win_h - 140.0).max(220.0);
+
     let sheet = div()
         .id("sink-approval-sheet")
         .occlude()
         .absolute()
-        .top(px(110.0))
-        .left(px(280.0))
-        .w(px(520.0))
+        .top(px(100.0))
+        .left(px(sheet_left))
+        .w(px(sheet_w))
+        .max_h(px(sheet_max_h))
+        .overflow_y_scroll()
         .p(px(16.0))
         .rounded(px(12.0))
         .bg(p.overlay_bg)
-        .border_1()
+        .border_2()
         .border_color(p.warning_border)
         .shadow_lg()
         .flex()
@@ -291,9 +305,11 @@ pub fn render_sink_approval_sheet(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(div().text_sm().text_color(p.text_primary).child(title))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .px(px(7.0))
                         .py(px(2.0))
                         .rounded(px(4.0))
@@ -306,7 +322,7 @@ pub fn render_sink_approval_sheet(
                         .border_color(if req.tainted {
                             p.warning_border
                         } else {
-                            p.border
+                            p.control_border
                         })
                         .text_xs()
                         .text_color(if req.tainted {
@@ -315,9 +331,9 @@ pub fn render_sink_approval_sheet(
                             p.text_muted
                         })
                         .child(if req.tainted {
-                            "Tainted Context"
+                            "Untrusted Page Content"
                         } else {
-                            "Untainted Context"
+                            "Trusted Session"
                         }),
                 ),
         )
@@ -344,49 +360,69 @@ pub fn render_sink_approval_sheet(
             div()
                 .flex()
                 .items_center()
-                .justify_end()
+                .justify_between()
                 .gap(px(8.0))
                 .child(
                     div()
-                        .id("sink-deny-btn")
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(p.danger)
                         .text_xs()
-                        .text_color(rgb(0xffffff))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, on_deny)
-                        .child("Deny"),
+                        .text_color(p.text_muted)
+                        .child("Press Esc to Deny"),
                 )
                 .child(
                     div()
-                        .id("sink-allow-once-btn")
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(p.pill_bg)
-                        .hover(|s| s.bg(p.pill_hover_bg))
-                        .border_1()
-                        .border_color(p.border)
-                        .text_xs()
-                        .text_color(p.text_primary)
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, on_allow_once)
-                        .child("Allow Once"),
-                )
-                .child(
-                    div()
-                        .id("sink-allow-session-btn")
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(p.accent)
-                        .text_xs()
-                        .text_color(rgb(0x0f172a))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, on_allow_session)
-                        .child("Allow Session"),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("sink-deny-btn")
+                                .h(px(32.0))
+                                .px(px(14.0))
+                                .rounded(px(7.0))
+                                .bg(p.danger_solid_bg)
+                                .border_2()
+                                .border_color(p.danger_solid_fg)
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .text_color(p.danger_solid_fg)
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, on_deny)
+                                .child("Deny"),
+                        )
+                        .child(
+                            div()
+                                .id("sink-allow-once-btn")
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(7.0))
+                                .bg(p.pill_bg)
+                                .hover(|s| s.bg(p.pill_hover_bg))
+                                .border_1()
+                                .border_color(p.control_border)
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .text_color(p.text_primary)
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, on_allow_once)
+                                .child("Allow Once"),
+                        )
+                        .child(
+                            div()
+                                .id("sink-allow-session-btn")
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(7.0))
+                                .bg(p.accent)
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .text_color(p.on_accent)
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, on_allow_session)
+                                .child("Allow Session"),
+                        ),
                 ),
         );
 
@@ -396,27 +432,27 @@ pub fn render_sink_approval_sheet(
 fn describe_sink(sink: &CapabilitySinkKind) -> (&'static str, String) {
     match sink {
         CapabilitySinkKind::CrossOriginPost { origin, target_url } => (
-            "Confirm Cross-Origin POST",
+            "Allow agent to send data to another site?",
             format!("From {origin} → {target_url}"),
         ),
         CapabilitySinkKind::Download { url, filename } => (
-            "Confirm Agent File Download",
-            format!("File '{filename}' from {url}"),
+            "Allow agent to download a file?",
+            format!("Save '{filename}' from {url}"),
         ),
         CapabilitySinkKind::ClipboardRead => (
-            "Confirm Clipboard Read",
-            "Agent requested access to read clipboard contents".to_owned(),
+            "Allow agent to read your clipboard?",
+            "The agent wants to inspect your current clipboard contents.".to_owned(),
         ),
         CapabilitySinkKind::ClipboardWrite { byte_len } => (
-            "Confirm Clipboard Write",
-            format!("Agent requested to write {byte_len} bytes to clipboard"),
+            "Allow agent to copy text to your clipboard?",
+            format!("The agent wants to write {byte_len} bytes to your clipboard."),
         ),
         CapabilitySinkKind::TrustedCredentialFill {
             origin,
             entry_label,
         } => (
-            "Confirm Trusted Credential Fill",
-            format!("Fill KeePassXC entry '{entry_label}' into {origin} (secret never exposed to agent)"),
+            "Allow trusted sign-in fill?",
+            format!("Fill KeePassXC entry '{entry_label}' into {origin}. The secret is never shared with the agent."),
         ),
         CapabilitySinkKind::LocalNetworkAccess {
             target_host,

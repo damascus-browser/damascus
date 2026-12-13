@@ -90,37 +90,73 @@ Target horizon for a 1–2 engineer team: incremental, benchmark-gated passes bu
 ### Web Platform Standards Superset Tracker (`Chrome ∪ Firefox ∪ Safari`)
 Systematically closing gaps from [docs/COMPATIBILITY_GAP.md](COMPATIBILITY_GAP.md) via `[patch.crates-io]` / `patches/servo/` and upstream `servo/servo` PRs:
 - [x] **Wave 1 — Initial P0/P1 Wins (16 probes closed: 10 P0 + 5 P1 + 1 P2 → `66.2% → 76.4%`):** WebGPU (`surface`/`adapter`/`compute_readback`), HTML5 codecs (`h264`/`vp9`/`av1`/`opus`), sandboxed WebSocket proxy echo, `:has()`, `@scope`, inline SVG `getBBox()`, Async Clipboard, `PublicKeyCredential`, `ServiceWorker`, `Permissions`, `StorageManager`, `Element.checkVisibility()`, `HTMLImageElement.loading`, `requestIdleCallback`.
-- [ ] **Wave 2 — Remaining Bucket 2 Small Clean Rust Patches:** `@property` (`CSS.registerProperty`), `CookieStore`, Canvas `conicGradient` + `ctx.filter`, WebGL extensions, `@starting-style`, SVG SMIL, `document.all` Annex B falsiness, plus Speedometer SpiderMonkey/Stylo flamegraph optimization.
-- [ ] **Wave 3 — Remaining Bucket 3 Medium Subsystem Patches (9 P0 + 7 P1 probes):** Container Queries + `cqw`/`cqh` units, CSS Subgrid, Web Animations API (`element.animate`), COOP/COEP Cross-Origin Isolation + `SharedArrayBuffer` + `Atomics` + WASM Threads, OPFS, `AudioWorkletNode`, Picture-in-Picture, SVG filters → lifts conformance to **~89%**.
-- [ ] **Wave 4 — Upstream Multi-Quarter Epics & Single-Incumbent Superset (Bucket 4 + Interop 2026):** `MediaSource` (MSE), `Cache API` (`c.put`), WebRTC (`libnice`/`webrtcbin` + `mediaDevices`), WebCodecs, `MediaRecorder`, WebTransport (HTTP/3 QUIC), CSS Anchor Positioning, View Transitions, Scroll-Driven Animations, and Navigation API (`window.navigation`) — aiming for **>98% union parity across Chrome, Firefox, and Safari**.
+- [x] **Wave 2 — COOP/COEP + SharedArrayBuffer, WAAPI, Cache API & Small Rust Patches (9 probes closed: 7 P0 + 2 P1 → `76.4% → 82.2%`, cutting P0 blockers `13 → 6`):** COOP/COEP Cross-Origin Isolation (`window.crossOriginIsolated`), `SharedArrayBuffer`, `Atomics`, WASM Shared-Memory Threads, WAAPI `Element.animate`, `Cache API` (`match`/`put`/`delete`), `CSS.registerProperty` (`@property`), Canvas `createConicGradient`, plus Speedometer 6-phase profiling & lazy `dom_bridge` / deferred `form_detector` speedups ([docs/SPEEDOMETER_PROFILE.md](SPEEDOMETER_PROFILE.md)).
+- [ ] **Wave 3 — Remaining Bucket 1–3 Patches (2 P0 + 11 P1 probes):** `MediaSource` (MSE), Container Queries + `cqw`/`cqh` units, CSS Subgrid, `CookieStore` on `localhost`, `document.all` Annex B falsiness, Canvas `ctx.filter`, WebGL extensions, `@starting-style`, SVG SMIL & filters, OPFS, `AudioWorkletNode`, Picture-in-Picture → lifts conformance to **~92%+**.
+- [ ] **Wave 4 — Upstream Multi-Quarter Epics & Single-Incumbent Superset (4 Remaining P0 + Interop 2026):** WebRTC (`RTCPeerConnection` + `RTCDataChannel` + `navigator.mediaDevices`), Commercial EME/DRM surface (keeping Per-Domain Compatibility Handoff as guaranteed fallback), WebCodecs, `MediaRecorder`, WebTransport (HTTP/3 QUIC), CSS Anchor Positioning, View Transitions, Scroll-Driven Animations, and Navigation API (`window.navigation`) — aiming for **>98% union parity across Chrome, Firefox, and Safari**.
 
 ### Daily-Driver Browser Feature Checklist (Chrome / Firefox / Safari / Arc-Zen Essentials)
-- [x] Tab Groups, Container Tabs, Bookmarks Bar, Zoom, Find-in-Page, Downloads Popover, Omnibox Frecency, Context Menu, Auto Dark/Light OS Theme, Idle Tab Parking, Command Palette (`Cmd+Shift+P`)
-- [ ] Vertical & Horizontal Tabs toggle, Pinned Tabs, Split View, Workspaces/Profiles, Tab Search, Undo Close Tab (`Cmd+Shift+T`), Private Windows, HTTPS-Only Mode, Reader Mode, Picture-in-Picture, Full-Page Screenshots, Print / Save-to-PDF, Per-Site Permissions UI, Optional E2E Sync
+- [x] Tab Groups, Container Tabs, Bookmarks Bar, Zoom, Find-in-Page, Downloads Popover, Omnibox Frecency, Context Menu, Auto Dark/Light OS Theme (WCAG 2.1 AA `0/58` contrast failures), Idle Tab Parking, Command Palette (`Cmd+Shift+P`), **Undo Close Tab (`Cmd/Ctrl+Shift+T`)**, **`Cmd/Ctrl+1..9` Tab Jump**, **Complete Native macOS `NSMenu` + Emacs URL-Bar & Linux `Ctrl`/`Alt` Parity**, Responsive Narrow-Window Chrome (`800×600`).
+- [ ] Vertical & Horizontal Tabs toggle, Pinned Tabs, Split View, Workspaces/Profiles, Tab Search, Private Windows, HTTPS-Only Mode, Reader Mode, Picture-in-Picture, Full-Page Screenshots, Print / Save-to-PDF, Per-Site Permissions UI, Optional E2E Sync.
 - [x] Native Differentiators: Full MCP/BiDi (`agent-control`), KeePassXC + Passkeys (`credential-keepassxc`), Split-Plane DevTools, Plugin Forge (`plugin-forge`), Layered System-1 ML (`ml-filter`), **Controllable Fingerprint Resistance (`0`–`4`)**, and **Native Tampermonkey/Greasemonkey Userscripts (`userscript-engine`)**.
 
 ---
 
-## Pass 5 (Next Milestone) — Full UX, HIG, Accessibility & Platform-Standards Review + Privacy/Vault Polish
+## Completed: Pre-Pass-5 Security Hardening (`02a5e5a`) & Pass 5 — Full UX/HIG/WCAG Overhaul, Shell Modularization, Standards Wave 2 (`82.2%`) & Speedometer Profiling
 
-### Track A — Full UX, Apple HIG, Accessibility & Platform-Standards Review
-- Comprehensive end-to-end visual, interaction, keyboard-navigation, and platform-convention audit across macOS (`Apple Human Interface Guidelines`) and Linux desktop portals:
-  - **Chrome Ergonomics & HIG Alignment:** Native spacing, typography hierarchy, focus rings, vibrancy/translucency legibility across Light & Dark themes, traffic-light alignment, native `NSMenu` accelerator consistency, empty states, and crisp error/status copy.
-  - **Accessibility (WCAG / VoiceOver / AT-SPI):** Full AccessKit semantic tree audit for browser chrome (tabs, omnibox, shield/forge/userscript popovers, DevTools, autofill), keyboard-only tab order, high-contrast / reduced-motion respect, and screen-reader announcements.
-  - **Daily-Driver Polish:** Vertical/Horizontal tab strip toggle, Undo Close Tab (`Cmd+Shift+T`), Tab Search, Split View, Reader Mode, Print / Save-to-PDF, Per-Site Permissions UI, and polished Per-Domain Compatibility & DRM Handoff.
+**Status:** **Completed & Verified** (`02a5e5a` hardening gate + Pass 5 Streams 5A-UX, 5A-UX Audit, and 5A-Standards; 11 first-party `AGPL-3.0-only` crates, `0` Clippy warnings, `scripts/check_licenses.py` PASS).
 
-### Track B — Secondary Open-Source Vaults, Full Privacy List Sync & Standards Wave 2
-- **Secondary Open-Source `CredentialProvider` Backends:** Direct pure-Rust **KDBX4** (`keepass`/`kdbx-core` + `KPEX_PASSKEY_*`), **Bitwarden / Vaultwarden** (`/api/sync` + `fido2Credentials`), and Unix **`pass`/`passage`**.
-- **Full Privacy Broker Polish:** Complete `adblock-rust` + `lol-html` streaming HTML filtering + **LocalCDN** (100+ SRI-verified libs) + click-to-activate embed placeholders + memory-mapped HaGeZi FST (`<20 ms` cold start) + custom list subscriptions.
-- **Standards Wave 2 & Speedometer Flamegraph Profiling:** Close remaining Bucket 2 probes and profile Servo's SpiderMonkey DOM binding / Stylo `offsetHeight` flush hot path to close the remaining Speedometer gap.
+### What Shipped
+- **Holistic 3-Lens Code Review & Security Hardening Gate ([docs/CODE_REVIEW_PASS4.md](CODE_REVIEW_PASS4.md), `02a5e5a`):**
+  - Remediated **18/18 P0** and **25 P1** security, concurrency, GPU swapchain, and shell lifecycle findings across all 11 crates + `servo-host` (BiDi bearer auth + `Origin` CSWSH rejection, AEAD-encrypted `passkeys.db`, KeePassXC `lstat`/`peer_cred` verification, proxy 16 MiB body cap + `checked_add` chunked decoding + cloud-metadata SSRF `403` guard + `HotResponseCache` `Cookie`/`Vary` isolation, non-mutating offscreen-clone Canvas `toDataURL`/`toBlob`/`OffscreenCanvas` farbling + closure-private seed, zero-race Mach/IOSurface swapchain, `--profile-dir` isolation, fail-closed non-macOS sandbox).
+- **Stream 5A-UX — `browser-shell` Modularization & Full Apple HIG / WCAG 2.1 AA / Accessibility Overhaul ([docs/UX_AUDIT_PASS5.md](UX_AUDIT_PASS5.md)):**
+  - Decomposed `crates/browser-shell/src/main.rs` from **8,491 LOC → 1,442 LOC** across **8 cohesive modules** (`main.rs`, `menus.rs`, `chrome_bar.rs`, `popovers.rs`, `tab_controller.rs`, `bus_dispatch.rs`, `automation_runner.rs`, `startup.rs`).
+  - Unified all modals/popovers under a single mutually-exclusive `ActiveOverlay` enum with click-outside scrim, focus restoration, and keyboard `Up`/`Down`/`Enter`/`Escape` traversal (fail-closed `Deny` on `SinkApprovalSheet`).
+  - Independently audited **58 foreground/background pairs** (29 Dark + 29 Light): **22 baseline failures → 0/58 WCAG 2.1 AA failures**; standardized `>= 28×28 px` hit targets (`32 px` modal CTAs), responsive `< 960 px` compact toolbar + dynamic centering/scroll clamping at `800×600`, OS reduced-motion & high-contrast hooks, full 8-menu Apple HIG `NSMenu`, macOS Emacs URL-bar + Linux `Ctrl`/`Alt` parity, `Cmd/Ctrl+Shift+T` Undo Close Tab, polished microcopy, and **9/9 Vision UI captures verified PASS**.
+- **Stream 5A-Standards — Servo Wave 2 Patches (`76.4% → 82.2%`) & Speedometer Profiling ([docs/SPEEDOMETER_PROFILE.md](SPEEDOMETER_PROFILE.md)):**
+  - Landed upstream-first `patches/servo/{servo-script,servo-script-bindings,servo-net}` (`MPL-2.0` / `BSD-3-Clause` preserved) lifting standards conformance from **120/157 (76.4%) → 129/157 (82.2%)** (+9 probes, cutting P0 blockers from **`13 → 6`**): COOP/COEP + `crossOriginIsolated` + `SharedArrayBuffer` + `Atomics` + WASM shared-memory threads, WAAPI `Element.animate`, `Cache API`, `CSS.registerProperty`, and `createConicGradient`.
+  - Landed lazy `dom_bridge` injection & deferred `form_detector` scans (Lens 2 P1 #3), isolating **61.5–62.6%** sync `offsetHeight` layout flush + **28.5–29.4%** DOM create/append (`0.2%` pure JS, `0` GC spikes), lifting clean Speedometer to **`41,594.5`** (`+9.1%` vs Pass 4; isolated 5-run median `41,812`), min Warm Load **`5.63 ms`**, and holding **`0` dropped frames / `0` CPU readbacks**.
 
 ---
 
-## Pass 6 / Deferred — Linux Wayland Parity, v2 Linux Widevine & Web3 Wallets
+## Next Architecture Gate — ADR-0008: Unified Browser Co-Pilot & Two-Plane DOM/Wasm Plugins
 
-- **Linux Wayland Zero-Copy Compositing & Sandboxing (Milestone 0 Spike 2 & Linux Spike 3):**
-  - Export `DMA-BUF` FD + DRM format modifiers + `sync_file` fence over `SCM_RIGHTS` into GPUI's `wgpu` renderer via `wgpu-hal` Vulkan (`VK_KHR_external_memory_fd` + `VK_EXT_image_drm_format_modifier`, Path A) with `wl_subsurface` + `xdg_popup` fallback (Path B), verified at 1.25x/1.5x fractional HiDPI.
-  - Linux renderer confinement via unprivileged namespaces (`CLONE_NEWUSER`/`CLONE_NEWNET`/`CLONE_NEWPID`) + **Landlock LSM (ABI v4–v6)** + **seccomp-bpf** (`seccompiler`), packaged primarily as native distro packages and a Nix flake.
+Before Pass 7 implementation begins, author and ratify **ADR-0008** defining:
+- **Unified Browser Co-Pilot:** Single conversational surface uniting page understanding, safe multi-step MCP/agent execution, and on-demand malleable browser customization under one capability & HITL trust model.
+- **Two-Plane Plugin Architecture:** Clean separation between the **DOM/UI Presentation Plane** (isolated SpiderMonkey compartment / declarative CSS+DOM hooks) and the **Wasmtime Component Model Logic Plane** (capability-gated WIT host bindings, zero ambient authority, ephemeral store eviction).
+- **Security & Privacy Invariants:** Session taint propagation, default-deny network egress, password/cookie exfiltration bans, and verifiable Capability Diffs before activation.
+
+---
+
+## Pass 6 (Next Milestone) — Isolated SpiderMonkey Compartment, Speedometer Layout Optimization & Linux `knuth` VM Parity
+
+- **True Isolated JS Compartment & macOS Mach Handoff (Closing Remaining Architectural Review Items):**
+  - Upgrade userscripts and forged DOM plugins from closure-factory isolation to a dedicated SpiderMonkey isolated compartment (`evalInSandbox` / separate global realm) with structured-clone membrane (Lens 1 P0 #4 / P1 #11).
+  - Replace macOS `bootstrap_register2` / `--surface-server` CLI arg with direct parent-to-child Mach send-right inheritance (Lens 1 P1 #9) and convert cosmetic CSS IPC to non-blocking async prefetch (Lens 2 P1 #1).
+- **Speedometer Layout & DOM Hot-Path Optimization (`~41.8k → 60k+`):**
+  - Target the 91% bottleneck isolated in [docs/SPEEDOMETER_PROFILE.md](SPEEDOMETER_PROFILE.md): adaptive Rayon layout parallelism threshold (inline small dirty subtrees `< 512` nodes), fast-path single-line flexbox + lightweight `<input type="checkbox">` box construction, fast-path single-token `className` setter, and bulk `Node::remove_all_children` for `textContent = ''`.
+- **Linux Wayland Zero-Copy Compositing & Sandboxing (Verified on `knuth` Linux VM):**
+  - Export `DMA-BUF` FD + DRM format modifiers + `sync_file` fence over `SCM_RIGHTS` into GPUI's `wgpu` renderer via `wgpu-hal` Vulkan (`VK_KHR_external_memory_fd` + `VK_EXT_image_drm_format_modifier`, Path A) with `wl_subsurface` + `xdg_popup` fallback (Path B), verified at 1.25×/1.5× fractional HiDPI.
+  - Replace fail-closed Linux sandbox stub with unprivileged namespaces (`CLONE_NEWUSER`/`CLONE_NEWNET`/`CLONE_NEWPID`) + **Landlock LSM (ABI v4–v6)** + **seccomp-bpf** (`seccompiler`), packaged as native distro packages and a Nix flake.
+- **Secondary Open-Source Vaults & Wave 3 Standards:**
+  - Direct pure-Rust **KDBX4**, **Bitwarden / Vaultwarden**, and Unix **`pass`/`passage`** `CredentialProvider` backends; close `storage.cookie_store_api`, `media.mse_mediasource`, `css.container_queries`, and `css.subgrid`.
+
+---
+
+## Pass 7 — Malleable Browser Co-Pilot Build & Daily-Driver Polish
+
+- **Malleable Browser Co-Pilot (ADR-0008):** Ship the Unified Browser Co-Pilot and Two-Plane DOM/Wasm Plugin runtime enabling safe, instant natural-language site & chrome customization with live Capability Diffs, 1-click rollback, and `--safe-mode`.
+- **Remaining Daily-Driver & Accessibility Polish:** Vertical/Horizontal tabs toggle, Pinned Tabs, Split View, Workspaces/Profiles, Tab Search, Reader Mode, Print / Save-to-PDF, Per-Site Permissions UI, and native GPUI `NSAccessibility`/AT-SPI2 role bridging + remaining Pass 5 audit nits (`docs/UX_AUDIT_PASS5.md`).
 - **Optional v2 Linux In-Tab DRM Upgrade:** Upstream Servo MSE + W3C EME + `seccomp-bpf`-sandboxed minimal C++ Widevine L3 CDM ABI shim (`libwidevinecdm.so`, best-effort bonus keeping v1 handoff as guaranteed fallback).
-- **Deferred — Web3 Wallets (Solflare / EVM):** See [ADR 0007](adr/0007-deferred-web3-wallets.md). Zero Web3 code or `window.*` globals in Passes 1–4.
-- **Deferred — Windows Support:** GPUI (DirectX) and Servo both support Windows, leaving a clean future port once macOS and Linux hit v1 stability.
+- **Deferred:** Web3 Wallets ([ADR 0007](adr/0007-deferred-web3-wallets.md)) and Windows port (once macOS and Linux hit v1 stability).
+
+---
+
+## Engineering & Codebase Manageability Guardrails
+
+To keep the codebase crisp, auditable, and fast to iterate on for a 1–2 engineer team:
+1. **Per-File Modularity Budget (`~1,200 LOC` target / `1,500 LOC` hard ceiling):** Keep `browser-shell` and new subsystem files cohesive and under `~1,200 LOC` (`main.rs` stays a slim coordinator `< 1,500 LOC`); split proactively before any single file crosses the threshold.
+2. **Non-Regression Watermark Gates (Enforced Every Pass):**
+   - **Web Standards:** `>= 129/157 (82.2%)` PASS and `<= 6` P0 blockers (`scripts/compat_audit.py --browsers rust_browser`).
+   - **Quality & Safety:** `0` Clippy warnings (`-D warnings` across workspace + `servo-host`), `100%` passing unit/integration tests, `0/58` WCAG 2.1 AA contrast failures, and `scripts/check_licenses.py` PASS (`AGPL-3.0-only` first-party + `MPL-2.0` preserved in `patches/servo/`).
+   - **Performance & Zero-Copy:** `cpu_readback_count == 0`, `dropped_frames == 0`, `>= 119.5 FPS` on 120Hz scrolling, and non-regression on Startup / Warm Load / Speedometer / RSS.
+   - **Patchset Hygiene:** Keep `patches/servo/` strictly `< 15` atomic, upstreamable commits with live behavioral probes in `compat_audit.py`.

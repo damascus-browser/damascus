@@ -51,9 +51,9 @@ impl UserscriptPanelState {
     #[must_use]
     pub fn new(profile_dir: PathBuf, safe_mode: bool) -> Self {
         let status_message = if safe_mode {
-            "Safe Mode active (--safe-mode): all userscripts are bypassed.".to_owned()
+            "Safe Mode is on. All userscripts are paused.".to_owned()
         } else {
-            "Native ==UserScript== runtime ready (isolated world • @connect gated).".to_owned()
+            "Userscripts run sandboxed per site with explicit permission review.".to_owned()
         };
         Self {
             open: false,
@@ -95,6 +95,7 @@ impl UserscriptPanelState {
     }
 
     /// Opens or closes the Userscripts overlay from trusted chrome (`Cmd+Shift+P -> Userscripts`).
+    #[allow(dead_code)]
     pub fn toggle(&mut self) {
         self.open = !self.open;
         if self.open
@@ -335,6 +336,8 @@ pub fn render_userscript_overlay<FClose, FPreview, FApprove, FReject, FSafe>(
     state: &UserscriptPanelState,
     p: ChromePalette,
     top_offset: f32,
+    win_w: f32,
+    win_h: f32,
     on_close: FClose,
     on_preview: FPreview,
     on_approve: FApprove,
@@ -348,16 +351,22 @@ where
     FReject: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     FSafe: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 {
+    let modal_w = 560.0_f32.min((win_w - 32.0).max(280.0));
+    let modal_left = ((win_w - modal_w) * 0.5).max(16.0);
+    let modal_max_h = (win_h - top_offset - 36.0).max(220.0);
+
     let mut modal = div()
         .id("userscripts-overlay")
         .occlude()
         .absolute()
-        .top(px(top_offset + 18.0))
-        .left(px(150.0))
-        .w(px(600.0))
+        .top(px(top_offset + 14.0))
+        .left(px(modal_left))
+        .w(px(modal_w))
+        .max_h(px(modal_max_h))
+        .overflow_y_scroll()
         .p(px(16.0))
         .rounded(px(12.0))
-        .bg(p.toolbar_bg)
+        .bg(p.overlay_bg)
         .border_1()
         .border_color(if state.safe_mode {
             p.warning_border
@@ -382,11 +391,11 @@ where
                             div()
                                 .text_sm()
                                 .text_color(p.text_primary)
-                                .child("Native Userscripts (Tampermonkey / Greasemonkey)"),
+                                .child("Userscripts"),
                         )
                         .child(
                             div()
-                                .px(px(6.0))
+                                .px(px(7.0))
                                 .py(px(2.0))
                                 .rounded(px(4.0))
                                 .bg(if state.safe_mode {
@@ -401,21 +410,26 @@ where
                                     p.accent
                                 })
                                 .child(if state.safe_mode {
-                                    "SAFE MODE"
+                                    "Safe Mode"
                                 } else {
-                                    "ISOLATED WORLD"
+                                    "Sandboxed"
                                 }),
                         ),
                 )
                 .child(
                     div()
                         .id("userscripts-close-btn")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
                         .bg(p.pill_bg)
+                        .hover(|s| s.bg(p.pill_hover_bg))
+                        .border_1()
+                        .border_color(p.control_border)
+                        .flex()
+                        .items_center()
                         .text_xs()
-                        .text_color(p.text_muted)
+                        .text_color(p.text_primary)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, on_close)
                         .child("Close"),
@@ -423,13 +437,13 @@ where
         )
         .child(
             div()
-                .p(px(8.0))
+                .p(px(10.0))
                 .rounded(px(8.0))
                 .bg(p.pill_bg)
                 .text_xs()
                 .text_color(p.text_muted)
                 .child(format!(
-                    "Enabled userscripts: {}  •  Total installed: {}\n{}",
+                    "{} enabled • {} installed. {}",
                     state.active_script_count(),
                     state.installed_summaries.len(),
                     state.status_message
@@ -443,31 +457,36 @@ where
                 .child(
                     div()
                         .id("userscripts-preview-sample-btn")
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .h(px(30.0))
+                        .px(px(12.0))
                         .rounded(px(6.0))
                         .bg(p.accent_soft)
                         .border_1()
                         .border_color(p.accent)
+                        .flex()
+                        .items_center()
                         .text_xs()
                         .text_color(p.text_primary)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, on_preview)
-                        .child("Preview Sample .user.js Diff (Active Site)"),
+                        .child("Preview Sample Script for This Site"),
                 )
                 .child(
                     div()
                         .id("userscripts-safe-mode-btn")
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .h(px(30.0))
+                        .px(px(12.0))
                         .rounded(px(6.0))
                         .bg(p.pill_bg)
+                        .hover(|s| s.bg(p.pill_hover_bg))
                         .border_1()
                         .border_color(if state.safe_mode {
                             p.warning_border
                         } else {
-                            p.border
+                            p.control_border
                         })
+                        .flex()
+                        .items_center()
                         .text_xs()
                         .text_color(p.text_primary)
                         .cursor_pointer()
@@ -491,10 +510,10 @@ where
             .bg(if high_risk {
                 p.warning_bg
             } else {
-                p.overlay_bg
+                p.toolbar_bg
             })
             .border_1()
-            .border_color(if high_risk { p.danger } else { p.border })
+            .border_color(if high_risk { p.danger } else { p.control_border })
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -503,10 +522,10 @@ where
                     .text_xs()
                     .text_color(if high_risk { p.danger } else { p.text_primary })
                     .child(format!(
-                        ".user.js Capability Diff: '{}' v{} ({})",
+                        "Review Script Permissions: {} v{} ({})",
                         diff.name,
                         diff.new_version,
-                        if diff.is_upgrade { "UPGRADE" } else { "NEW INSTALL" }
+                        if diff.is_upgrade { "Update" } else { "New Script" }
                     )),
             );
 
@@ -528,32 +547,35 @@ where
                 .child(
                     div()
                         .id("userscript-approve-btn")
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .h(px(32.0))
+                        .px(px(12.0))
                         .rounded(px(6.0))
-                        .bg(p.accent_soft)
-                        .border_1()
-                        .border_color(p.success)
+                        .bg(p.accent)
+                        .flex()
+                        .items_center()
                         .text_xs()
-                        .text_color(p.text_primary)
+                        .text_color(p.on_accent)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, on_approve)
-                        .child("Approve & Install .user.js"),
+                        .child("Install Script"),
                 )
                 .child(
                     div()
                         .id("userscript-reject-btn")
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .h(px(32.0))
+                        .px(px(12.0))
                         .rounded(px(6.0))
                         .bg(p.pill_bg)
+                        .hover(|s| s.bg(p.pill_hover_bg))
                         .border_1()
                         .border_color(p.danger)
+                        .flex()
+                        .items_center()
                         .text_xs()
                         .text_color(p.danger)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, on_reject)
-                        .child("Reject"),
+                        .child("Decline"),
                 ),
         );
         modal = modal.child(diff_card);

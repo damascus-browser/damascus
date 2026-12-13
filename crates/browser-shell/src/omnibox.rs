@@ -23,6 +23,8 @@ actions!(
         OmniboxDelete,
         OmniboxLeft,
         OmniboxRight,
+        OmniboxWordLeft,
+        OmniboxWordRight,
         OmniboxUp,
         OmniboxDown,
         OmniboxSelectLeft,
@@ -30,6 +32,9 @@ actions!(
         OmniboxSelectAll,
         OmniboxHome,
         OmniboxEnd,
+        OmniboxKillToEnd,
+        OmniboxKillToStart,
+        OmniboxDeleteWordBackward,
         OmniboxCopy,
         OmniboxCut,
         OmniboxPaste,
@@ -278,6 +283,44 @@ impl OmniboxInput {
             .unwrap_or(self.content.len())
     }
 
+    fn previous_word_boundary(&self, offset: usize) -> usize {
+        let clamped = self.clamp_char_boundary(offset);
+        let prefix = &self.content[..clamped];
+        let mut iter = prefix.char_indices().rev().peekable();
+        while let Some(&(_, ch)) = iter.peek() {
+            if ch.is_alphanumeric() {
+                break;
+            }
+            iter.next();
+        }
+        let mut boundary = 0;
+        for (idx, ch) in iter {
+            if !ch.is_alphanumeric() {
+                boundary = idx + ch.len_utf8();
+                break;
+            }
+        }
+        boundary
+    }
+
+    fn next_word_boundary(&self, offset: usize) -> usize {
+        let clamped = self.clamp_char_boundary(offset);
+        let suffix = &self.content[clamped..];
+        let mut iter = suffix.char_indices().peekable();
+        while let Some(&(_, ch)) = iter.peek() {
+            if ch.is_alphanumeric() {
+                break;
+            }
+            iter.next();
+        }
+        for (idx, ch) in iter {
+            if !ch.is_alphanumeric() {
+                return clamped + idx;
+            }
+        }
+        self.content.len()
+    }
+
     fn offset_from_utf16(&self, offset: usize) -> usize {
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
@@ -381,6 +424,57 @@ impl OmniboxInput {
 
     fn on_end(&mut self, _: &OmniboxEnd, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.content.len(), window, cx);
+    }
+
+    fn on_word_left(&mut self, _: &OmniboxWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.previous_word_boundary(self.cursor_offset());
+        self.move_to(target, window, cx);
+    }
+
+    fn on_word_right(&mut self, _: &OmniboxWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.next_word_boundary(self.cursor_offset());
+        self.move_to(target, window, cx);
+    }
+
+    fn on_kill_to_end(
+        &mut self,
+        _: &OmniboxKillToEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cursor = self.cursor_offset();
+        if cursor < self.content.len() {
+            self.selected_range = cursor..self.content.len();
+            self.selection_reversed = false;
+            self.replace_text_in_range(None, "", window, cx);
+        }
+    }
+
+    fn on_kill_to_start(
+        &mut self,
+        _: &OmniboxKillToStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cursor = self.cursor_offset();
+        if cursor > 0 {
+            self.selected_range = 0..cursor;
+            self.selection_reversed = false;
+            self.replace_text_in_range(None, "", window, cx);
+        }
+    }
+
+    fn on_delete_word_backward(
+        &mut self,
+        _: &OmniboxDeleteWordBackward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            let target = self.previous_word_boundary(self.cursor_offset());
+            self.select_to(target, window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
     }
 
     fn on_backspace(
@@ -936,12 +1030,12 @@ impl Render for OmniboxInput {
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .flex_1()
-            .min_w(px(160.0))
-            .h(px(28.0))
+            .min_w(px(140.0))
+            .h(px(30.0))
             .px(px(10.0))
             .rounded(px(7.0))
             .bg(p.pill_bg)
-            .border_1()
+            .border_2()
             .border_color(if is_focused { p.accent } else { p.border })
             .flex()
             .items_center()
@@ -952,6 +1046,8 @@ impl Render for OmniboxInput {
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
+            .on_action(cx.listener(Self::on_word_left))
+            .on_action(cx.listener(Self::on_word_right))
             .on_action(cx.listener(Self::on_up))
             .on_action(cx.listener(Self::on_down))
             .on_action(cx.listener(Self::on_select_left))
@@ -959,6 +1055,9 @@ impl Render for OmniboxInput {
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_home))
             .on_action(cx.listener(Self::on_end))
+            .on_action(cx.listener(Self::on_kill_to_end))
+            .on_action(cx.listener(Self::on_kill_to_start))
+            .on_action(cx.listener(Self::on_delete_word_backward))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
@@ -973,11 +1072,12 @@ impl Render for OmniboxInput {
     }
 }
 
-/// Key bindings scoped to `"OmniboxInput"`.
+/// Key bindings scoped to `"OmniboxInput"` with full macOS Emacs URL-bar bindings
+/// (`Ctrl+A/E/K/U/W`, `Opt+Left/Right`, `Opt+Backspace`, `Cmd+Left/Right`) and Linux parity.
 #[must_use]
 pub fn omnibox_key_bindings() -> Vec<gpui::KeyBinding> {
     use gpui::KeyBinding;
-    vec![
+    let mut bindings = vec![
         KeyBinding::new("backspace", OmniboxBackspace, Some("OmniboxInput")),
         KeyBinding::new("delete", OmniboxDelete, Some("OmniboxInput")),
         KeyBinding::new("left", OmniboxLeft, Some("OmniboxInput")),
@@ -986,17 +1086,50 @@ pub fn omnibox_key_bindings() -> Vec<gpui::KeyBinding> {
         KeyBinding::new("down", OmniboxDown, Some("OmniboxInput")),
         KeyBinding::new("shift-left", OmniboxSelectLeft, Some("OmniboxInput")),
         KeyBinding::new("shift-right", OmniboxSelectRight, Some("OmniboxInput")),
-        KeyBinding::new("cmd-a", OmniboxSelectAll, Some("OmniboxInput")),
-        KeyBinding::new("ctrl-a", OmniboxSelectAll, Some("OmniboxInput")),
         KeyBinding::new("home", OmniboxHome, Some("OmniboxInput")),
         KeyBinding::new("end", OmniboxEnd, Some("OmniboxInput")),
-        KeyBinding::new("cmd-c", OmniboxCopy, Some("OmniboxInput")),
-        KeyBinding::new("cmd-x", OmniboxCut, Some("OmniboxInput")),
-        KeyBinding::new("cmd-v", OmniboxPaste, Some("OmniboxInput")),
         KeyBinding::new("enter", OmniboxSubmit, Some("OmniboxInput")),
         KeyBinding::new("shift-enter", OmniboxShiftSubmit, Some("OmniboxInput")),
         KeyBinding::new("escape", OmniboxEscape, Some("OmniboxInput")),
-    ]
+    ];
+
+    #[cfg(target_os = "macos")]
+    bindings.extend([
+        KeyBinding::new("cmd-a", OmniboxSelectAll, Some("OmniboxInput")),
+        KeyBinding::new("cmd-c", OmniboxCopy, Some("OmniboxInput")),
+        KeyBinding::new("cmd-x", OmniboxCut, Some("OmniboxInput")),
+        KeyBinding::new("cmd-v", OmniboxPaste, Some("OmniboxInput")),
+        KeyBinding::new("cmd-left", OmniboxHome, Some("OmniboxInput")),
+        KeyBinding::new("cmd-right", OmniboxEnd, Some("OmniboxInput")),
+        KeyBinding::new("alt-left", OmniboxWordLeft, Some("OmniboxInput")),
+        KeyBinding::new("alt-right", OmniboxWordRight, Some("OmniboxInput")),
+        KeyBinding::new("alt-backspace", OmniboxDeleteWordBackward, Some("OmniboxInput")),
+        // Native macOS Cocoa / Emacs text-field bindings
+        KeyBinding::new("ctrl-a", OmniboxHome, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-e", OmniboxEnd, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-b", OmniboxLeft, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-f", OmniboxRight, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-d", OmniboxDelete, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-k", OmniboxKillToEnd, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-u", OmniboxKillToStart, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-w", OmniboxDeleteWordBackward, Some("OmniboxInput")),
+    ]);
+
+    #[cfg(not(target_os = "macos"))]
+    bindings.extend([
+        KeyBinding::new("ctrl-a", OmniboxSelectAll, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-c", OmniboxCopy, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-x", OmniboxCut, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-v", OmniboxPaste, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-left", OmniboxWordLeft, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-right", OmniboxWordRight, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-backspace", OmniboxDeleteWordBackward, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-u", OmniboxKillToStart, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-k", OmniboxKillToEnd, Some("OmniboxInput")),
+        KeyBinding::new("ctrl-w", OmniboxDeleteWordBackward, Some("OmniboxInput")),
+    ]);
+
+    bindings
 }
 
 /// Helper to make a transparent placeholder `Hsla` when unused.

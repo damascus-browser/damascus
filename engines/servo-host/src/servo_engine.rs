@@ -157,6 +157,7 @@ struct TabWebViewState {
     autofill_nonce: String,
     webauthn_nonce: String,
     dom_bridge: DomBridgeState,
+    dom_bridge_injected: bool,
     top_level_url: Option<String>,
     last_url: String,
     last_nav: NavigationState,
@@ -1138,6 +1139,26 @@ impl SharedEngineState {
         self.next_bridge_token.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Lazily injects the top-level `window.__rustBrowserBridge` runtime into `wv` on the first
+    /// agent/DevTools RPC after a document navigation so normal browsing and benchmarks pay zero
+    /// bridge initialization cost on top-level documents.
+    fn ensure_dom_bridge_injected(&self, tab_id: TabId, wv: &WebView) {
+        let maybe_nonce = {
+            let mut tabs = self.tabs.borrow_mut();
+            tabs.get_mut(&tab_id).and_then(|tab| {
+                if tab.dom_bridge_injected {
+                    None
+                } else {
+                    tab.dom_bridge_injected = true;
+                    Some(tab.dom_bridge.bridge_nonce.clone())
+                }
+            })
+        };
+        if let Some(nonce) = maybe_nonce {
+            wv.evaluate_javascript(dom_bridge::build_dom_bridge_userscript(&nonce), |_| {});
+        }
+    }
+
     fn resolve_bridge_rpc_sync(
         &self,
         bridge_token: u64,
@@ -1589,6 +1610,7 @@ impl SharedEngineState {
         }
 
         for (request_id, tab_id, wv, options) in to_probe {
+            self.ensure_dom_bridge_injected(tab_id, &wv);
             let shared_cb = self.clone();
             wv.clone()
                 .evaluate_javascript(dom_bridge::build_wait_settled_probe_js(), move |res| {
@@ -1882,6 +1904,12 @@ impl WebViewDelegate for EngineWebViewDelegate {
                 webview.evaluate_javascript(build_mute_script(true), |_| {});
             }
         }
+        if matches!(status, LoadStatus::Started | LoadStatus::HeadParsed)
+            && let Some(tab_id) = self.shared.tab_id_for_webview(webview.id())
+            && let Some(tab) = self.shared.tabs.borrow_mut().get_mut(&tab_id)
+        {
+            tab.dom_bridge_injected = false;
+        }
         if matches!(status, LoadStatus::Complete)
             && self.shared.mark_constellation_ready_and_flush(&webview)
         {
@@ -2054,7 +2082,7 @@ impl WebViewDelegate for EngineWebViewDelegate {
                 build_eme_hook_script(&eme_nonce),
                 build_compat_document_all_script(),
                 build_w3c_standards_compat_script(),
-                dom_bridge::build_dom_bridge_userscript(&bridge_nonce),
+                dom_bridge::build_dom_bridge_subframe_userscript(&bridge_nonce),
                 form_detector::build_form_detector_userscript(&autofill_nonce),
                 form_detector::build_webauthn_hook_script(&webauthn_nonce),
             );
@@ -2110,6 +2138,7 @@ impl WebViewDelegate for EngineWebViewDelegate {
             autofill_nonce,
             webauthn_nonce,
             dom_bridge,
+            dom_bridge_injected: false,
             top_level_url: None,
             last_url: "about:blank".to_owned(),
             last_nav: NavigationState::default(),
@@ -3173,6 +3202,7 @@ fn handle_control_command(
                     });
                 });
             } else {
+                shared.ensure_dom_bridge_injected(tab_id, &wv);
                 let bridge_token = shared.alloc_bridge_token();
                 shared.pending_bridge_rpcs.borrow_mut().insert(
                     bridge_token,
@@ -3259,6 +3289,7 @@ fn handle_control_command(
                 wv.set_accessibility_active(true);
             }
 
+            shared.ensure_dom_bridge_injected(tab_id, &wv);
             let bridge_token = shared.alloc_bridge_token();
             shared.pending_bridge_rpcs.borrow_mut().insert(
                 bridge_token,
@@ -3322,6 +3353,7 @@ fn handle_control_command(
                 return true;
             };
 
+            shared.ensure_dom_bridge_injected(tab_id, &wv);
             let bridge_token = shared.alloc_bridge_token();
             shared.pending_bridge_rpcs.borrow_mut().insert(
                 bridge_token,
@@ -3839,6 +3871,7 @@ fn create_or_replace_tab(
         autofill_nonce,
         webauthn_nonce,
         dom_bridge,
+        dom_bridge_injected: false,
         top_level_url: (parsed_url.scheme() == "http" || parsed_url.scheme() == "https")
             .then(|| url_str.clone()),
         last_url: url_str,
@@ -3932,7 +3965,7 @@ fn build_webview_for_tab(
         build_eme_hook_script(&eme_nonce),
         build_compat_document_all_script(),
         build_w3c_standards_compat_script(),
-        dom_bridge::build_dom_bridge_userscript(&bridge_nonce),
+        dom_bridge::build_dom_bridge_subframe_userscript(&bridge_nonce),
         form_detector::build_form_detector_userscript(&autofill_nonce),
         form_detector::build_webauthn_hook_script(&webauthn_nonce),
     );
@@ -3978,6 +4011,7 @@ fn build_webview_for_tab(
             }
             tab.suspended = false;
             tab.constellation_ready = false;
+            tab.dom_bridge_injected = false;
             tab.pending_navigation = None;
         }
     }
@@ -4157,6 +4191,7 @@ fn set_tab_suspended(
             tab.mute_script = None;
             tab.animating = false;
             tab.constellation_ready = false;
+            tab.dom_bridge_injected = false;
             tab.pending_navigation = None;
             tab.suspended = true;
         }

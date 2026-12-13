@@ -54,6 +54,20 @@ impl Default for TabParkingPolicy {
     }
 }
 
+/// Metadata preserved for recently closed non-ephemeral tabs (`Cmd+Shift+T` Undo Close Tab).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClosedTabRecord {
+    pub url: String,
+    pub title: String,
+    pub container_id: ContainerId,
+    pub engine_kind: EngineKind,
+    pub zoom_factor: f32,
+    pub pinned: bool,
+    pub muted: bool,
+}
+
+const MAX_CLOSED_TABS_HISTORY: usize = 25;
+
 /// Deterministic manager for open tabs, tab groups, and atomic session persistence.
 #[derive(Clone, Debug)]
 pub struct TabManager {
@@ -62,6 +76,7 @@ pub struct TabManager {
     active_tab_id: TabId,
     default_engine: EngineKind,
     last_activity: HashMap<TabId, Instant>,
+    closed_tabs: Vec<ClosedTabRecord>,
     #[allow(dead_code)] // M4 tab parking policy wired into main.rs in M5
     parking_policy: TabParkingPolicy,
 }
@@ -86,6 +101,7 @@ impl TabManager {
             active_tab_id,
             default_engine,
             last_activity,
+            closed_tabs: Vec::new(),
             parking_policy: TabParkingPolicy::default(),
         }
     }
@@ -119,6 +135,7 @@ impl TabManager {
             active_tab_id,
             default_engine,
             last_activity,
+            closed_tabs: Vec::new(),
             parking_policy: TabParkingPolicy::default(),
         }
     }
@@ -245,12 +262,34 @@ impl TabManager {
     }
 
     /// Closes `tab_id`. If it was the last remaining tab, opens a fresh default tab so
-    /// the shell never enters a zero-tab state.
+    /// the shell never enters a zero-tab state. Non-ephemeral closed tabs are pushed onto
+    /// the bounded Undo Close Tab stack (`Cmd+Shift+T`).
     pub fn close_tab(&mut self, tab_id: TabId) -> Option<CloseTabOutcome> {
         let idx = self.tabs.iter().position(|t| t.id == tab_id)?;
         let removed_group_id = self.remove_tab_from_groups(tab_id);
-        self.tabs.remove(idx);
+        let removed = self.tabs.remove(idx);
         self.last_activity.remove(&tab_id);
+
+        // Preserve non-ephemeral tabs with a real URL on the Undo Close Tab stack;
+        // ephemeral/private tabs are never recorded to uphold zero-trace privacy.
+        if !removed.container_id.is_ephemeral()
+            && !removed.nav.url.trim().is_empty()
+            && removed.nav.url != "about:blank"
+        {
+            self.closed_tabs.push(ClosedTabRecord {
+                url: removed.nav.url,
+                title: removed.nav.title,
+                container_id: removed.container_id,
+                engine_kind: removed.engine_kind,
+                zoom_factor: removed.zoom_factor,
+                pinned: removed.pinned,
+                muted: removed.muted,
+            });
+            if self.closed_tabs.len() > MAX_CLOSED_TABS_HISTORY {
+                let excess = self.closed_tabs.len() - MAX_CLOSED_TABS_HISTORY;
+                self.closed_tabs.drain(..excess);
+            }
+        }
 
         if self.tabs.is_empty() {
             let fresh_id = TabId::new();
@@ -736,6 +775,46 @@ impl TabManager {
         Ok(Self::from_snapshot(snapshot, default_engine))
     }
 
+    /// Pops the most recently closed non-ephemeral tab for `Cmd+Shift+T` / `Ctrl+Shift+T`.
+    pub fn pop_closed_tab(&mut self) -> Option<ClosedTabRecord> {
+        self.closed_tabs.pop()
+    }
+
+    /// Number of recently closed non-ephemeral tabs available to reopen.
+    #[must_use]
+    pub fn closed_tab_count(&self) -> usize {
+        self.closed_tabs.len()
+    }
+
+    /// Resolves a 1-based browser shortcut slot (`Cmd+1..9`): slots `1..=8` map directly to
+    /// tab indices `0..=7`, while slot `9` jumps to the last tab (matching Safari/Chrome/Firefox).
+    #[must_use]
+    pub fn tab_id_for_slot(&self, slot_1_based: usize) -> Option<TabId> {
+        if self.tabs.is_empty() || slot_1_based == 0 {
+            return None;
+        }
+        if slot_1_based >= 9 {
+            return self.tabs.last().map(|t| t.id);
+        }
+        self.tabs.get(slot_1_based - 1).map(|t| t.id)
+    }
+
+    /// Returns the previous (`delta < 0`) or next (`delta > 0`) tab ID wrapping cleanly.
+    #[must_use]
+    pub fn adjacent_tab_id(&self, delta: isize) -> Option<TabId> {
+        if self.tabs.len() <= 1 {
+            return None;
+        }
+        let cur = self
+            .tabs
+            .iter()
+            .position(|t| t.id == self.active_tab_id)
+            .unwrap_or(0);
+        let len = self.tabs.len() as isize;
+        let next = (cur as isize + delta).rem_euclid(len) as usize;
+        self.tabs.get(next).map(|t| t.id)
+    }
+
     fn remove_tab_from_groups(&mut self, tab_id: TabId) -> Option<TabGroupId> {
         let mut removed_group = None;
         for group in &mut self.groups {
@@ -1073,5 +1152,47 @@ mod tests {
         assert_eq!(woken.lifecycle, TabLifecycleState::Background);
         assert_eq!(woken.nav.url, "https://old1.example/article");
         assert!(woken.nav.can_go_back);
+    }
+
+    #[test]
+    fn undo_close_tab_excludes_ephemeral_and_slot_jump_handles_9_as_last() {
+        let mut mgr = TabManager::new(EngineKind::Servo, "https://first.example/");
+        let t1 = mgr.active_tab_id();
+        let t2 = mgr.new_tab(
+            ContainerId::work(),
+            EngineKind::Servo,
+            "https://work.example/doc",
+            true,
+        );
+        let t_eph = mgr.new_tab(
+            ContainerId::ephemeral(),
+            EngineKind::Servo,
+            "https://secret.example/private",
+            true,
+        );
+        let t3 = mgr.new_tab(
+            ContainerId::default_container(),
+            EngineKind::Servo,
+            "https://last.example/",
+            true,
+        );
+
+        assert_eq!(mgr.tab_id_for_slot(1), Some(t1));
+        assert_eq!(mgr.tab_id_for_slot(2), Some(t2));
+        assert_eq!(mgr.tab_id_for_slot(9), Some(t3));
+        assert_eq!(mgr.adjacent_tab_id(1), Some(t1));
+        assert_eq!(mgr.adjacent_tab_id(-1), Some(t_eph));
+
+        // Closing ephemeral tab must NOT push onto closed-tab undo stack.
+        let _ = mgr.close_tab(t_eph);
+        assert_eq!(mgr.closed_tab_count(), 0);
+
+        // Closing non-ephemeral Work tab pushes cleanly onto closed-tab stack.
+        let _ = mgr.close_tab(t2);
+        assert_eq!(mgr.closed_tab_count(), 1);
+        let popped = mgr.pop_closed_tab().expect("closed work tab");
+        assert_eq!(popped.url, "https://work.example/doc");
+        assert_eq!(popped.container_id, ContainerId::work());
+        assert_eq!(mgr.closed_tab_count(), 0);
     }
 }

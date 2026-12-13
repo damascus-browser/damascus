@@ -30,7 +30,7 @@ impl MlUiState {
             replay_key_path: profile_dir.join("ml_replay.key"),
             filter: None,
             cached_replay_entry_count: 0,
-            last_status: "Tier-1 always-on • Tier-2 Laya lazy/idle-evicted".to_owned(),
+            last_status: "Balanced: fast CPU filtering with deep on-device checks when needed.".to_owned(),
             total_wiped_entries: 0,
         }
     }
@@ -97,11 +97,11 @@ impl MlUiState {
             guard.set_power_mode(mode);
         }
         self.last_status = match mode {
-            PowerMode::Eco => "ML Power Mode: Eco (Tier 0+1 CPU only; Tier-2 Laya disabled)".to_owned(),
+            PowerMode::Eco => "Eco: lowest battery use with fast CPU-only filtering.".to_owned(),
             PowerMode::Balanced => {
-                "ML Power Mode: Balanced (Tier-2 Laya lazy-loaded & idle-evicted)".to_owned()
+                "Balanced: fast CPU filtering with deep on-device checks when needed.".to_owned()
             }
-            PowerMode::Max => "ML Power Mode: Max (Tier-2 Laya kept resident for lowest latency)".to_owned(),
+            PowerMode::Max => "Max: deep on-device filter kept ready for lowest latency.".to_owned(),
         };
         self.last_status.clone()
     }
@@ -173,13 +173,13 @@ where
                     div()
                         .text_xs()
                         .text_color(p.text_primary)
-                        .child("System-1 ML Power Mode"),
+                        .child("On-Device Ad & Threat Filter"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child(format!("{mode_label} • {} replay", state.replay_entry_count())),
+                        .child(format!("{mode_label} • {} saved", state.replay_entry_count())),
                 ),
         )
         .child(
@@ -200,14 +200,16 @@ where
                     div()
                         .id(("ml-power-mode", idx))
                         .flex_1()
-                        .py(px(4.0))
+                        .h(px(28.0))
                         .rounded(px(6.0))
                         .bg(if is_sel { p.accent_soft } else { p.pill_bg })
                         .border_1()
-                        .border_color(if is_sel { p.accent } else { p.border })
+                        .border_color(if is_sel { p.accent } else { p.control_border })
                         .flex()
+                        .items_center()
                         .justify_center()
                         .text_xs()
+                        .text_color(if is_sel { p.accent } else { p.text_primary })
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb(mode, window, cx);
@@ -218,17 +220,21 @@ where
         .child(
             div()
                 .id("ml-wipe-replay-btn")
-                .px(px(8.0))
-                .py(px(5.0))
+                .h(px(28.0))
+                .px(px(10.0))
                 .rounded(px(6.0))
                 .bg(p.pill_bg)
+                .hover(|s| s.bg(p.pill_hover_bg))
                 .border_1()
-                .border_color(p.border)
+                .border_color(p.control_border)
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_xs()
                 .text_color(p.text_primary)
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, on_wipe_replay)
-                .child("Wipe Encrypted ML Replay Store"),
+                .child("Erase Local Learning Data"),
         )
         .child(
             div()

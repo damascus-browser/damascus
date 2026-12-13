@@ -23,6 +23,7 @@ pub struct ShellCliOptions {
     pub mute_audio: bool,
     pub smoke_test: bool,
     pub safe_mode: bool,
+    pub window_size: Option<(u32, u32)>,
 }
 
 impl ShellCliOptions {
@@ -75,6 +76,19 @@ impl ShellCliOptions {
                 }
                 "--safe-mode" => {
                     out.safe_mode = true;
+                }
+                "--window-size" => {
+                    let raw = iter.next().context("missing WxH value for --window-size")?;
+                    let (w_str, h_str) = raw
+                        .split_once('x')
+                        .or_else(|| raw.split_once('X'))
+                        .with_context(|| format!("invalid --window-size '{raw}'; expected WxH"))?;
+                    let w: u32 = w_str.parse().context("invalid window width")?;
+                    let h: u32 = h_str.parse().context("invalid window height")?;
+                    if w < 320 || h < 240 {
+                        bail!("--window-size must be at least 320x240, got {w}x{h}");
+                    }
+                    out.window_size = Some((w, h));
                 }
                 other => bail!("unknown browser-shell flag: {other}"),
             }
@@ -345,6 +359,19 @@ pub enum ScenarioStep {
     ShowAutofillDemo {
         origin: String,
         field_rect: BoundingBox,
+    },
+    SetForgeOverlay {
+        open: bool,
+        #[serde(default)]
+        preview: bool,
+    },
+    SetUserscriptOverlay {
+        open: bool,
+        #[serde(default)]
+        preview: bool,
+    },
+    SetDevtoolsOpen {
+        open: bool,
     },
     CaptureWindow {
         path: PathBuf,

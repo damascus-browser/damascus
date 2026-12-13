@@ -233,13 +233,17 @@ where
                 .child(
                     div()
                         .id("autofill-dismiss-btn")
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
+                        .size(px(28.0))
+                        .rounded(px(6.0))
                         .bg(palette.pill_bg)
                         .hover(|s| s.bg(palette.pill_hover_bg))
+                        .border_1()
+                        .border_color(palette.control_border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .text_xs()
-                        .text_color(palette.text_muted)
+                        .text_color(palette.text_primary)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             dismiss_cb(AutofillAction::Dismiss, window, cx);
@@ -310,6 +314,10 @@ where
         }
         VaultStatus::Unlocked { .. } => {
             if state.entries.is_empty() && !state.has_passkey_request {
+                let host = url::Url::parse(&state.origin)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| state.origin.clone());
                 popover = popover.child(
                     div()
                         .px(px(8.0))
@@ -318,7 +326,7 @@ where
                         .bg(palette.pill_bg)
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child("No matching credentials found for this origin."),
+                        .child(format!("No saved logins for {host}.")),
                 );
             } else {
                 for (idx, entry) in state.entries.iter().take(5).enumerate() {

@@ -16,12 +16,55 @@ pub const fn window_appearance_to_resolved(appearance: WindowAppearance) -> Reso
     }
 }
 
-/// Manages browser chrome theme mode, live OS appearance tracking, and per-site web color scheme.
+/// Detects OS reduced-motion preference (macOS `NSWorkspace` or `RUST_BROWSER_REDUCED_MOTION=1`).
+#[must_use]
+pub fn detect_os_reduced_motion() -> bool {
+    if let Ok(val) = std::env::var("RUST_BROWSER_REDUCED_MOTION")
+        && matches!(val.trim(), "1" | "true" | "yes")
+    {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWorkspace;
+        let ws = NSWorkspace::sharedWorkspace();
+        ws.accessibilityDisplayShouldReduceMotion()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Detects OS increased-contrast preference (macOS `NSWorkspace` or `RUST_BROWSER_HIGH_CONTRAST=1`).
+#[must_use]
+pub fn detect_os_high_contrast() -> bool {
+    if let Ok(val) = std::env::var("RUST_BROWSER_HIGH_CONTRAST")
+        && matches!(val.trim(), "1" | "true" | "yes")
+    {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWorkspace;
+        let ws = NSWorkspace::sharedWorkspace();
+        ws.accessibilityDisplayShouldIncreaseContrast()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Manages browser chrome theme mode, live OS appearance tracking, OS accessibility display
+/// preferences (reduced motion / increased contrast), and per-site web color scheme.
 #[derive(Clone, Debug)]
 pub struct ThemeManager {
     pub mode: ThemeMode,
     pub os_appearance: ResolvedTheme,
     pub domain_policy: DomainPolicy,
+    pub reduced_motion: bool,
+    pub high_contrast: bool,
 }
 
 impl ThemeManager {
@@ -31,7 +74,26 @@ impl ThemeManager {
             mode: ThemeMode::System,
             os_appearance: initial_os_appearance,
             domain_policy: DomainPolicy::new(EngineKind::Servo, WebColorSchemePolicy::MirrorOs),
+            reduced_motion: detect_os_reduced_motion(),
+            high_contrast: detect_os_high_contrast(),
         }
+    }
+
+    /// Refreshes OS reduced-motion and increased-contrast flags (called on appearance updates).
+    /// Returns `true` if either accessibility display flag changed.
+    pub fn refresh_os_accessibility(&mut self) -> bool {
+        let next_rm = detect_os_reduced_motion();
+        let next_hc = detect_os_high_contrast();
+        let changed = next_rm != self.reduced_motion || next_hc != self.high_contrast;
+        self.reduced_motion = next_rm;
+        self.high_contrast = next_hc;
+        changed
+    }
+
+    /// Returns whether OS reduced-motion mode is active.
+    #[must_use]
+    pub const fn prefers_reduced_motion(&self) -> bool {
+        self.reduced_motion
     }
 
     /// Updates the observed OS appearance (called from `window.observe_window_appearance`).
@@ -79,14 +141,14 @@ impl ThemeManager {
         }
     }
 
-    /// Returns the GPUI color palette for the active chrome theme.
+    /// Returns the GPUI color palette for the active chrome theme, honoring OS high-contrast mode.
     #[must_use]
     pub fn palette(&self) -> ChromePalette {
-        ChromePalette::for_theme(self.resolved_chrome())
+        ChromePalette::for_theme_with_contrast(self.resolved_chrome(), self.high_contrast)
     }
 }
 
-/// High-contrast, legible GPUI color tokens for Light and Dark browser chrome.
+/// WCAG 2.1 AA-verified GPUI color tokens for Light and Dark browser chrome.
 #[derive(Clone, Copy, Debug)]
 pub struct ChromePalette {
     pub theme: ResolvedTheme,
@@ -99,64 +161,102 @@ pub struct ChromePalette {
     pub tab_active_bg: Rgba,
     pub tab_inactive_bg: Rgba,
     pub border: Rgba,
+    /// Interactive UI control border (`>= 3.0:1` contrast per WCAG 2.1 SC 1.4.11).
+    pub control_border: Rgba,
     pub text_primary: Rgba,
     pub text_muted: Rgba,
     pub accent: Rgba,
     pub accent_soft: Rgba,
+    /// High-contrast foreground text on solid `accent` fills (`>= 7.0:1`).
+    pub on_accent: Rgba,
     pub success: Rgba,
     pub danger: Rgba,
+    /// Solid destructive CTA background (`>= 4.8:1` with `danger_solid_fg`).
+    pub danger_solid_bg: Rgba,
+    pub danger_solid_fg: Rgba,
     pub warning_bg: Rgba,
     pub warning_border: Rgba,
     pub selection_bg: Hsla,
 }
 
 impl ChromePalette {
+    #[allow(dead_code)]
     #[must_use]
     pub fn for_theme(theme: ResolvedTheme) -> Self {
-        match theme {
+        Self::for_theme_with_contrast(theme, false)
+    }
+
+    #[must_use]
+    pub fn for_theme_with_contrast(theme: ResolvedTheme, high_contrast: bool) -> Self {
+        let mut p = match theme {
             ResolvedTheme::Dark => Self {
                 theme,
-                titlebar_bg: rgba(0x13161ee8),
+                titlebar_bg: rgba(0x13161ef0),
                 toolbar_bg: rgb(0x1b1f29),
                 overlay_bg: rgb(0x1f2533),
                 surface_bg: rgb(0x14171e),
                 pill_bg: rgb(0x252b38),
                 pill_hover_bg: rgb(0x303849),
                 tab_active_bg: rgb(0x262d3d),
-                tab_inactive_bg: rgb(0x1a1e28),
+                tab_inactive_bg: rgb(0x181c26),
                 border: rgb(0x2f3646),
+                control_border: rgb(0x6b7a94),
                 text_primary: rgb(0xedf1f7),
                 text_muted: rgb(0x9aa4b8),
                 accent: rgb(0x38bdf8),
                 accent_soft: rgba(0x38bdf828),
+                on_accent: rgb(0x0f172a),
                 success: rgb(0x34d399),
                 danger: rgb(0xf87171),
+                danger_solid_bg: rgb(0xdc2626),
+                danger_solid_fg: rgb(0xffffff),
                 warning_bg: rgb(0x2c2214),
                 warning_border: rgb(0xf59e0b),
                 selection_bg: rgba(0x38bdf844).into(),
             },
             ResolvedTheme::Light => Self {
                 theme,
-                titlebar_bg: rgba(0xf1f4f9eb),
+                titlebar_bg: rgba(0xe2e8f2f0),
                 toolbar_bg: rgb(0xffffff),
                 overlay_bg: rgb(0xffffff),
                 surface_bg: rgb(0xf7f8fa),
                 pill_bg: rgb(0xe8edf5),
                 pill_hover_bg: rgb(0xdbe3f0),
                 tab_active_bg: rgb(0xffffff),
-                tab_inactive_bg: rgb(0xe7ecf4),
-                border: rgb(0xd0d7e4),
+                tab_inactive_bg: rgb(0xdde4ef),
+                border: rgb(0xc4cddc),
+                control_border: rgb(0x748094),
                 text_primary: rgb(0x141924),
-                text_muted: rgb(0x525d72),
-                accent: rgb(0x0284c7),
-                accent_soft: rgba(0x0284c722),
-                success: rgb(0x059669),
-                danger: rgb(0xdc2626),
+                text_muted: rgb(0x4b566b),
+                accent: rgb(0x035b8a),
+                accent_soft: rgba(0x035b8a1f),
+                on_accent: rgb(0xffffff),
+                success: rgb(0x046346),
+                danger: rgb(0xb91c1c),
+                danger_solid_bg: rgb(0xb91c1c),
+                danger_solid_fg: rgb(0xffffff),
                 warning_bg: rgb(0xfffbeb),
-                warning_border: rgb(0xd97706),
-                selection_bg: rgba(0x0284c738).into(),
+                warning_border: rgb(0x92400e),
+                selection_bg: rgba(0x035b8a38).into(),
             },
+        };
+        if high_contrast {
+            match theme {
+                ResolvedTheme::Dark => {
+                    p.border = rgb(0x7c8ca8);
+                    p.control_border = rgb(0x9cb0d0);
+                    p.text_primary = rgb(0xffffff);
+                    p.text_muted = rgb(0xcbd5e1);
+                }
+                ResolvedTheme::Light => {
+                    p.border = rgb(0x526075);
+                    p.control_border = rgb(0x334155);
+                    p.text_primary = rgb(0x000000);
+                    p.text_muted = rgb(0x334155);
+                }
+            }
         }
+        p
     }
 }
 
@@ -190,14 +290,14 @@ pub fn container_badge_style(container_id: &ContainerId, theme: ResolvedTheme) -
         )),
         "work" => Some((
             match theme {
-                ResolvedTheme::Light => rgb(0xd97706),
+                ResolvedTheme::Light => rgb(0x92400e),
                 ResolvedTheme::Dark => rgb(0xfbbf24),
             },
             "Work".to_owned(),
         )),
         "shopping" => Some((
             match theme {
-                ResolvedTheme::Light => rgb(0x059669),
+                ResolvedTheme::Light => rgb(0x046346),
                 ResolvedTheme::Dark => rgb(0x34d399),
             },
             "Shopping".to_owned(),
@@ -265,5 +365,46 @@ mod tests {
         assert_ne!(w.0, s.0);
         assert_ne!(s.0, e.0);
         assert_eq!(e.1, "Private");
+    }
+
+    fn relative_luminance(c: Rgba) -> f64 {
+        fn lin(ch: f32) -> f64 {
+            let v = f64::from(ch);
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast_ratio(a: Rgba, b: Rgba) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn wcag_aa_contrast_verified_for_light_and_dark_palettes() {
+        for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+            let p = ChromePalette::for_theme(theme);
+            assert!(contrast_ratio(p.text_primary, p.toolbar_bg) >= 4.5);
+            assert!(contrast_ratio(p.text_primary, p.pill_bg) >= 4.5);
+            assert!(contrast_ratio(p.text_muted, p.toolbar_bg) >= 4.5);
+            assert!(contrast_ratio(p.text_muted, p.pill_bg) >= 4.5);
+            assert!(contrast_ratio(p.accent, p.toolbar_bg) >= 4.5);
+            assert!(contrast_ratio(p.accent, p.pill_bg) >= 4.5);
+            assert!(contrast_ratio(p.on_accent, p.accent) >= 4.5);
+            assert!(contrast_ratio(p.success, p.toolbar_bg) >= 4.5);
+            assert!(contrast_ratio(p.success, p.pill_bg) >= 4.5);
+            assert!(contrast_ratio(p.danger, p.toolbar_bg) >= 4.5);
+            assert!(contrast_ratio(p.danger, p.pill_bg) >= 4.5);
+            assert!(contrast_ratio(p.danger_solid_fg, p.danger_solid_bg) >= 4.5);
+            assert!(contrast_ratio(p.warning_border, p.warning_bg) >= 4.5);
+            assert!(contrast_ratio(p.control_border, p.toolbar_bg) >= 3.0);
+            assert!(contrast_ratio(p.control_border, p.pill_bg) >= 3.0);
+        }
     }
 }
