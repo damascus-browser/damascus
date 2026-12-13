@@ -24,6 +24,23 @@ pub struct FingerprintConfig {
     pub script_js: Option<String>,
 }
 
+/// Execution world for JavaScript evaluation in the engine (ADR-0008 v2.1).
+///
+/// `ShellToEngine::EvalJs` always executes in [`EvalWorld::Main`]; isolated userscript worlds
+/// are registered strictly out-of-band via `ShellToEngine::SetUserscripts` and never selected
+/// by in-band comment sentinels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvalWorld {
+    Main,
+    Isolated { script_id: String },
+}
+
+/// Returns `true` when `script` starts with the engine's reserved `/* __RB_` sentinel prefix
+/// (after leading whitespace) and must be rejected in [`EvalWorld::Main`].
+pub fn is_reserved_engine_sentinel(script: &str) -> bool {
+    script.trim_start().starts_with("/* __RB_")
+}
+
 /// Serialized userscript payload prepared for Stage 4B `ShellToEngine::SetUserscripts`
 /// isolated-world injection wiring.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -684,5 +701,21 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn eval_world_and_reserved_sentinel_detection() {
+        assert_eq!(EvalWorld::Main, EvalWorld::Main);
+        assert_ne!(
+            EvalWorld::Main,
+            EvalWorld::Isolated {
+                script_id: "demo".to_owned()
+            }
+        );
+        assert!(is_reserved_engine_sentinel("/* __RB_ENGINE_WAKE__ */"));
+        assert!(is_reserved_engine_sentinel(
+            " \n\t/* __RB_ISOLATED_USERSCRIPT__:{\"script_id\":\"x\"} */"
+        ));
+        assert!(!is_reserved_engine_sentinel("1 + 1 /* __RB_ENGINE_WAKE__ */"));
     }
 }

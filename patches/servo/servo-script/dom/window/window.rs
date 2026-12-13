@@ -36,7 +36,7 @@ use js::context::{JSContext, NoGC};
 use js::conversions::ToJSValConvertible;
 use js::glue::DumpJSStack;
 use js::jsapi::{
-    GCReason, GetObjectRealmOrNull, Heap, JSContext as RawJSContext, JSObject, SetRealmPrincipals,
+    GCReason, GetObjectRealmOrNull, JSContext as RawJSContext, JSObject, SetRealmPrincipals,
 };
 use js::jsval::{NullValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
@@ -454,18 +454,14 @@ pub(crate) struct Window {
     #[conditional_malloc_size_of]
     user_scripts: Rc<Vec<UserScript>>,
 
-    /// Lazily created isolated SpiderMonkey global (`NewCompartmentAndZone`) for userscripts.
+    /// Plane A isolated userscript worlds (one SpiderMonkey compartment per userscript, capped
+    /// at `MAX_ISOLATED_WORLDS_PER_WINDOW`). Page-equivalent trust; see `dom/userscripts.rs`.
     #[ignore_malloc_size_of = "mozjs"]
-    isolated_userscript_global: DomRefCell<Option<Box<Heap<*mut JSObject>>>>,
+    isolated_worlds: DomRefCell<Vec<crate::dom::userscripts::IsolatedWorld>>,
 
-    /// Compartment-private `{ invoke, resolve }` harness held strictly in Rust (never on `window`).
+    /// Page Web API values snapshotted once per document for forwarding into isolated worlds.
     #[ignore_malloc_size_of = "mozjs"]
-    isolated_userscript_harness: DomRefCell<Option<Box<Heap<*mut JSObject>>>>,
-
-    /// RAII cleanup guard removing the isolated global pointer from the thread-local lookup table.
-    #[no_trace]
-    #[ignore_malloc_size_of = "small guard"]
-    isolated_userscript_guard: DomRefCell<Option<crate::dom::userscripts::IsolatedGlobalGuard>>,
+    isolated_api_snapshot: DomRefCell<Vec<crate::dom::userscripts::ApiSnapshotEntry>>,
 
     /// Window's GL context from application
     #[no_trace]
@@ -906,22 +902,16 @@ impl Window {
         &self.user_scripts
     }
 
-    pub(crate) fn isolated_userscript_global(
+    pub(crate) fn isolated_worlds(
         &self,
-    ) -> &DomRefCell<Option<Box<Heap<*mut JSObject>>>> {
-        &self.isolated_userscript_global
+    ) -> &DomRefCell<Vec<crate::dom::userscripts::IsolatedWorld>> {
+        &self.isolated_worlds
     }
 
-    pub(crate) fn isolated_userscript_harness(
+    pub(crate) fn isolated_api_snapshot(
         &self,
-    ) -> &DomRefCell<Option<Box<Heap<*mut JSObject>>>> {
-        &self.isolated_userscript_harness
-    }
-
-    pub(crate) fn isolated_userscript_guard(
-        &self,
-    ) -> &DomRefCell<Option<crate::dom::userscripts::IsolatedGlobalGuard>> {
-        &self.isolated_userscript_guard
+    ) -> &DomRefCell<Vec<crate::dom::userscripts::ApiSnapshotEntry>> {
+        &self.isolated_api_snapshot
     }
 
     pub(crate) fn get_player_context(&self) -> WindowGLContext {
@@ -4349,9 +4339,8 @@ impl Window {
             exists_mut_observer: Cell::new(false),
             paint_api,
             user_scripts,
-            isolated_userscript_global: DomRefCell::new(None),
-            isolated_userscript_harness: DomRefCell::new(None),
-            isolated_userscript_guard: DomRefCell::new(None),
+            isolated_worlds: DomRefCell::new(Vec::new()),
+            isolated_api_snapshot: DomRefCell::new(Vec::new()),
             player_context,
             throttled: Cell::new(false),
             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),

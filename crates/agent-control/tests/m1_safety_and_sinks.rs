@@ -862,3 +862,44 @@ async fn laya_guard_screens_prompt_injection_gates_tool_calls_and_isolates_plugi
             .unwrap_or(false);
     assert!(rejected, "expected MCP forge_plugin call to be rejected, got {mcp_resp}");
 }
+
+#[tokio::test]
+async fn eval_js_dispatch_rejects_legacy_userscript_sentinels_before_bridge() {
+    let bridge = Arc::new(SafetyMockBridge::new(SinkDecision::AllowOnce));
+    let service = AgentControlService::new(bridge.clone(), SafetyPolicy::default());
+    let claims = service
+        .auth()
+        .issue_token("eval-agent", default_agent_scopes(), None, None)
+        .claims;
+
+    for sentinel_script in [
+        "/* __RB_ISOLATED_USERSCRIPT__:evil */\nGM_getValue('tok')",
+        "/* __RB_SUBFRAME_ONLY__ */\n1",
+        "/* __RB_GM_FLUSH__ */",
+        "/* rust-browser isolated userscript world: stolen */\n1",
+    ] {
+        let err = service
+            .dispatch(
+                &claims,
+                "eval_js",
+                json!({ "tab_id": bridge.tab_id, "script": sentinel_script }),
+            )
+            .await
+            .expect_err("eval_js must reject legacy userscript sentinels");
+        assert!(
+            matches!(err, DispatchError::InvalidParams(ref m) if m.contains("EvalWorld::Main")),
+            "unexpected error for '{sentinel_script}': {err:?}"
+        );
+    }
+
+    // Normal EvalWorld::Main script still succeeds.
+    let ok = service
+        .dispatch(
+            &claims,
+            "eval_js",
+            json!({ "tab_id": bridge.tab_id, "script": "1 + 1" }),
+        )
+        .await
+        .expect("normal eval_js should succeed");
+    assert!(ok.is_string());
+}

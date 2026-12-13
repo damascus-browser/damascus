@@ -1430,7 +1430,7 @@ fn main() -> anyhow::Result<()> {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Rust Browser")),
+                    title: Some(SharedString::from("Rustinet Explorer")),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(14.0), px(14.0))),
                 }),

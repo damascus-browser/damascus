@@ -5654,6 +5654,7 @@ dependencies = [
  "base64 0.23.1",
  "http",
  "httparse",
+ "libc",
  "ml-filter",
  "oxc_allocator",
  "oxc_ast",

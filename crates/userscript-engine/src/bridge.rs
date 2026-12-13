@@ -12,7 +12,7 @@ use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -309,9 +309,68 @@ fn is_forbidden_non_loopback_v4(v4: Ipv4Addr) -> bool {
         || is_cgnat
 }
 
+/// Debounce window before in-memory `GM_setValue` / `GM_deleteValue` mutations are persisted to
+/// SQLite on a background Tokio task (never on the `GM_*` hot path or the GPUI UI thread).
+pub const KV_FLUSH_DEBOUNCE_MS: u64 = 250;
+
+#[derive(Debug, Clone)]
+enum KvOp {
+    Set {
+        script_id: String,
+        key: String,
+        value: serde_json::Value,
+    },
+    Delete {
+        script_id: String,
+        key: String,
+    },
+}
+
+/// Write-behind per-script KV cache: reads/writes are served from memory; SQLite persistence is
+/// debounced and ordered so `GM_setValue` bursts cost a single transaction-sized flush.
+#[derive(Debug, Default)]
+struct KvState {
+    maps: HashMap<String, BTreeMap<String, serde_json::Value>>,
+    pending: Vec<KvOp>,
+    flush_scheduled: bool,
+}
+
+/// Applies queued KV mutations (in order) to SQLite. Returns the number of failed operations.
+fn flush_kv_state(storage: &Arc<Mutex<UserscriptStorage>>, kv: &Arc<Mutex<KvState>>) -> usize {
+    let ops = match kv.lock() {
+        Ok(mut st) => {
+            st.flush_scheduled = false;
+            std::mem::take(&mut st.pending)
+        }
+        Err(_) => return 1,
+    };
+    if ops.is_empty() {
+        return 0;
+    }
+    let Ok(store) = storage.lock() else {
+        return ops.len();
+    };
+    let mut failures = 0;
+    for op in ops {
+        let res = match &op {
+            KvOp::Set {
+                script_id,
+                key,
+                value,
+            } => store.gm_set_value(script_id, key, value),
+            KvOp::Delete { script_id, key } => store.gm_delete_value(script_id, key).map(|_| ()),
+        };
+        if res.is_err() {
+            failures += 1;
+        }
+    }
+    failures
+}
+
 /// Stateful Rust-side `GM_*` IPC bridge handler wired to [`UserscriptStorage`].
 pub struct GmBridge {
     storage: Arc<Mutex<UserscriptStorage>>,
+    kv: Arc<Mutex<KvState>>,
     policy: Arc<Mutex<GmBridgePolicy>>,
     menu_commands: Arc<Mutex<Vec<RegisteredMenuCommand>>>,
     clipboard_log: Arc<Mutex<Vec<String>>>,
@@ -329,6 +388,7 @@ impl GmBridge {
     pub fn new(storage: Arc<Mutex<UserscriptStorage>>, policy: GmBridgePolicy) -> Self {
         Self {
             storage,
+            kv: Arc::new(Mutex::new(KvState::default())),
             policy: Arc::new(Mutex::new(policy)),
             menu_commands: Arc::new(Mutex::new(Vec::new())),
             clipboard_log: Arc::new(Mutex::new(Vec::new())),
@@ -340,6 +400,96 @@ impl GmBridge {
         if let Ok(mut p) = self.policy.lock() {
             p.approve_host(script_id, host);
         }
+    }
+
+    /// Ensures `script_id`'s KV map is resident in memory (one SQLite read on first touch).
+    fn kv_ensure_loaded(&self, script_id: &str) -> std::result::Result<(), BridgeError> {
+        let resident = self
+            .kv
+            .lock()
+            .map_err(|_| BridgeError::Transport("kv mutex poisoned".to_owned()))?
+            .maps
+            .contains_key(script_id);
+        if resident {
+            return Ok(());
+        }
+        let snapshot = self
+            .storage
+            .lock()
+            .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
+            .export_sync_snapshot(script_id)?;
+        self.kv
+            .lock()
+            .map_err(|_| BridgeError::Transport("kv mutex poisoned".to_owned()))?
+            .maps
+            .entry(script_id.to_owned())
+            .or_insert(snapshot);
+        Ok(())
+    }
+
+    /// Returns the live (memory-first, includes unflushed writes) KV snapshot for `script_id`.
+    pub fn kv_snapshot(
+        &self,
+        script_id: &str,
+    ) -> std::result::Result<BTreeMap<String, serde_json::Value>, BridgeError> {
+        self.kv_ensure_loaded(script_id)?;
+        let st = self
+            .kv
+            .lock()
+            .map_err(|_| BridgeError::Transport("kv mutex poisoned".to_owned()))?;
+        Ok(st.maps.get(script_id).cloned().unwrap_or_default())
+    }
+
+    /// Drops cached + pending KV state for `script_id` (call after uninstall / external clear).
+    pub fn invalidate_kv(&self, script_id: &str) {
+        if let Ok(mut st) = self.kv.lock() {
+            st.maps.remove(script_id);
+            st.pending.retain(|op| match op {
+                KvOp::Set { script_id: s, .. } | KvOp::Delete { script_id: s, .. } => s != script_id,
+            });
+        }
+    }
+
+    /// Synchronously persists all queued KV mutations (shutdown / tests). Returns failed-op count.
+    pub fn flush_kv_blocking(&self) -> usize {
+        flush_kv_state(&self.storage, &self.kv)
+    }
+
+    /// Number of KV mutations queued but not yet persisted to SQLite.
+    #[must_use]
+    pub fn kv_pending_len(&self) -> usize {
+        self.kv.lock().map(|st| st.pending.len()).unwrap_or(0)
+    }
+
+    fn kv_queue(&self, op: KvOp) -> std::result::Result<(), BridgeError> {
+        let schedule = {
+            let mut st = self
+                .kv
+                .lock()
+                .map_err(|_| BridgeError::Transport("kv mutex poisoned".to_owned()))?;
+            st.pending.push(op);
+            let first = !st.flush_scheduled;
+            st.flush_scheduled = true;
+            first
+        };
+        if !schedule {
+            return Ok(());
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let storage = Arc::clone(&self.storage);
+            let kv = Arc::clone(&self.kv);
+            handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(KV_FLUSH_DEBOUNCE_MS)).await;
+                let failures = flush_kv_state(&storage, &kv);
+                if failures > 0 {
+                    tracing::warn!(failures, "userscript KV background flush had failures");
+                }
+            });
+        } else {
+            // No async runtime (unit tests / CLI): persist immediately.
+            flush_kv_state(&self.storage, &self.kv);
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -375,11 +525,14 @@ impl GmBridge {
         match req {
             GmBridgeRequest::GetValue { key, default_value } => {
                 require_grant(meta, &GmGrant::GetValue)?;
+                self.kv_ensure_loaded(&meta.script_id)?;
                 let val = self
-                    .storage
+                    .kv
                     .lock()
-                    .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
-                    .gm_get_value(&meta.script_id, &key)?;
+                    .map_err(|_| BridgeError::Transport("kv mutex poisoned".to_owned()))?
+                    .maps
+                    .get(&meta.script_id)
+                    .and_then(|m| m.get(&key).cloned());
                 Ok(GmBridgeResponse::Value {
                     value: val
                         .or(default_value)
@@ -388,28 +541,50 @@ impl GmBridge {
             }
             GmBridgeRequest::SetValue { key, value } => {
                 require_grant(meta, &GmGrant::SetValue)?;
-                self.storage
+                self.kv_ensure_loaded(&meta.script_id)?;
+                self.kv
                     .lock()
-                    .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
-                    .gm_set_value(&meta.script_id, &key, &value)?;
+                    .map_err(|_| BridgeError::Transport("kv mutex poisoned".to_owned()))?
+                    .maps
+                    .entry(meta.script_id.clone())
+                    .or_default()
+                    .insert(key.clone(), value.clone());
+                self.kv_queue(KvOp::Set {
+                    script_id: meta.script_id.clone(),
+                    key,
+                    value,
+                })?;
                 Ok(GmBridgeResponse::Bool { ok: true })
             }
             GmBridgeRequest::DeleteValue { key } => {
                 require_grant(meta, &GmGrant::DeleteValue)?;
+                self.kv_ensure_loaded(&meta.script_id)?;
                 let ok = self
-                    .storage
+                    .kv
                     .lock()
-                    .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
-                    .gm_delete_value(&meta.script_id, &key)?;
+                    .map_err(|_| BridgeError::Transport("kv mutex poisoned".to_owned()))?
+                    .maps
+                    .get_mut(&meta.script_id)
+                    .is_some_and(|m| m.remove(&key).is_some());
+                if ok {
+                    self.kv_queue(KvOp::Delete {
+                        script_id: meta.script_id.clone(),
+                        key,
+                    })?;
+                }
                 Ok(GmBridgeResponse::Bool { ok })
             }
             GmBridgeRequest::ListValues => {
                 require_grant(meta, &GmGrant::ListValues)?;
+                self.kv_ensure_loaded(&meta.script_id)?;
                 let keys = self
-                    .storage
+                    .kv
                     .lock()
-                    .map_err(|_| BridgeError::Transport("storage mutex poisoned".to_owned()))?
-                    .gm_list_values(&meta.script_id)?;
+                    .map_err(|_| BridgeError::Transport("kv mutex poisoned".to_owned()))?
+                    .maps
+                    .get(&meta.script_id)
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
                 Ok(GmBridgeResponse::Keys { keys })
             }
             GmBridgeRequest::XmlHttpRequest {
@@ -529,6 +704,12 @@ impl GmBridge {
             }
             GmBridgeRequest::GetInfo => Ok(GmBridgeResponse::Info(build_gm_info_json(meta))),
         }
+    }
+}
+
+impl Drop for GmBridge {
+    fn drop(&mut self) {
+        flush_kv_state(&self.storage, &self.kv);
     }
 }
 

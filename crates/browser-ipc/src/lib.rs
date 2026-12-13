@@ -16,7 +16,8 @@ use ipc_channel::ipc::{self, IpcOneShotServer, IpcReceiver, IpcSender};
 use serde::{Deserialize, Serialize};
 
 pub use messages::{
-    EngineToShell, FingerprintConfig, ShellToEngine, UserscriptPayload, UserscriptsBundle,
+    EngineToShell, EvalWorld, FingerprintConfig, ShellToEngine, UserscriptPayload,
+    UserscriptsBundle, is_reserved_engine_sentinel,
 };
 pub use privacy_channel::{
     PrivacyBrokerClient, PrivacyControlServer, PrivacyRequest, PrivacyResponse,

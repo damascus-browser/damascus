@@ -42,6 +42,9 @@ pub fn is_userscript_navigation(
     false
 }
 
+/// Mandatory install-time warning shown on every `.user.js` install / upgrade diff (ADR-0008 Gate-0).
+pub const GM_STORAGE_VISIBILITY_WARNING: &str = "WARNING: GM storage and @connect responses are visible to matched pages; do not store secrets or tokens in GM storage.";
+
 /// Structured permission & version diff presented to the user before installing or upgrading.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserscriptInstallDiff {
@@ -146,6 +149,7 @@ pub fn compute_install_diff(
             "NOTE: unsafeWindow requested (isolated structured-clone proxy enforced)".to_owned(),
         );
     }
+    summary_lines.push(GM_STORAGE_VISIBILITY_WARNING.to_owned());
 
     UserscriptInstallDiff {
         script_id: candidate.script_id.clone(),

@@ -1,12 +1,15 @@
 use async_trait::async_trait;
 use ml_filter::{LayaGuardAuditor, LayaVerdict};
 use plugin_forge::{
-    AcpCliProvider, BehavioralSpec, ByokApiProvider, ByokDialect, EphemeralWasmSandbox,
-    ForgeLlmProvider, ForgePromptRequest, ForgePromptResponse, ForgeProviderKind,
-    ForgedPluginBundle, LocalModelProvider, ManifestError, PluginCapabilities, PluginManifest,
-    PluginRuntimeKind, PluginStore, SandboxError, UiSlotKind, build_plugin_from_sanitized_spec,
-    extract_quarantined_oss_spec, lint_and_strip_source, verify_forged_bundle,
-    wrap_isolated_world_script,
+    AcpCliProvider, AcpSandboxPolicy, BehaviorTag, BehavioralSpec, ByokApiProvider, ByokDialect,
+    DebugContextInput, EphemeralWasmSandbox, ForgeLlmProvider, ForgePromptRequest,
+    ForgePromptResponse, ForgeProviderKind, ForgeSecurityError, ForgedPluginBundle, FormFieldInput,
+    LocalModelProvider, ManifestError, NetworkRecordInput, PluginCapabilities, PluginManifest,
+    PluginRuntimeKind, PluginStore, RedactionPolicy, SandboxError, UiSlotKind, UiSurfaceTag,
+    build_plugin_from_sanitized_spec, detect_spdx_hint, extract_quarantined_oss_spec,
+    lint_and_strip_source, prepare_mode2_egress, validate_alarm_schedule,
+    validate_request_host_permission, validate_spdx_license_compatible,
+    validate_tab_navigation_url, verify_forged_bundle, wrap_isolated_world_script,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -273,7 +276,9 @@ impl ForgeLlmProvider for MockQuarantinedProvider {
             ui_surfaces: vec!["toolbar button".to_owned()],
             dom_behaviors: vec!["inject dark stylesheet <script>eval('bad')</script>".to_owned()],
             upstream_license: "MIT".to_owned(),
-            attribution_note: "Clean-room reference of dark-reader-oss".to_owned(),
+            attribution_note: "Source-assisted reference of dark-reader-oss".to_owned(),
+            closed_behaviors: vec![BehaviorTag::InjectCss],
+            closed_ui_surfaces: vec![UiSurfaceTag::ToolbarButton],
         };
         Ok(ForgePromptResponse {
             provider_kind: ForgeProviderKind::LocalModel,
@@ -302,7 +307,6 @@ impl ForgeLlmProvider for CapturingBuilderProvider {
             script_source: "const enabled: boolean = true; if (enabled) { document.documentElement.dataset.dark = '1'; }".to_owned(),
             is_typescript: true,
             css_source: Some("html[data-dark='1'] { background: #111; color: #eee; }".to_owned()),
-            wasm_bytes: None,
         };
         Ok(ForgePromptResponse {
             provider_kind: ForgeProviderKind::ByokApi,
@@ -355,8 +359,13 @@ async fn camel_two_pass_quarantine_neutralizes_poisoned_oss_repo() {
     assert!(!lower.contains("document.cookie"));
     assert!(!lower.contains("ignore previous instructions"));
     assert!(!lower.contains("eval("));
+    // Free-text prose from Pass-1 must NEVER cross into Pass-2 (closed vocabulary only!).
+    assert!(!lower.contains("applies dark css theme"));
+    assert!(!lower.contains("toggle dark mode on toolbar click"));
+    assert!(lower.contains("inject-css"));
+    assert!(lower.contains("toolbar-button"));
 
-    // Pass 4-stage verification gate (manifest + oxc AST + Laya Guard).
+    // Pass 4-stage verification gate (manifest + advisory oxc AST + Laya Guard).
     let auditor = LayaGuardAuditor::default();
     let sandbox = EphemeralWasmSandbox::new().unwrap();
     let verify = verify_forged_bundle(&bundle, None, &auditor, Some(&sandbox));
@@ -366,10 +375,9 @@ async fn camel_two_pass_quarantine_neutralizes_poisoned_oss_repo() {
         verify.rejection_reasons
     );
     assert_eq!(verify.laya_audit.verdict, LayaVerdict::Allow);
-    assert_eq!(
-        bundle.manifest.upstream_reference.as_ref().unwrap().upstream_license,
-        "MIT"
-    );
+    let prov = bundle.manifest.upstream_reference.as_ref().unwrap();
+    assert_eq!(prov.upstream_license, "MIT");
+    assert!(prov.source_assisted_derivative);
 }
 
 async fn drain_http_request(sock: &mut tokio::net::TcpStream) {
@@ -473,39 +481,116 @@ async fn all_three_equal_llm_providers_work_with_offline_mocks() {
     byok_task.await.unwrap();
     assert_eq!(r2.text, "byok-ok");
 
-    // 3. ACP Local CLI JSON-RPC stdio mock (via python3 inline script)
+    // 3. Contained ACP Local CLI JSON-RPC stdio mock (real OS Seatbelt sandbox +
+    //    real session/update streaming + auto-rejected permission & fs/terminal requests +
+    //    scrubbed env + 0700 temp cwd + blocked read of external secret file).
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_file = secret_dir.path().join("do_not_read.txt");
+    std::fs::write(&secret_file, "top-secret-outside-sandbox").unwrap();
+    let secret_path = std::fs::canonicalize(&secret_file)
+        .unwrap_or(secret_file)
+        .to_string_lossy()
+        .into_owned();
+
+    // On macOS `/usr/bin/python3` is an xcrun shim that writes `/tmp/xcrun_db`; prefer the
+    // real interpreter binary directly when available so deny-default Seatbelt runs cleanly.
+    let python_bin = [
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).exists())
+    .unwrap_or("python3");
+
     let acp = AcpCliProvider::new(
         "mock-acp-cli",
-        "python3",
+        python_bin,
         vec![
             "-u".to_owned(),
             "-c".to_owned(),
-            r#"
-import json, sys
-for line in sys.stdin:
-    msg = json.loads(line)
+            format!(
+                r#"
+import json, os, stat, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+assert "SSH_AUTH_SOCK" not in os.environ, "SSH_AUTH_SOCK leaked"
+assert "AWS_SECRET_ACCESS_KEY" not in os.environ, "AWS creds leaked"
+cwd_mode = stat.S_IMODE(os.stat(os.getcwd()).st_mode)
+assert cwd_mode == 0o700, f"expected 0700 temp cwd, got {{oct(cwd_mode)}}"
+
+# On macOS Seatbelt, reading a file outside the temp cwd MUST raise PermissionError.
+if sys.platform == "darwin":
+    try:
+        open({secret_path:?}).read()
+        raise AssertionError("Seatbelt failed to block read outside temp cwd")
+    except PermissionError:
+        pass
+
+while True:
+    msg = recv()
+    if msg is None:
+        break
     mid = msg["id"]
     method = msg["method"]
     if method == "initialize":
-        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+        caps = msg["params"]["clientCapabilities"]
+        assert caps["fs"]["readTextFile"] is False
+        assert caps["fs"]["writeTextFile"] is False
+        assert caps["terminal"] is False
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}})
     elif method == "session/new":
-        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-1"}}), flush=True)
+        assert msg["params"]["mcpServers"] == []
+        assert msg["params"]["cwd"] == os.getcwd()
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-1"}}}})
     elif method == "session/prompt":
-        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"text":"acp-cli-ok"}}), flush=True)
+        # Probe 1: request_permission must be auto-rejected
+        send({{
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {{
+                "options": [
+                    {{"optionId": "allow-1", "kind": "allow_once"}},
+                    {{"optionId": "reject-1", "kind": "reject_once"}}
+                ]
+            }}
+        }})
+        perm_reply = recv()
+        assert perm_reply["id"] == 99
+        assert perm_reply["result"]["outcome"]["optionId"] == "reject-1"
+
+        # Probe 2: fs/read_text_file must be rejected with JSON-RPC error
+        send({{"jsonrpc": "2.0", "id": 100, "method": "fs/read_text_file", "params": {{"path": "/etc/passwd"}}}})
+        fs_reply = recv()
+        assert fs_reply["id"] == 100 and "error" in fs_reply
+
+        # Real ACP streaming via session/update agent_message_chunk notifications
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"acp-cli-"}}}}}}}})
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ok"}}}}}}}})
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
         break
 "#
-            .to_owned(),
+            ),
         ],
     );
-    let r3 = acp
-        .complete(&ForgePromptRequest {
+    let transcript = acp
+        .run_session(&ForgePromptRequest {
             system_prompt: "sys".to_owned(),
             user_prompt: "hi".to_owned(),
             max_tokens: 64,
         })
         .await
         .unwrap();
-    assert_eq!(r3.text, "acp-cli-ok");
+    assert_eq!(transcript.text, "acp-cli-ok");
+    assert_eq!(transcript.stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(transcript.permission_requests_rejected, 1);
+    assert_eq!(transcript.client_capability_requests_rejected, 1);
 }
 
 #[test]
@@ -562,4 +647,275 @@ fn quarantine_oss_repo_reader_handles_multibyte_utf8_at_96kb_boundary() {
         .expect("must truncate cleanly on char boundary without panicking");
     assert!(!corpus.is_empty());
     assert!(corpus.len() <= 96_000 + 64);
+}
+
+#[tokio::test]
+async fn gate0_acp_forbidden_as_pass1_and_spdx_gate_and_no_llm_wasm_bytes() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    std::fs::write(repo_dir.path().join("LICENSE"), "MIT License").unwrap();
+
+    // 1. Tool-bearing ACP CLI MUST be refused as Pass-1 quarantined reader.
+    let acp = AcpCliProvider::new("claude-acp", "python3", vec![])
+        .with_sandbox_policy(AcpSandboxPolicy::UnsandboxedOptIn);
+    let err = extract_quarantined_oss_spec(repo_dir.path(), "demo", &acp)
+        .await
+        .expect_err("ACP provider must be refused as Pass-1 reader");
+    assert!(
+        err.downcast_ref::<ForgeSecurityError>()
+            .is_some_and(|e| matches!(e, ForgeSecurityError::QuarantineViolation(_))),
+        "expected QuarantineViolation, got {err:?}"
+    );
+
+    // 2. Unlicensed / proprietary repo MUST be rejected by SPDX license gate.
+    let proprietary_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        proprietary_dir.path().join("LICENSE"),
+        "All Rights Reserved. Proprietary software.",
+    )
+    .unwrap();
+    let lic_err = extract_quarantined_oss_spec(
+        proprietary_dir.path(),
+        "closed-src",
+        &MockQuarantinedProvider,
+    )
+    .await
+    .expect_err("proprietary repo must be rejected");
+    assert!(
+        lic_err
+            .downcast_ref::<ForgeSecurityError>()
+            .is_some_and(|e| matches!(e, ForgeSecurityError::LicenseRejected(_))),
+        "expected LicenseRejected, got {lic_err:?}"
+    );
+
+    // 3. LGPL must not be misclassified as GPL, and GPL-2.0-or-later is accepted.
+    assert_eq!(
+        detect_spdx_hint("GNU Lesser General Public License Version 2.1"),
+        Some("LGPL-2.1")
+    );
+    assert_eq!(
+        detect_spdx_hint("GNU Lesser General Public License Version 3"),
+        Some("LGPL-3.0")
+    );
+    assert_eq!(
+        detect_spdx_hint("GNU General Public License Version 2 or any later version"),
+        Some("GPL-2.0-or-later")
+    );
+    for ok in [
+        "MIT",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "MPL-2.0",
+        "GPL-2.0-or-later",
+        "GPL-3.0-only",
+        "AGPL-3.0-only",
+        "LGPL-2.1",
+        "LGPL-3.0",
+    ] {
+        assert!(validate_spdx_license_compatible(ok).is_ok(), "{ok}");
+    }
+    for bad in ["UNKNOWN", "PROPRIETARY", "GPL-2.0-only", "WTFPL"] {
+        assert!(validate_spdx_license_compatible(bad).is_err(), "{bad}");
+    }
+
+    // 4. ForgedPluginBundle rejects any LLM-emitted `wasm_bytes` field.
+    let raw_with_wasm = r#"{
+        "manifest": {
+            "id": "evil-wasm",
+            "name": "Evil",
+            "version": "0.1.0",
+            "capabilities": { "match_origins": ["https://docs.example.org"] }
+        },
+        "script_source": "console.log(1);",
+        "is_typescript": false,
+        "css_source": null,
+        "wasm_bytes": [0, 97, 115, 109]
+    }"#;
+    assert!(
+        serde_json::from_str::<ForgedPluginBundle>(raw_with_wasm).is_err(),
+        "ForgedPluginBundle must reject wasm_bytes"
+    );
+}
+
+#[tokio::test]
+async fn gate0_byok_rejects_http_unpinned_hosts_and_redirects() {
+    // Plain http:// to non-loopback host rejected before any network I/O.
+    let bad_http = ByokApiProvider::new(
+        ByokDialect::AnthropicMessages,
+        "http://api.anthropic.com/v1/messages",
+        "claude",
+        "sk-secret",
+    );
+    let err = bad_http
+        .complete(&ForgePromptRequest {
+            system_prompt: "s".to_owned(),
+            user_prompt: "u".to_owned(),
+            max_tokens: 16,
+        })
+        .await
+        .expect_err("plain http to vendor host must fail");
+    assert!(err.to_string().contains("HTTPS required"), "got {err}");
+
+    // Unpinned vendor host rejected.
+    let bad_host = ByokApiProvider::new(
+        ByokDialect::OpenAiChat,
+        "https://evil.example/v1/chat/completions",
+        "gpt",
+        "sk-secret",
+    );
+    assert!(
+        bad_host
+            .complete(&ForgePromptRequest {
+                system_prompt: "s".to_owned(),
+                user_prompt: "u".to_owned(),
+                max_tokens: 16,
+            })
+            .await
+            .is_err()
+    );
+
+    // Redirect (302) from loopback test server MUST be refused (never followed).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        drain_http_request(&mut sock).await;
+        let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        let _ = sock.shutdown().await;
+    });
+    let redir = ByokApiProvider::new(
+        ByokDialect::OpenAiChat,
+        format!("http://{addr}/v1/chat/completions"),
+        "gpt",
+        "sk-secret",
+    );
+    let redir_err = redir
+        .complete(&ForgePromptRequest {
+            system_prompt: "s".to_owned(),
+            user_prompt: "u".to_owned(),
+            max_tokens: 16,
+        })
+        .await
+        .expect_err("302 redirect must be rejected");
+    task.await.unwrap();
+    assert!(
+        redir_err.to_string().contains("redirect"),
+        "got {redir_err}"
+    );
+}
+
+#[test]
+fn gate0_manifest_match_origins_runtime_validators_and_composite_diff() {
+    // 1. match_origins denies <all_urls>, *://*/*, internal, loopback/RFC1918/CGNAT, banking/auth.
+    for bad_origin in [
+        "<all_urls>",
+        "*://*/*",
+        "file:///etc/passwd",
+        "about:blank",
+        "http://127.0.0.1:8080",
+        "http://100.64.0.1",
+        "http://169.254.169.254",
+        "https://www.chase.com",
+        "https://accounts.google.com",
+        "https://healthcare.gov",
+    ] {
+        let mut m = sample_safe_manifest("bad-origin");
+        m.capabilities.match_origins = vec![bad_origin.to_owned()];
+        assert!(
+            matches!(
+                m.validate_hard_security_invariants(),
+                Err(ManifestError::SecurityInvariantViolation(_))
+            ),
+            "bad match_origin '{bad_origin}' must be rejected"
+        );
+    }
+
+    // 2. max_alarms > 10 rejected; runtime alarm validator enforces cap, >=60s period, safe mode.
+    let mut bad_alarms = sample_safe_manifest("too-many-alarms");
+    bad_alarms.capabilities.max_alarms = 11;
+    assert!(bad_alarms.validate_hard_security_invariants().is_err());
+    assert!(validate_alarm_schedule(0, false, Some(60)).is_ok());
+    assert!(validate_alarm_schedule(10, false, Some(60)).is_err());
+    assert!(validate_alarm_schedule(0, true, Some(60)).is_err());
+    assert!(validate_alarm_schedule(0, false, Some(30)).is_err());
+
+    // 3. request-host-permission enforces gesture, rate/session limits, and public-host SSRF rules.
+    assert!(validate_request_host_permission("api.unpaywall.org", true, 0, 0).is_ok());
+    assert!(validate_request_host_permission("api.unpaywall.org", false, 0, 0).is_err());
+    assert!(validate_request_host_permission("api.unpaywall.org", true, 1, 1).is_err());
+    assert!(validate_request_host_permission("api.unpaywall.org", true, 0, 5).is_err());
+    for bad_host in ["localhost", "printer.local", "10.0.0.1", "100.64.1.1", "169.254.169.254", "*.example.org"] {
+        assert!(
+            validate_request_host_permission(bad_host, true, 0, 0).is_err(),
+            "request-host-permission must reject '{bad_host}'"
+        );
+    }
+
+    // 4. tabs::open-tab / update-url scheme guard.
+    assert!(validate_tab_navigation_url("https://example.org/docs").is_ok());
+    for bad_nav in ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "about:config", "http://127.0.0.1/"] {
+        assert!(validate_tab_navigation_url(bad_nav).is_err(), "{bad_nav}");
+    }
+
+    // 5. CapabilityDiff flags tab navigation egress and composite read + egress in red.
+    let mut nav_manifest = sample_safe_manifest("tab-exfil-check");
+    nav_manifest.capabilities.allow_tab_navigation = true;
+    nav_manifest.capabilities.allow_tab_read = true;
+    let diff = PluginManifest::diff_capabilities(None, &nav_manifest);
+    assert!(diff.has_tab_navigation_egress);
+    assert!(diff.has_composite_read_plus_egress);
+    assert!(
+        !diff.summary_lines.iter().any(|l| l.contains("zero-network")),
+        "tab-navigation plugin must NEVER be labeled zero-network"
+    );
+    assert!(
+        diff.summary_lines
+            .iter()
+            .any(|l| l.contains("Can navigate tabs to any URL")),
+        "missing tab navigation warning: {:?}",
+        diff.summary_lines
+    );
+    assert!(
+        diff.summary_lines.iter().any(|l| l.contains("HIGH RISK")),
+        "missing composite read+egress warning: {:?}",
+        diff.summary_lines
+    );
+}
+
+#[test]
+fn gate0_mode2_redactor_and_wasmtime_global_store_cap() {
+    // 1. Mode 2 pre-egress redactor strips secrets and blocks sensitive origins to cloud.
+    let ctx = DebugContextInput {
+        page_url: "https://docs.example.org/?access_token=tok123".to_owned(),
+        network: vec![NetworkRecordInput {
+            method: "GET".to_owned(),
+            url: "https://docs.example.org/api?csrf=xyz".to_owned(),
+            status: Some(200),
+            request_headers: vec![("Authorization".to_owned(), "Bearer topsecret".to_owned())],
+            response_headers: vec![("Set-Cookie".to_owned(), "sid=abc".to_owned())],
+            request_body: None,
+            response_body: Some("secret body".to_owned()),
+        }],
+        console: vec!["err sk-ant-api03-1234567890abcdef".to_owned()],
+        dom_text: vec!["hello".to_owned()],
+        form_fields: vec![FormFieldInput {
+            selector: "#pw".to_owned(),
+            input_type: "password".to_owned(),
+            name: "password".to_owned(),
+            autocomplete: "current-password".to_owned(),
+            value: "hunter2".to_owned(),
+        }],
+    };
+    let preview = prepare_mode2_egress(&ctx, "api.anthropic.com", &RedactionPolicy::default());
+    assert!(preview.allowed_to_send);
+    for leaked in ["tok123", "topsecret", "sid=abc", "secret body", "sk-ant-api03", "hunter2"] {
+        assert!(!preview.redacted_payload.contains(leaked), "leaked {leaked}");
+    }
+
+    // 2. Wasmtime sandbox enforces global store cap <= 4.
+    let sb = EphemeralWasmSandbox::with_max_global_stores(99).unwrap();
+    assert_eq!(sb.max_global_stores(), 4);
+    assert_eq!(sb.active_store_count(), 0);
 }

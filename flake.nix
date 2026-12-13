@@ -40,8 +40,10 @@
             vulkan-loader
             fontconfig
             freetype
-            xorg.libxcb
+            libxcb
             openssl
+            # Provides libudev.pc, required by the `authenticator` (WebAuthn/FIDO2 HID) crate on Linux.
+            systemd
           ];
 
           gstreamerPackages = with pkgs.gst_all_1; [

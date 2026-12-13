@@ -570,3 +570,122 @@ GM_addStyle("aside, .promo { display: none; }");
     assert!(reg.uninstall(&installed_v2.script_id).unwrap());
     assert!(reg.list_installed().unwrap().is_empty());
 }
+
+const KV_SCRIPT: &str = "// ==UserScript==\n\
+// @name         KV Cache Probe\n\
+// @namespace    https://rust-browser.example/kv\n\
+// @version      1.0.0\n\
+// @match        https://example.org/*\n\
+// @grant        GM_getValue\n\
+// @grant        GM_setValue\n\
+// @grant        GM_deleteValue\n\
+// @grant        GM_listValues\n\
+// ==/UserScript==\n\
+void 0;\n";
+
+#[tokio::test]
+async fn gm_kv_is_memory_first_write_behind_and_flushes_in_order() {
+    let parsed = parse_userscript(KV_SCRIPT).unwrap();
+    let meta = &parsed.metadata;
+    let storage = Arc::new(Mutex::new(UserscriptStorage::open_in_memory().unwrap()));
+    // Pre-existing persisted value must be visible through the cache (lazy load on first touch).
+    storage
+        .lock()
+        .unwrap()
+        .gm_set_value(&meta.script_id, "seed", &serde_json::json!("from-disk"))
+        .unwrap();
+    let bridge = GmBridge::new(Arc::clone(&storage), GmBridgePolicy::default());
+
+    let set = |key: &str, value: serde_json::Value| GmBridgeRequest::SetValue {
+        key: key.to_owned(),
+        value,
+    };
+    bridge.handle(meta, set("a", serde_json::json!(1))).await.unwrap();
+    bridge.handle(meta, set("a", serde_json::json!(2))).await.unwrap();
+    bridge.handle(meta, set("b", serde_json::json!("x"))).await.unwrap();
+    bridge
+        .handle(meta, GmBridgeRequest::DeleteValue { key: "b".to_owned() })
+        .await
+        .unwrap();
+
+    // Reads are served from memory immediately (including unflushed writes + disk-seeded keys).
+    match bridge
+        .handle(
+            meta,
+            GmBridgeRequest::GetValue {
+                key: "a".to_owned(),
+                default_value: None,
+            },
+        )
+        .await
+        .unwrap()
+    {
+        GmBridgeResponse::Value { value } => assert_eq!(value, serde_json::json!(2)),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    match bridge.handle(meta, GmBridgeRequest::ListValues).await.unwrap() {
+        GmBridgeResponse::Keys { keys } => assert_eq!(keys, vec!["a", "seed"]),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    assert_eq!(bridge.kv_snapshot(&meta.script_id).unwrap().len(), 2);
+
+    // Hot path never touched SQLite: nothing from this burst is persisted until the flush
+    // (single-threaded test runtime => the debounced flush task has not run yet).
+    assert_eq!(bridge.kv_pending_len(), 4);
+    assert_eq!(
+        storage.lock().unwrap().gm_get_value(&meta.script_id, "a").unwrap(),
+        None
+    );
+
+    // Ordered flush: final state is a=2, b deleted, seed intact.
+    assert_eq!(bridge.flush_kv_blocking(), 0);
+    assert_eq!(bridge.kv_pending_len(), 0);
+    let disk = storage
+        .lock()
+        .unwrap()
+        .export_sync_snapshot(&meta.script_id)
+        .unwrap();
+    assert_eq!(disk.get("a"), Some(&serde_json::json!(2)));
+    assert_eq!(disk.get("seed"), Some(&serde_json::json!("from-disk")));
+    assert!(!disk.contains_key("b"));
+
+    // Drop flushes anything still pending (crash-safe shutdown path).
+    bridge.handle(meta, set("c", serde_json::json!(true))).await.unwrap();
+    drop(bridge);
+    assert_eq!(
+        storage.lock().unwrap().gm_get_value(&meta.script_id, "c").unwrap(),
+        Some(serde_json::json!(true))
+    );
+}
+
+#[tokio::test]
+async fn gm_kv_debounced_background_flush_persists_without_blocking_caller() {
+    let parsed = parse_userscript(KV_SCRIPT).unwrap();
+    let meta = &parsed.metadata;
+    let storage = Arc::new(Mutex::new(UserscriptStorage::open_in_memory().unwrap()));
+    let bridge = GmBridge::new(Arc::clone(&storage), GmBridgePolicy::default());
+    bridge
+        .handle(
+            meta,
+            GmBridgeRequest::SetValue {
+                key: "k".to_owned(),
+                value: serde_json::json!(42),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bridge.kv_pending_len(), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(
+        userscript_engine::KV_FLUSH_DEBOUNCE_MS + 50,
+    ))
+    .await;
+    // Yield so the spawned flush task completes.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bridge.kv_pending_len(), 0);
+    assert_eq!(
+        storage.lock().unwrap().gm_get_value(&meta.script_id, "k").unwrap(),
+        Some(serde_json::json!(42))
+    );
+}

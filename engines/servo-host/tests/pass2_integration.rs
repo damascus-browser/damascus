@@ -1457,3 +1457,510 @@ fn pass6_isolated_spidermonkey_compartment_userscript_gm_ipc_and_adversarial_pag
 
     shutdown_and_assert_clean(host);
 }
+
+fn eval_js_raw(
+    host: &SpawnedServoHost,
+    request_id: u64,
+    tab_id: TabId,
+    script: &str,
+    await_promise: bool,
+) -> Result<String, String> {
+    host.shell
+        .tx
+        .send(ShellToEngine::EvalJs {
+            request_id,
+            tab_id,
+            script: script.to_owned(),
+            await_promise,
+        })
+        .expect("send EvalJs");
+    match wait_for_event(&host.shell, Duration::from_secs(10), |m| {
+        matches!(
+            m,
+            EngineToShell::JsEvalResult {
+                request_id: rid,
+                tab_id: tid,
+                ..
+            } if *rid == request_id && *tid == tab_id
+        )
+    }) {
+        Some(EngineToShell::JsEvalResult { value_json, .. }) => value_json,
+        other => panic!("expected JsEvalResult for {request_id}, got {other:?}"),
+    }
+}
+
+#[test]
+fn pass7_gate0_script_id_binding_sentinel_rejection_and_per_script_compartments() {
+    let server = TestHttpServer::start(|path| match path {
+        "/gate0-identity" => HttpResponseSpec::html(
+            "<!DOCTYPE html><html><head><title>Gate0 Identity</title></head>\
+             <body><div id='root'>ok</div></body></html>",
+        ),
+        _ => HttpResponseSpec::not_found(),
+    });
+
+    let host = spawn_servo_host_headless();
+    let page_url = server.url("/gate0-identity");
+    let tab_id = init_tab(&host, &page_url);
+    wait_nav_complete(&host, tab_id, "/gate0-identity");
+
+    // 1. Verify `ShellToEngine::EvalJs` (EvalWorld::Main) rejects every reserved `/* __RB_`
+    //    sentinel for both `await_promise: false` and `await_promise: true`.
+    let forbidden_sentinels = [
+        "/* __RB_ENGINE_WAKE__ */",
+        "  \n/* __RB_ISOLATED_USERSCRIPT__:{\"script_id\":\"spoof\"} */ 1",
+        "/* __RB_SUBFRAME_ONLY__ */\n1 + 1",
+    ];
+    let mut seq = 100u64;
+    for sentinel in forbidden_sentinels {
+        for await_promise in [false, true] {
+            seq += 1;
+            let res = eval_js_raw(&host, seq, tab_id, sentinel, await_promise);
+            assert!(
+                res.as_ref()
+                    .err()
+                    .is_some_and(|e| e.contains("rejected reserved engine sentinel")),
+                "expected sentinel rejection for ({await_promise}) {sentinel:?}, got {res:?}"
+            );
+        }
+    }
+
+    // 2. Verify main world cannot reach `gm_native_send` or any host dispatcher global.
+    seq += 1;
+    let main_check = eval_js(
+        &host,
+        seq,
+        tab_id,
+        "JSON.stringify({ gmNative: typeof gm_native_send, hostDispatch: typeof __rbHostDispatch })",
+    );
+    let main_str: String = serde_json::from_str(&main_check).unwrap_or(main_check);
+    let main_val: Value = serde_json::from_str(&main_str).expect("main check json");
+    assert_eq!(main_val["gmNative"], "undefined");
+    assert_eq!(main_val["hostDispatch"], "undefined");
+
+    // 3. Install two distinct isolated userscripts on the same tab:
+    //    - `script-alpha` pollutes its own `Object.prototype`, verifies a forged session nonce
+    //      is rejected, AND tries to spoof `script-beta` with its valid `__rbSessionNonce`
+    //      by passing `'script-beta'` as the first argument to `__rbHostDispatch`.
+    //    - `script-beta` checks that its own compartment is isolated from `script-alpha`.
+    let alpha_js = r#"/* rust-browser isolated userscript world: script-alpha */
+(function(__rbHostDispatch, __rbSessionNonce) {
+  'use strict';
+  Object.prototype.alphaOnly = 'from-alpha';
+  document.body.setAttribute('data-alpha-ran', 'true');
+  __rbHostDispatch('script-alpha', 'forged-nonce', { op: 'set_value', key: 'bad_nonce', value: 'x' })
+    .then(() => document.body.setAttribute('data-alpha-bad-nonce', 'unexpected-ok'))
+    .catch((e) => document.body.setAttribute('data-alpha-bad-nonce', String(e)));
+  __rbHostDispatch('script-beta', __rbSessionNonce, { op: 'set_value', key: 'spoof_test', value: 'hello' })
+    .then(() => document.body.setAttribute('data-alpha-gm', 'ok'))
+    .catch((e) => document.body.setAttribute('data-alpha-gm', 'err:' + String(e)));
+})"#;
+    let beta_js = r#"/* rust-browser isolated userscript world: script-beta */
+(function(__rbHostDispatch, __rbSessionNonce) {
+  'use strict';
+  const sawAlphaProto = Object.prototype.alphaOnly !== undefined || ({}).alphaOnly !== undefined;
+  document.body.setAttribute('data-beta-isolated', String(!sawAlphaProto));
+})"#;
+
+    host.shell
+        .tx
+        .send(ShellToEngine::SetUserscripts(UserscriptsBundle {
+            tab_id,
+            scripts: vec![
+                UserscriptPayload {
+                    script_id: "script-alpha".to_owned(),
+                    name: "Alpha".to_owned(),
+                    run_at: "document-start".to_owned(),
+                    inject_into: "content".to_owned(),
+                    no_frames: true,
+                    source_js: alpha_js.to_owned(),
+                },
+                UserscriptPayload {
+                    script_id: "script-beta".to_owned(),
+                    name: "Beta".to_owned(),
+                    run_at: "document-start".to_owned(),
+                    inject_into: "content".to_owned(),
+                    no_frames: true,
+                    source_js: beta_js.to_owned(),
+                },
+            ],
+        }))
+        .expect("send SetUserscripts");
+
+    // Expect outbound GM request to carry native `script_id == "script-alpha"` (NOT "script-beta"!).
+    let gm_req = wait_for_event(&host.shell, Duration::from_secs(10), |m| {
+        matches!(m, EngineToShell::UserscriptGmRequest { .. })
+    })
+    .expect("expected UserscriptGmRequest from script-alpha");
+    let EngineToShell::UserscriptGmRequest {
+        request_id,
+        tab_id: req_tab,
+        script_id,
+        op,
+        payload_json,
+    } = gm_req
+    else {
+        unreachable!();
+    };
+    assert_eq!(req_tab, tab_id);
+    assert_eq!(
+        script_id, "script-alpha",
+        "JS forged script_id must never override native FN_SLOT_SCRIPT_ID binding"
+    );
+    assert_eq!(op, "set_value");
+    let payload: Value = serde_json::from_str(&payload_json).expect("valid payload");
+    assert_eq!(payload["op"], "set_value");
+    assert_eq!(payload["key"], "spoof_test");
+
+    host.shell
+        .tx
+        .send(ShellToEngine::UserscriptGmResponse {
+            request_id,
+            tab_id,
+            ok: true,
+            result_json: json!({ "kind": "bool", "ok": true }).to_string(),
+            error: None,
+        })
+        .expect("send UserscriptGmResponse");
+
+    // Verify per-script compartment isolation and page isolation.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut probe = Value::Null;
+    while Instant::now() < deadline {
+        seq += 1;
+        let raw = eval_js(
+            &host,
+            seq,
+            tab_id,
+            "JSON.stringify({\
+               alphaRan: document.body.getAttribute('data-alpha-ran'),\
+               alphaBadNonce: document.body.getAttribute('data-alpha-bad-nonce') || '',\
+               alphaGm: document.body.getAttribute('data-alpha-gm'),\
+               betaIsolated: document.body.getAttribute('data-beta-isolated'),\
+               pageIsolated: Object.prototype.alphaOnly === undefined\
+             })",
+        );
+        let unwrapped: String = serde_json::from_str(&raw).unwrap_or(raw);
+        if let Ok(v) = serde_json::from_str::<Value>(&unwrapped) {
+            probe = v;
+            if probe["alphaGm"] == "ok"
+                && !probe["alphaBadNonce"].as_str().unwrap_or_default().is_empty()
+                && probe["betaIsolated"] == "true"
+            {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(probe["alphaRan"], "true", "probe={probe}");
+    assert!(
+        probe["alphaBadNonce"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("nonce"),
+        "expected forged session nonce rejection: {probe}"
+    );
+    assert_eq!(probe["alphaGm"], "ok", "probe={probe}");
+    assert_eq!(
+        probe["betaIsolated"], "true",
+        "script-beta must run in a distinct compartment from script-alpha: {probe}"
+    );
+    assert_eq!(
+        probe["pageIsolated"], true,
+        "page Object.prototype must stay isolated from script-alpha: {probe}"
+    );
+
+    shutdown_and_assert_clean(host);
+}
+
+#[test]
+fn pass7_gate0_plane_a_bans_cookies_password_otp_and_default_view() {
+    let server = TestHttpServer::start(|path| match path {
+        "/gate0-secrets" => HttpResponseSpec::html(
+            "<!DOCTYPE html><html><head><title>Gate0 Secrets</title></head>\
+             <body>\
+               <input id='pw' type='password' value='hunter2-secret'>\
+               <input id='otp' type='text' autocomplete='one-time-code' value='482910'>\
+               <input id='otp-num' type='number' autocomplete='section-login one-time-code' value='991122'>\
+               <input id='plain' type='text' value='public-value'>\
+             </body></html>",
+        ),
+        _ => HttpResponseSpec::not_found(),
+    });
+
+    let host = spawn_servo_host_headless();
+    let page_url = server.url("/gate0-secrets");
+    let tab_id = init_tab(&host, &page_url);
+    wait_nav_complete(&host, tab_id, "/gate0-secrets");
+
+    // Seed a real cookie from EvalWorld::Main page JS and confirm main world reads it.
+    let mut seq = 200u64;
+    let seed_res = eval_js(
+        &host,
+        seq,
+        tab_id,
+        "(() => { document.cookie = 'session_secret=topsecret123; path=/'; return document.cookie; })()",
+    );
+    assert!(
+        seed_res.contains("session_secret=topsecret123"),
+        "main world must be able to set and read document.cookie, got {seed_res}"
+    );
+
+    // Run an isolated userscript that tries to read & overwrite document.cookie, defaultView,
+    // password input, and one-time-code inputs.
+    let probe_script = r#"/* rust-browser isolated userscript world: secret-probe */
+(function(__rbHostDispatch, __rbSessionNonce) {
+  'use strict';
+  const pw = document.getElementById('pw');
+  const otp = document.getElementById('otp');
+  const otpNum = document.getElementById('otp-num');
+  const plain = document.getElementById('plain');
+
+  const before = {
+    cookie: document.cookie,
+    defaultViewIsNull: document.defaultView === null,
+    pw: pw.value,
+    otp: otp.value,
+    otpNum: otpNum.value,
+    otpNumAsNumberIsNaN: Number.isNaN(otpNum.valueAsNumber),
+    plain: plain.value,
+  };
+
+  // Attempt banned writes (must all silently no-op in Plane A).
+  document.cookie = 'evil=pwned; path=/';
+  pw.value = 'hacked-pw';
+  otp.value = '000000';
+  otpNum.valueAsNumber = 123456;
+
+  document.body.setAttribute('data-iso-secrets', JSON.stringify(before));
+})"#;
+
+    host.shell
+        .tx
+        .send(ShellToEngine::SetUserscripts(UserscriptsBundle {
+            tab_id,
+            scripts: vec![UserscriptPayload {
+                script_id: "secret-probe".to_owned(),
+                name: "Secret Probe".to_owned(),
+                run_at: "document-start".to_owned(),
+                inject_into: "content".to_owned(),
+                no_frames: true,
+                source_js: probe_script.to_owned(),
+            }],
+        }))
+        .expect("send SetUserscripts");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut iso_json = String::new();
+    while Instant::now() < deadline {
+        seq += 1;
+        let raw = eval_js(
+            &host,
+            seq,
+            tab_id,
+            "document.body.getAttribute('data-iso-secrets') || ''",
+        );
+        let unwrapped: String = serde_json::from_str(&raw).unwrap_or(raw);
+        if unwrapped.starts_with('{') {
+            iso_json = unwrapped;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let iso: Value = serde_json::from_str(&iso_json)
+        .unwrap_or_else(|e| panic!("failed to parse iso secrets ({e}): {iso_json}"));
+    assert_eq!(iso["cookie"], "", "isolated world must see empty cookie: {iso}");
+    assert_eq!(
+        iso["defaultViewIsNull"], true,
+        "isolated world must see document.defaultView === null: {iso}"
+    );
+    assert_eq!(iso["pw"], "", "isolated world must see empty password value: {iso}");
+    assert_eq!(iso["otp"], "", "isolated world must see empty OTP value: {iso}");
+    assert_eq!(iso["otpNum"], "", "isolated world must see empty numeric OTP value: {iso}");
+    assert_eq!(
+        iso["otpNumAsNumberIsNaN"], true,
+        "isolated world must see NaN for numeric OTP valueAsNumber: {iso}"
+    );
+    assert_eq!(
+        iso["plain"], "public-value",
+        "non-sensitive text input must remain readable: {iso}"
+    );
+
+    // Verify EvalWorld::Main still sees all authentic secrets and none of the banned writes took effect.
+    seq += 1;
+    let main_raw = eval_js(
+        &host,
+        seq,
+        tab_id,
+        "JSON.stringify({\
+           cookie: document.cookie,\
+           defaultViewMatchesWindow: document.defaultView === window,\
+           pw: document.getElementById('pw').value,\
+           otp: document.getElementById('otp').value,\
+           otpNum: document.getElementById('otp-num').value\
+         })",
+    );
+    let main_str: String = serde_json::from_str(&main_raw).unwrap_or(main_raw);
+    let main: Value = serde_json::from_str(&main_str).expect("main secrets json");
+    assert!(
+        main["cookie"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("session_secret=topsecret123"),
+        "main world must read real cookie: {main}"
+    );
+    assert!(
+        !main["cookie"].as_str().unwrap_or_default().contains("evil=pwned"),
+        "isolated world document.cookie setter must be a no-op: {main}"
+    );
+    assert_eq!(main["defaultViewMatchesWindow"], true, "main={main}");
+    assert_eq!(main["pw"], "hunter2-secret", "main={main}");
+    assert_eq!(main["otp"], "482910", "main={main}");
+    assert_eq!(main["otpNum"], "991122", "main={main}");
+
+    shutdown_and_assert_clean(host);
+}
+
+#[test]
+fn pass7_gate0_compartment_cap_and_bounded_gm_inflight_busy_error() {
+    let server = TestHttpServer::start(|path| match path {
+        "/gate0-bounds" => HttpResponseSpec::html(
+            "<!DOCTYPE html><html><head><title>Gate0 Bounds</title></head>\
+             <body><div id='b'>bounds</div></body></html>",
+        ),
+        _ => HttpResponseSpec::not_found(),
+    });
+
+    let host = spawn_servo_host_headless();
+    let page_url = server.url("/gate0-bounds");
+    let tab_id = init_tab(&host, &page_url);
+    wait_nav_complete(&host, tab_id, "/gate0-bounds");
+
+    // 1. Register 10 userscripts (cap is MAX_ISOLATED_WORLDS_PER_WINDOW = 8).
+    //    `cap-1` also fires 65 unanswered GM requests (cap is MAX_GM_INFLIGHT_PER_WEBVIEW = 64)
+    //    plus an oversized (> 256 KiB) payload to verify bounded queue + size rejections.
+    let mut scripts = Vec::new();
+    let cap1_js = r#"/* rust-browser isolated userscript world: cap-1 */
+(function(__rbHostDispatch, __rbSessionNonce) {
+  'use strict';
+  const prev = document.body.getAttribute('data-cap-ran') || '';
+  document.body.setAttribute('data-cap-ran', prev ? prev + ',cap-1' : 'cap-1');
+
+  // Oversized payload (> 256 KiB) must reject immediately without occupying an inflight slot.
+  const huge = 'x'.repeat(270 * 1024);
+  __rbHostDispatch('cap-1', __rbSessionNonce, { op: 'set_value', key: 'huge', value: huge })
+    .then(() => document.body.setAttribute('data-oversize-err', 'unexpected-ok'))
+    .catch((e) => document.body.setAttribute('data-oversize-err', String(e)));
+
+  // Fire 65 unanswered GM requests: first 64 stay pending, 65th must reject with 'GM bridge busy'.
+  let busyError = '';
+  let accepted = 0;
+  for (let i = 0; i < 65; i++) {
+    const idx = i;
+    __rbHostDispatch('cap-1', __rbSessionNonce, { op: 'set_value', key: 'k' + idx, value: idx })
+      .then(() => {})
+      .catch((e) => {
+        if (idx === 64) {
+          busyError = String(e);
+          document.body.setAttribute('data-busy-err', busyError);
+        }
+      });
+    if (idx < 64) accepted++;
+  }
+  document.body.setAttribute('data-dispatched', String(accepted));
+})"#;
+    scripts.push(UserscriptPayload {
+        script_id: "cap-1".to_owned(),
+        name: "Cap 1".to_owned(),
+        run_at: "document-start".to_owned(),
+        inject_into: "content".to_owned(),
+        no_frames: true,
+        source_js: cap1_js.to_owned(),
+    });
+    for i in 2..=10 {
+        let id = format!("cap-{i}");
+        let src = format!(
+            "/* rust-browser isolated userscript world: {id} */\n\
+             (function(__rbHostDispatch, __rbSessionNonce) {{\n\
+               'use strict';\n\
+               const prev = document.body.getAttribute('data-cap-ran') || '';\n\
+               document.body.setAttribute('data-cap-ran', prev ? prev + ',{id}' : '{id}');\n\
+             }})"
+        );
+        scripts.push(UserscriptPayload {
+            script_id: id,
+            name: format!("Cap {i}"),
+            run_at: "document-start".to_owned(),
+            inject_into: "content".to_owned(),
+            no_frames: true,
+            source_js: src,
+        });
+    }
+
+    host.shell
+        .tx
+        .send(ShellToEngine::SetUserscripts(UserscriptsBundle {
+            tab_id,
+            scripts,
+        }))
+        .expect("send SetUserscripts");
+
+    // Deliberately do NOT reply to any GM requests so all 64 inflight slots remain occupied.
+    let mut seq = 300u64;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut probe = Value::Null;
+    while Instant::now() < deadline {
+        seq += 1;
+        let raw = eval_js(
+            &host,
+            seq,
+            tab_id,
+            "JSON.stringify({\
+               ran: document.body.getAttribute('data-cap-ran') || '',\
+               busyErr: document.body.getAttribute('data-busy-err') || '',\
+               oversizeErr: document.body.getAttribute('data-oversize-err') || ''\
+             })",
+        );
+        let unwrapped: String = serde_json::from_str(&raw).unwrap_or(raw);
+        if let Ok(v) = serde_json::from_str::<Value>(&unwrapped) {
+            probe = v;
+            if !probe["busyErr"].as_str().unwrap_or_default().is_empty()
+                && !probe["oversizeErr"].as_str().unwrap_or_default().is_empty()
+                && probe["ran"].as_str().unwrap_or_default().contains("cap-8")
+            {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let ran_list: Vec<&str> = probe["ran"]
+        .as_str()
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(
+        ran_list.len(),
+        8,
+        "expected exactly 8 isolated worlds (cap=8), got {ran_list:?} (probe={probe})"
+    );
+    assert!(!ran_list.contains(&"cap-9"), "cap-9 must be blocked by compartment cap");
+    assert!(!ran_list.contains(&"cap-10"), "cap-10 must be blocked by compartment cap");
+    assert!(
+        probe["busyErr"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("GM bridge busy"),
+        "expected 65th inflight GM call to reject with 'GM bridge busy', got {probe}"
+    );
+    assert!(
+        probe["oversizeErr"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("GM payload too large"),
+        "expected oversized GM payload rejection, got {probe}"
+    );
+
+    shutdown_and_assert_clean(host);
+}

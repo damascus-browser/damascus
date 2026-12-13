@@ -39,7 +39,7 @@ use servo::{
     WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -177,6 +177,7 @@ struct TabWebViewState {
     fingerprint_script: Option<Rc<UserScript>>,
     userscript_payloads: Vec<UserscriptPayload>,
     userscript_handles: Vec<Rc<UserScript>>,
+    injected_scripts: HashSet<String>,
 }
 
 impl TabWebViewState {
@@ -2105,10 +2106,12 @@ impl WebViewDelegate for EngineWebViewDelegate {
                 fingerprint_script = Some(handle);
             }
             for payload in &parent_userscripts {
-                if payload.source_js.trim().is_empty() {
+                if payload.source_js.trim().is_empty()
+                    || !payload.inject_into.eq_ignore_ascii_case("page")
+                {
                     continue;
                 }
-                let handle = Rc::new(UserScript::from(wrap_userscript_for_ucm(payload)));
+                let handle = Rc::new(UserScript::from(wrap_page_userscript_for_ucm(payload)));
                 child_ucm.add_script(handle.clone());
                 userscript_handles.push(handle);
             }
@@ -2117,6 +2120,11 @@ impl WebViewDelegate for EngineWebViewDelegate {
         }
 
         let aux_webview = builder.build();
+        let (isolated_specs, injected_scripts) =
+            build_isolated_userscript_specs(&parent_userscripts);
+        if !isolated_specs.is_empty() {
+            script::set_isolated_userscripts(aux_webview.id(), isolated_specs);
+        }
         aux_webview.notify_theme_change(map_theme(theme));
         aux_webview.hide();
 
@@ -2163,6 +2171,7 @@ impl WebViewDelegate for EngineWebViewDelegate {
             fingerprint_script,
             userscript_payloads: parent_userscripts,
             userscript_handles,
+            injected_scripts,
         };
 
         self.shared
@@ -3195,6 +3204,16 @@ fn handle_control_command(
             script,
             await_promise,
         } => {
+            // ADR-0008 v2.1 Gate-0: `EvalJs` always executes in `EvalWorld::Main` and must
+            // never accept reserved `/* __RB_` engine control sentinels.
+            if script::is_reserved_engine_sentinel(&script) {
+                shared.emit(EngineToShell::JsEvalResult {
+                    request_id,
+                    tab_id,
+                    value_json: Err("rejected reserved engine sentinel in EvalWorld::Main".to_owned()),
+                });
+                return true;
+            }
             let webview = shared
                 .tabs
                 .borrow()
@@ -3762,7 +3781,7 @@ fn handle_control_command(
             }
         }
         ShellToEngine::SetUserscripts(bundle) => {
-            let live_scripts = {
+            let live_update = {
                 let mut tabs = shared.tabs.borrow_mut();
                 let Some(tab) = tabs.get_mut(&bundle.tab_id) else {
                     return true;
@@ -3774,24 +3793,37 @@ fn handle_control_command(
                 } else {
                     tab.userscript_handles.clear();
                 }
-                let mut wrapped_list = Vec::with_capacity(bundle.scripts.len());
+                let mut page_scripts = Vec::new();
                 for payload in &bundle.scripts {
-                    if payload.source_js.trim().is_empty() {
+                    if payload.source_js.trim().is_empty()
+                        || !payload.inject_into.eq_ignore_ascii_case("page")
+                    {
                         continue;
                     }
-                    let wrapped = wrap_userscript_for_ucm(payload);
+                    let wrapped = wrap_page_userscript_for_ucm(payload);
                     if let Some(ucm) = &tab.ucm {
                         let handle = Rc::new(UserScript::from(wrapped.clone()));
                         ucm.add_script(handle.clone());
                         tab.userscript_handles.push(handle);
                     }
-                    wrapped_list.push(wrapped);
+                    page_scripts.push(wrapped);
                 }
+                let (isolated_specs, injected_scripts) =
+                    build_isolated_userscript_specs(&bundle.scripts);
+                tab.injected_scripts = injected_scripts;
                 tab.userscript_payloads = bundle.scripts;
-                tab.webview.clone().map(|wv| (wv, wrapped_list))
+                tab.webview
+                    .clone()
+                    .map(|wv| (wv, page_scripts, isolated_specs))
             };
-            if let Some((wv, scripts)) = live_scripts {
-                for js in scripts {
+            if let Some((wv, page_scripts, isolated_specs)) = live_update {
+                let has_isolated = !isolated_specs.is_empty();
+                script::set_isolated_userscripts(wv.id(), isolated_specs);
+                if has_isolated {
+                    script::queue_live_isolated_injection(wv.id());
+                    wv.evaluate_javascript(script::ENGINE_WAKE_SENTINEL, |_| {});
+                }
+                for js in page_scripts {
                     wv.evaluate_javascript(js, |_| {});
                 }
             }
@@ -3818,7 +3850,7 @@ fn handle_control_command(
                         error,
                     },
                 );
-                wv.evaluate_javascript(script::GM_FLUSH_SENTINEL, |_| {});
+                wv.evaluate_javascript(script::ENGINE_WAKE_SENTINEL, |_| {});
             }
         }
     }
@@ -3833,9 +3865,7 @@ fn forward_userscript_gm_request(shared: &Rc<SharedEngineState>, call: script::U
         let tabs = shared.tabs.borrow();
         match tabs.get(&tab_id) {
             Some(tab) => (
-                tab.userscript_payloads
-                    .iter()
-                    .any(|p| p.script_id == call.script_id),
+                tab.injected_scripts.contains(&call.script_id),
                 tab.webview.clone(),
             ),
             None => (false, None),
@@ -3855,7 +3885,7 @@ fn forward_userscript_gm_request(shared: &Rc<SharedEngineState>, call: script::U
                     )),
                 },
             );
-            wv.evaluate_javascript(script::GM_FLUSH_SENTINEL, |_| {});
+            wv.evaluate_javascript(script::ENGINE_WAKE_SENTINEL, |_| {});
         }
         return;
     }
@@ -3868,22 +3898,32 @@ fn forward_userscript_gm_request(shared: &Rc<SharedEngineState>, call: script::U
     });
 }
 
-fn wrap_userscript_for_ucm(payload: &UserscriptPayload) -> String {
-    if !payload.inject_into.eq_ignore_ascii_case("page") {
-        // Route into the per-Window isolated SpiderMonkey compartment
-        // (`CompartmentSpecifier::NewCompartmentAndZone`) where the native `GM_*` host
-        // dispatcher is passed strictly as a lexical argument and never exposed to page JS.
-        let meta = serde_json::json!({
-            "script_id": payload.script_id,
-            "run_at": payload.run_at,
-            "no_frames": payload.no_frames,
+fn build_isolated_userscript_specs(
+    payloads: &[UserscriptPayload],
+) -> (Vec<script::IsolatedUserscriptSpec>, HashSet<String>) {
+    let mut specs = Vec::new();
+    let mut ids = HashSet::new();
+    for payload in payloads {
+        if payload.source_js.trim().is_empty()
+            || payload.inject_into.eq_ignore_ascii_case("page")
+            || payload.script_id.trim().is_empty()
+        {
+            continue;
+        }
+        if !ids.insert(payload.script_id.clone()) {
+            continue;
+        }
+        specs.push(script::IsolatedUserscriptSpec {
+            script_id: payload.script_id.clone(),
+            run_at: payload.run_at.clone(),
+            no_frames: payload.no_frames,
+            source: payload.source_js.clone(),
         });
-        return format!(
-            "{}{meta} */\n{}",
-            script::ISOLATED_USERSCRIPT_PREFIX, payload.source_js
-        );
     }
+    (specs, ids)
+}
 
+fn wrap_page_userscript_for_ucm(payload: &UserscriptPayload) -> String {
     // Explicit `@inject-into page` scripts run in page realm fail-closed with zero `GM_*` access.
     let trimmed_start = payload.source_js.trim_start();
     let trimmed_end = payload.source_js.trim_end();
@@ -3995,11 +4035,13 @@ fn create_or_replace_tab(
         fingerprint_script: None,
         userscript_payloads: Vec::new(),
         userscript_handles: Vec::new(),
+        injected_scripts: HashSet::new(),
     };
 
     if let Some(old_tab) = shared.tabs.borrow_mut().insert(tab_id, tab_state)
         && let Some(old_wv) = old_tab.webview
     {
+        script::clear_isolated_userscripts(old_wv.id());
         shared.webview_to_tab.borrow_mut().remove(&old_wv.id());
     }
 
@@ -4105,10 +4147,12 @@ fn build_webview_for_tab(
             }
             tab.userscript_handles.clear();
             for payload in &tab.userscript_payloads {
-                if payload.source_js.trim().is_empty() {
+                if payload.source_js.trim().is_empty()
+                    || !payload.inject_into.eq_ignore_ascii_case("page")
+                {
                     continue;
                 }
-                let handle = Rc::new(UserScript::from(wrap_userscript_for_ucm(payload)));
+                let handle = Rc::new(UserScript::from(wrap_page_userscript_for_ucm(payload)));
                 ucm.add_script(handle.clone());
                 tab.userscript_handles.push(handle);
             }
@@ -4138,6 +4182,21 @@ fn build_webview_for_tab(
         .url(url)
         .build();
 
+    let wv_id = webview.id();
+    let isolated_specs = {
+        let mut tabs = shared.tabs.borrow_mut();
+        if let Some(tab) = tabs.get_mut(&tab_id) {
+            let (specs, injected) = build_isolated_userscript_specs(&tab.userscript_payloads);
+            tab.injected_scripts = injected;
+            specs
+        } else {
+            Vec::new()
+        }
+    };
+    if !isolated_specs.is_empty() {
+        script::set_isolated_userscripts(wv_id, isolated_specs);
+    }
+
     webview.notify_theme_change(map_theme(theme));
     if ax_active {
         webview.set_accessibility_active(true);
@@ -4159,7 +4218,6 @@ fn build_webview_for_tab(
         webview.set_focused(false);
     }
 
-    let wv_id = webview.id();
     shared.webview_to_tab.borrow_mut().insert(wv_id, tab_id);
     if let Some(tab) = shared.tabs.borrow_mut().get_mut(&tab_id) {
         tab.webview = Some(webview);
@@ -4171,6 +4229,7 @@ fn close_tab(shared: &Rc<SharedEngineState>, tab_id: TabId) {
     if let Some(tab) = removed
         && let Some(wv) = tab.webview
     {
+        script::clear_isolated_userscripts(wv.id());
         shared.webview_to_tab.borrow_mut().remove(&wv.id());
     }
     shared.rendering_context.remove_tab(tab_id);
@@ -4286,8 +4345,10 @@ fn set_tab_suspended(
                 return;
             };
             if let Some(wv) = tab.webview.take() {
+                script::clear_isolated_userscripts(wv.id());
                 shared.webview_to_tab.borrow_mut().remove(&wv.id());
             }
+            tab.injected_scripts.clear();
             tab.ucm = None;
             tab.cosmetic_stylesheet = None;
             tab.cosmetic_scripts.clear();
@@ -6496,7 +6557,7 @@ mod tests {
     }
 
     #[test]
-    fn wrap_userscript_for_ucm_routes_content_to_isolated_compartment_and_page_fail_closed() {
+    fn userscript_routing_uses_out_of_band_isolated_specs_and_fail_closed_page_ucm() {
         let factory_js = "/* rust-browser isolated userscript world: demo-script */\n\
             (function(__rbHostDispatch, __rbSessionNonce) {\n\
               'use strict';\n\
@@ -6510,15 +6571,6 @@ mod tests {
             no_frames: true,
             source_js: factory_js.to_owned(),
         };
-        let wrapped_content = wrap_userscript_for_ucm(&content_payload);
-        assert!(
-            wrapped_content.starts_with(script::ISOLATED_USERSCRIPT_PREFIX),
-            "expected isolated compartment sentinel header, got:\n{wrapped_content}"
-        );
-        assert!(wrapped_content.contains("\"script_id\":\"demo-script\""));
-        assert!(wrapped_content.contains("\"no_frames\":true"));
-        assert!(!wrapped_content.contains("__rbPrivateUserscriptDispatch"));
-
         let page_payload = UserscriptPayload {
             script_id: "demo-page".to_owned(),
             name: "Demo Page".to_owned(),
@@ -6527,10 +6579,21 @@ mod tests {
             no_frames: true,
             source_js: factory_js.to_owned(),
         };
-        let wrapped_page = wrap_userscript_for_ucm(&page_payload);
+
+        let (specs, injected) =
+            build_isolated_userscript_specs(&[content_payload.clone(), page_payload.clone()]);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].script_id, "demo-script");
+        assert!(specs[0].no_frames);
+        assert!(!script::is_reserved_engine_sentinel(&specs[0].source));
+        assert!(injected.contains("demo-script"));
+        assert!(!injected.contains("demo-page"));
+
+        let wrapped_page = wrap_page_userscript_for_ucm(&page_payload);
         assert!(wrapped_page.contains("})(undefined, undefined);"));
         assert!(wrapped_page.contains("DOMContentLoaded"));
         assert!(wrapped_page.contains("window.top === window.self"));
         assert!(!wrapped_page.contains("__rbPrivateUserscriptDispatch"));
+        assert!(!script::is_reserved_engine_sentinel(&wrapped_page));
     }
 }

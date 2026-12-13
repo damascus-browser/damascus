@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Package, sign (Developer ID / ad-hoc), and optionally notarize `RustBrowser.app`.
+# Package, sign (Developer ID / ad-hoc), and optionally notarize `RustinetExplorer.app`.
 #
-# Layout produced under `<output>/RustBrowser.app`:
+# Layout produced under `<output>/RustinetExplorer.app`:
 #   Contents/
 #     Info.plist
 #     MacOS/browser-shell
@@ -14,7 +14,7 @@
 #   1. Bundled dylibs/plugins (if any)
 #   2. Contents/Helpers/engine-host (entitlements-shell.plist — NO JIT)
 #   3. Contents/Helpers/servo-host  (entitlements-servo-host.plist — scoped JIT)
-#   4. Contents/MacOS/browser-shell & outer RustBrowser.app (entitlements-shell.plist — NO JIT)
+#   4. Contents/MacOS/browser-shell & outer RustinetExplorer.app (entitlements-shell.plist — NO JIT)
 #
 # Never echoes or stores credentials; notarization uses an existing `notarytool` keychain profile.
 
@@ -24,7 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 OUTPUT_DIR="${REPO_ROOT}/dist"
-APP_NAME="RustBrowser.app"
+APP_NAME="RustinetExplorer.app"
 SIGN_MODE="none" # none | dev-id | ad-hoc
 DO_BUILD=0
 BUNDLE_DYLIBS=0
@@ -58,7 +58,7 @@ Options:
   --notarize                     Submit signed .app to Apple Notary Service and staple ticket
                                  (requires --sign and --keychain-profile)
   --keychain-profile <name>      Keychain profile name created with `xcrun notarytool store-credentials`
-  --dmg                          Also produce <output>/RustBrowser.dmg via hdiutil
+  --dmg                          Also produce <output>/RustinetExplorer.dmg via hdiutil
   --output <dir>                 Output directory (default: dist)
   --dry-run                      Validate plists, inspect paths/identities, and print plan without mutating disk
   -h, --help                     Show this help text
@@ -393,9 +393,9 @@ fi
 # 7. Optional Apple Notarization + Stapling.
 if [[ "${DO_NOTARIZE}" -eq 1 ]]; then
     echo "==> Packaging zip for Apple Notary Service..."
-    NOTARY_TMPDIR="$(mktemp -d -t rustbrowser-notary)"
+    NOTARY_TMPDIR="$(mktemp -d -t rustinetexplorer-notary)"
     trap 'rm -rf "${NOTARY_TMPDIR}"' EXIT
-    NOTARY_ZIP="${NOTARY_TMPDIR}/RustBrowser.zip"
+    NOTARY_ZIP="${NOTARY_TMPDIR}/RustinetExplorer.zip"
     ditto -c -k --keepParent "${APP_BUNDLE}" "${NOTARY_ZIP}"
 
     echo "==> Submitting to Apple Notary Service (keychain profile: ${KEYCHAIN_PROFILE})..."
@@ -411,10 +411,10 @@ fi
 
 # 8. Optional DMG packaging.
 if [[ "${DO_DMG}" -eq 1 ]]; then
-    DMG_PATH="${OUTPUT_DIR}/RustBrowser.dmg"
+    DMG_PATH="${OUTPUT_DIR}/RustinetExplorer.dmg"
     echo "==> Creating ${DMG_PATH}..."
     rm -f "${DMG_PATH}"
-    hdiutil create -volname "Rust Browser" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DMG_PATH}"
+    hdiutil create -volname "Rustinet Explorer" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DMG_PATH}"
     if [[ "${SIGN_MODE}" == "dev-id" ]]; then
         codesign --force --sign "${RESOLVED_ID}" --timestamp "${DMG_PATH}"
         codesign --verify --verbose=2 "${DMG_PATH}"

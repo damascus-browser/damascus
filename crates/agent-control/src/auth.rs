@@ -403,6 +403,10 @@ pub fn scope_for_method(method: &str) -> CapabilityScope {
 
         "act" | "input.performActions" | "input.releaseActions" => CapabilityScope::InputAct,
 
+        // `EvalJs` is strictly separate from `ReadInspect` (`storage.getCookies` is in
+        // `ReadInspect`, whereas `eval_js` / `script.evaluate` / `script.callFunction` require
+        // `EvalJs` and ALWAYS execute strictly in `EvalWorld::Main`, never an isolated
+        // userscript compartment; see ADR-0008 v2 §1.1 & §4).
         "eval_js"
         | "script.evaluate"
         | "script.callFunction"
@@ -436,6 +440,11 @@ pub fn scope_for_method(method: &str) -> CapabilityScope {
 }
 
 /// Returns the default non-admin capability scopes granted to standard agent sessions.
+///
+/// Note (ADR-0008 v2 §1.1): `CapabilityScope::EvalJs` (`eval_js`, `script.evaluate`,
+/// `script.callFunction`) is strictly separate from `CapabilityScope::ReadInspect`
+/// (`storage.getCookies`, snapshots, `inspect_*`). Both are currently included in
+/// `default_agent_scopes()`, and `eval_js` always executes strictly in `EvalWorld::Main`.
 #[must_use]
 pub fn default_agent_scopes() -> Vec<CapabilityScope> {
     vec![

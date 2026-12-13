@@ -585,6 +585,8 @@ impl BrowserWindow {
 
 
     pub(crate) fn shutdown_engines_sync(&mut self) {
+        // Persist debounced GM_setValue / GM_deleteValue writes before tearing down engines.
+        self.userscript_ui.flush_gm_kv();
         if let Some(sup) = &mut self.supervisor {
             sup.shutdown_all_sync();
         }
@@ -875,7 +877,7 @@ impl BrowserWindow {
             input.sync_url(&effective_url, true, window, cx);
         });
         self.sync_active_tab_fingerprint_config();
-        let matched_userscripts = self.userscript_ui.matched_payloads_for_url(&effective_url);
+        let matched_userscripts = self.userscript_ui.matched_payloads_for_tab(tab_id, &effective_url);
         if let Some(sup) = &self.supervisor {
             if !matched_userscripts.is_empty() {
                 sup.send_to_tab(
@@ -918,7 +920,7 @@ impl BrowserWindow {
             self.tabs.set_muted_tab(tab_id, true);
         }
         self.sync_active_tab_fingerprint_config();
-        let matched_userscripts = self.userscript_ui.matched_payloads_for_url(&effective_url);
+        let matched_userscripts = self.userscript_ui.matched_payloads_for_tab(tab_id, &effective_url);
         if let Some(sup) = &self.supervisor {
             if !matched_userscripts.is_empty() {
                 sup.send_to_tab(
@@ -1142,6 +1144,7 @@ impl BrowserWindow {
         self.drm_banners.remove(&tab_id);
         self.compositing_stats.remove(&tab_id);
         self.nav_started_at.remove(&tab_id);
+        self.userscript_ui.forget_tab(tab_id);
         self.devtools_eval_requests.retain(|_, tid| *tid != tab_id);
         self.pending_rpcs.prune_stale_or_tab(Some(tab_id));
         if self.autofill_popover.tab_id == Some(tab_id) {
@@ -1354,7 +1357,7 @@ impl BrowserWindow {
             .map(|tab| (tab.id, tab.nav.url.clone()))
             .collect();
         for (tab_id, url) in targets {
-            let scripts = self.userscript_ui.matched_payloads_for_url(&url);
+            let scripts = self.userscript_ui.matched_payloads_for_tab(tab_id, &url);
             if let Some(sup) = &self.supervisor {
                 sup.send_to_tab(
                     tab_id,
@@ -1745,7 +1748,7 @@ impl BrowserWindow {
             self.tabs.set_muted_tab(tab_id, true);
         }
         self.sync_active_tab_fingerprint_config();
-        let matched_userscripts = self.userscript_ui.matched_payloads_for_url(&effective_url);
+        let matched_userscripts = self.userscript_ui.matched_payloads_for_tab(tab_id, &effective_url);
         if let Some(sup) = &self.supervisor {
             if !matched_userscripts.is_empty() {
                 sup.send_to_tab(
@@ -1821,17 +1824,19 @@ impl BrowserWindow {
         op: &str,
         payload_json: &str,
     ) {
-        let page_origin = self
+        let committed_url = self
             .tabs
             .tab(tab_id)
-            .and_then(|t| Url::parse(&t.nav.url).ok())
-            .map(|u| u.origin().ascii_serialization())
+            .map(|t| t.nav.url.clone())
             .unwrap_or_default();
 
-        match self
-            .userscript_ui
-            .prepare_gm_dispatch(script_id, op, payload_json, &page_origin)
-        {
+        match self.userscript_ui.prepare_gm_dispatch(
+            tab_id,
+            &committed_url,
+            script_id,
+            op,
+            payload_json,
+        ) {
             Ok((bridge, meta, req)) => {
                 let clipboard_write = match &req {
                     userscript_engine::GmBridgeRequest::SetClipboard { data, .. } => {

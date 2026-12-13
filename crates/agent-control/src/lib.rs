@@ -430,6 +430,10 @@ impl AgentControlService {
                     .await;
                 Ok(serde_json::to_value(out).unwrap_or(Value::Null))
             }
+            // `eval_js` (and WebDriver BiDi `script.evaluate` / `script.callFunction`, which route
+            // through here) requires `CapabilityScope::EvalJs` (distinct from `ReadInspect`),
+            // ALWAYS executes strictly in `EvalWorld::Main`, and rejects legacy userscript
+            // comment sentinels at the `agent-control` boundary (ADR-0008 v2 P1-4).
             "eval_js" => {
                 let tab_id = self.resolve_tab_id(explicit_tab, claims).await?;
                 let script = params
@@ -437,6 +441,12 @@ impl AgentControlService {
                     .and_then(Value::as_str)
                     .ok_or_else(|| DispatchError::InvalidParams("missing 'script'".to_owned()))?
                     .to_owned();
+                if contains_legacy_userscript_sentinel(&script) {
+                    return Err(DispatchError::InvalidParams(
+                        "legacy userscript comment sentinels are forbidden in eval_js (EvalWorld::Main only)"
+                            .to_owned(),
+                    ));
+                }
                 let await_promise = params
                     .get("await_promise")
                     .and_then(Value::as_bool)
@@ -1031,6 +1041,24 @@ fn extract_urls_from_script(script: &str) -> Vec<String> {
     urls
 }
 
+/// Returns `true` if `script` contains any legacy in-band userscript/compartment routing
+/// sentinel comment (`/* __RB_ISOLATED_USERSCRIPT__:`, `/* __RB_SUBFRAME_ONLY__`,
+/// `/* __RB_GM_FLUSH__`, or `/* rust-browser isolated userscript world:`).
+///
+/// External MCP / Instrumentation Bus / WebDriver BiDi `eval_js` calls ALWAYS execute strictly
+/// in `EvalWorld::Main` and fail closed if any legacy sentinel is present (ADR-0008 v2 P1-4).
+#[must_use]
+pub fn contains_legacy_userscript_sentinel(script: &str) -> bool {
+    const LEGACY_SENTINELS: &[&str] = &[
+        "__rb_isolated_userscript__",
+        "__rb_subframe_only__",
+        "__rb_gm_flush__",
+        "rust-browser isolated userscript world:",
+    ];
+    let lower = script.to_ascii_lowercase();
+    LEGACY_SENTINELS.iter().any(|s| lower.contains(s))
+}
+
 fn deobfuscate_js_literals(lower: &str) -> String {
     lower
         .chars()
@@ -1069,5 +1097,73 @@ mod tests {
         assert_eq!(nested.network_idle_ms, 120);
         assert_eq!(nested.dom_quiet_ms, 60);
         assert_eq!(nested.max_inflight, 1);
+    }
+
+    #[test]
+    fn eval_js_scope_is_separate_from_read_inspect_and_rejects_legacy_sentinels() {
+        use browser_core::CapabilityScope;
+
+        assert_eq!(scope_for_method("eval_js"), CapabilityScope::EvalJs);
+        assert_eq!(scope_for_method("script.evaluate"), CapabilityScope::EvalJs);
+        assert_eq!(
+            scope_for_method("script.callFunction"),
+            CapabilityScope::EvalJs
+        );
+        assert_eq!(
+            scope_for_method("storage.getCookies"),
+            CapabilityScope::ReadInspect
+        );
+        assert_ne!(
+            scope_for_method("eval_js"),
+            scope_for_method("storage.getCookies")
+        );
+
+        let issuer = TokenIssuer::new(60);
+        let tab = TabId::new();
+        let read_only = issuer.issue_token_at(
+            "inspector",
+            vec![CapabilityScope::ReadInspect],
+            Some(tab),
+            Some(60),
+            10_000,
+        );
+        assert!(
+            issuer
+                .verify_at(
+                    read_only.token.expose_secret(),
+                    scope_for_method("storage.getCookies"),
+                    Some(tab),
+                    20_000
+                )
+                .is_ok()
+        );
+        assert!(matches!(
+            issuer.verify_at(
+                read_only.token.expose_secret(),
+                scope_for_method("eval_js"),
+                Some(tab),
+                20_000
+            ),
+            Err(AuthError::InsufficientScope {
+                required: CapabilityScope::EvalJs
+            })
+        ));
+
+        for forbidden in [
+            "/* __RB_ISOLATED_USERSCRIPT__:demo */\n1+1",
+            "   /* __RB_SUBFRAME_ONLY__ */\nwindow.top",
+            "/* __RB_GM_FLUSH__ */",
+            "(/* rust-browser isolated userscript world: s1 */ () => 1)()",
+            "/* __rb_isolated_userscript__:case-folded */",
+        ] {
+            assert!(
+                contains_legacy_userscript_sentinel(forbidden),
+                "must detect legacy sentinel in: {forbidden}"
+            );
+        }
+        assert!(!contains_legacy_userscript_sentinel("document.title"));
+        assert!(!contains_legacy_userscript_sentinel(
+            "(() => window.location.href)()"
+        ));
     }
 }

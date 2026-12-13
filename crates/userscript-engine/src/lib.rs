@@ -21,12 +21,12 @@ pub mod storage;
 
 pub use bridge::{
     BridgeError, GmBridge, GmBridgePolicy, GmBridgeRequest, GmBridgeResponse, GmNotificationEvent,
-    GmXhrRequest, GmXhrResponse, IsolatedWorldBundle, RegisteredMenuCommand, build_gm_info_json,
-    build_isolated_world_bundle, validate_connect_target,
+    GmXhrRequest, GmXhrResponse, IsolatedWorldBundle, KV_FLUSH_DEBOUNCE_MS, RegisteredMenuCommand,
+    build_gm_info_json, build_isolated_world_bundle, validate_connect_target,
 };
 pub use installer::{
-    InstalledUserscript, UserscriptInstallDiff, UserscriptRegistry, compute_install_diff,
-    is_userscript_navigation,
+    GM_STORAGE_VISIBILITY_WARNING, InstalledUserscript, UserscriptInstallDiff, UserscriptRegistry,
+    compute_install_diff, is_userscript_navigation,
 };
 pub use matcher::{CompiledScriptMatcher, MatcherError};
 pub use metadata::{

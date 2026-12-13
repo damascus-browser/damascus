@@ -4657,8 +4657,10 @@ impl ScriptThread {
             return;
         };
 
-        if script == crate::dom::userscripts::GM_FLUSH_SENTINEL {
-            crate::dom::userscripts::flush_gm_replies(cx, &window);
+        // Engine-internal wake-up: drains Rust-queued live injections and GM replies. It carries
+        // no data, so it grants nothing even if an embedder or page manages to send it.
+        if script == crate::dom::userscripts::ENGINE_WAKE_SENTINEL {
+            crate::dom::userscripts::service_engine_wake(cx, &window);
             let _ = self.senders.pipeline_to_constellation_sender.send((
                 webview_id,
                 pipeline_id,
@@ -4669,14 +4671,15 @@ impl ScriptThread {
             ));
             return;
         }
-        if script.starts_with(crate::dom::userscripts::ISOLATED_USERSCRIPT_PREFIX) {
-            crate::dom::userscripts::execute_isolated_userscript(cx, &window, &script);
+        // Embedder evaluation always runs in the main world; reserved sentinels never route code
+        // anywhere else and are refused outright.
+        if crate::dom::userscripts::is_reserved_engine_sentinel(&script) {
             let _ = self.senders.pipeline_to_constellation_sender.send((
                 webview_id,
                 pipeline_id,
                 ScriptToConstellationMessage::FinishJavaScriptEvaluation(
                     evaluation_id,
-                    Ok(embedder_traits::JSValue::Undefined),
+                    Err(JavaScriptEvaluationError::CompilationFailure),
                 ),
             ));
             return;

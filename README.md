@@ -1,7 +1,9 @@
-# Rust Browser (Profile C+)
+# Rustinet Explorer (Profile C+)
 
 A high-performance, privacy-native, extension-free Rust web browser targeting **macOS** (with **Linux** cross-platform support), licensed under **`AGPL-3.0-only`**.
 
+- **Repository:** <https://github.com/rustinet-explorer/rustinet-explorer>
+- **Naming:** the user-facing product name is **Rustinet Explorer** (window title, menu bar, `dist/RustinetExplorer.app`, bundle id `org.rustinet-explorer.RustinetExplorer`). Internal Cargo package / binary names (`browser-shell`, `servo-host`, `engine-host`, `rust-browser-ctl`) are unchanged.
 - **License:** [GNU Affero General Public License v3 (`LICENSE`)](LICENSE)
 - **Third-Party Attributions:** [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
 - **Architecture & Decisions:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`docs/adr/README.md`](docs/adr/README.md)
