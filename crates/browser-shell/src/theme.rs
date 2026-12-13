@@ -1,6 +1,8 @@
 //! Live OS Light/Dark theme synchronization and `WebColorSchemePolicy` resolution.
 
-use browser_core::{DomainPolicy, EngineKind, ResolvedTheme, ThemeMode, WebColorSchemePolicy};
+use browser_core::{
+    ContainerId, DomainPolicy, EngineKind, ResolvedTheme, ThemeMode, WebColorSchemePolicy,
+};
 use gpui::{Hsla, Rgba, WindowAppearance, rgb, rgba};
 use privacy_broker::{PrivacyTier, TierPreset};
 use url::Url;
@@ -90,6 +92,7 @@ pub struct ChromePalette {
     pub theme: ResolvedTheme,
     pub titlebar_bg: Rgba,
     pub toolbar_bg: Rgba,
+    pub overlay_bg: Rgba,
     pub surface_bg: Rgba,
     pub pill_bg: Rgba,
     pub pill_hover_bg: Rgba,
@@ -100,6 +103,8 @@ pub struct ChromePalette {
     pub text_muted: Rgba,
     pub accent: Rgba,
     pub accent_soft: Rgba,
+    pub success: Rgba,
+    pub danger: Rgba,
     pub warning_bg: Rgba,
     pub warning_border: Rgba,
     pub selection_bg: Hsla,
@@ -113,6 +118,7 @@ impl ChromePalette {
                 theme,
                 titlebar_bg: rgba(0x13161ee8),
                 toolbar_bg: rgb(0x1b1f29),
+                overlay_bg: rgb(0x1f2533),
                 surface_bg: rgb(0x14171e),
                 pill_bg: rgb(0x252b38),
                 pill_hover_bg: rgb(0x303849),
@@ -123,6 +129,8 @@ impl ChromePalette {
                 text_muted: rgb(0x9aa4b8),
                 accent: rgb(0x38bdf8),
                 accent_soft: rgba(0x38bdf828),
+                success: rgb(0x34d399),
+                danger: rgb(0xf87171),
                 warning_bg: rgb(0x2c2214),
                 warning_border: rgb(0xf59e0b),
                 selection_bg: rgba(0x38bdf844).into(),
@@ -131,6 +139,7 @@ impl ChromePalette {
                 theme,
                 titlebar_bg: rgba(0xf1f4f9eb),
                 toolbar_bg: rgb(0xffffff),
+                overlay_bg: rgb(0xffffff),
                 surface_bg: rgb(0xf7f8fa),
                 pill_bg: rgb(0xe8edf5),
                 pill_hover_bg: rgb(0xdbe3f0),
@@ -141,11 +150,65 @@ impl ChromePalette {
                 text_muted: rgb(0x525d72),
                 accent: rgb(0x0284c7),
                 accent_soft: rgba(0x0284c722),
+                success: rgb(0x059669),
+                danger: rgb(0xdc2626),
                 warning_bg: rgb(0xfffbeb),
                 warning_border: rgb(0xd97706),
                 selection_bg: rgba(0x0284c738).into(),
             },
         }
+    }
+}
+
+/// Visual accent color + short badge label for non-default container tabs.
+///
+/// Colors:
+/// - `Personal` -> Blue
+/// - `Work` -> Amber
+/// - `Shopping` -> Emerald
+/// - `Ephemeral` -> Purple
+#[must_use]
+pub fn container_badge_style(container_id: &ContainerId, theme: ResolvedTheme) -> Option<(Rgba, String)> {
+    let raw = container_id.as_str();
+    if raw == "default" {
+        return None;
+    }
+    if container_id.is_ephemeral() {
+        let color = match theme {
+            ResolvedTheme::Light => rgb(0x7b3fe4),
+            ResolvedTheme::Dark => rgb(0xc084fc),
+        };
+        return Some((color, "Private".to_owned()));
+    }
+    match raw {
+        "personal" => Some((
+            match theme {
+                ResolvedTheme::Light => rgb(0x0060df),
+                ResolvedTheme::Dark => rgb(0x60a5fa),
+            },
+            "Personal".to_owned(),
+        )),
+        "work" => Some((
+            match theme {
+                ResolvedTheme::Light => rgb(0xd97706),
+                ResolvedTheme::Dark => rgb(0xfbbf24),
+            },
+            "Work".to_owned(),
+        )),
+        "shopping" => Some((
+            match theme {
+                ResolvedTheme::Light => rgb(0x059669),
+                ResolvedTheme::Dark => rgb(0x34d399),
+            },
+            "Shopping".to_owned(),
+        )),
+        other => Some((
+            match theme {
+                ResolvedTheme::Light => rgb(0x0e7490),
+                ResolvedTheme::Dark => rgb(0x2dd4bf),
+            },
+            other.to_owned(),
+        )),
     }
 }
 
@@ -189,5 +252,18 @@ mod tests {
             tm.resolved_web_scheme(PrivacyTier::Paranoid, Some(&url)),
             ResolvedTheme::Light
         );
+    }
+
+    #[test]
+    fn container_badge_colors_are_distinct_across_themes() {
+        assert!(container_badge_style(&ContainerId::default_container(), ResolvedTheme::Dark).is_none());
+        let p = container_badge_style(&ContainerId::personal(), ResolvedTheme::Light).unwrap();
+        let w = container_badge_style(&ContainerId::work(), ResolvedTheme::Light).unwrap();
+        let s = container_badge_style(&ContainerId::shopping(), ResolvedTheme::Light).unwrap();
+        let e = container_badge_style(&ContainerId::ephemeral(), ResolvedTheme::Light).unwrap();
+        assert_ne!(p.0, w.0);
+        assert_ne!(w.0, s.0);
+        assert_ne!(s.0, e.0);
+        assert_eq!(e.1, "Private");
     }
 }

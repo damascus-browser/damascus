@@ -2,12 +2,13 @@
 //! capture tests for `browser-shell`.
 
 use browser_core::{
-    CompositingPath, ContainerId, DrmDetectionInfo, DrmHandoffTarget, DrmTrigger, EngineKind,
-    MediaPlaybackState, PrivacyDecisionKind, RenderedFrameMeta, ResourceKind,
-    RgbaColor, SessionSnapshot, TabGroup, TabGroupColor, TabId, TabLifecycleState, TabMediaState,
-    TabRecord,
+    CompositingPath, ContainerId, ContainerProfile, ContextMenuActionKind, ContextMenuPayload,
+    DownloadItem, DownloadState, DrmDetectionInfo, DrmHandoffTarget, DrmTrigger, EngineKind,
+    FindInPageQuery, FindInPageResult, FramePacingMetrics, MediaPlaybackState, PrivacyDecisionKind,
+    RenderedFrameMeta, ResourceKind, RgbaColor, SessionSnapshot, TabGroup, TabGroupColor, TabId,
+    TabLifecycleState, TabMediaState, TabRecord, clamp_zoom_factor,
 };
-use browser_ipc::{PrivacyBrokerClient, PrivacyControlServer, PrivacyResponse};
+use browser_ipc::{EngineToShell, PrivacyBrokerClient, PrivacyControlServer, PrivacyResponse, ShellToEngine};
 use privacy_broker::{
     DnsUncloaker, EvaluateRequest, MockDnsLookup, PrivacyBroker, PrivacyDecision,
 };
@@ -427,6 +428,18 @@ fn handle_fixture_conn(mut stream: TcpStream, wav_bytes: &[u8]) {
         "/target" => {
             let body = b"<!DOCTYPE html><html><body><h1>Target Reached</h1></body></html>";
             write_http_response(&mut stream, 200, "OK", "text/html; charset=utf-8", &[], body, method);
+        }
+        "/download.zip" => {
+            let payload = b"PK\x03\x04rust-browser-e2e-download-artifact-payload";
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/zip",
+                &[("Content-Disposition", "attachment; filename=\"artifact.zip\"")],
+                payload,
+                method,
+            );
         }
         _ => {
             let body = b"Not Found";
@@ -990,4 +1003,257 @@ fn cross_platform_linux_structural_checks() {
     assert!(stats.cname_uncloaked_blocks >= 1);
     assert!(stats.params_stripped >= 1);
     assert_eq!(seen_decisions.len(), 2);
+
+    // 4. M3 daily-driver cross-platform contracts (FindInPage, ContextMenu, Downloads, Containers, Zoom, Pacing)
+    let builtins = ContainerProfile::builtins();
+    assert_eq!(builtins.len(), 4);
+    assert!(builtins.iter().any(|c| c.id.is_ephemeral() && c.ephemeral));
+    assert!(builtins.iter().any(|c| c.id == ContainerId::personal() && !c.ephemeral));
+    assert!(builtins.iter().any(|c| c.id == ContainerId::work() && !c.ephemeral));
+    assert!(builtins.iter().any(|c| c.id == ContainerId::shopping() && !c.ephemeral));
+
+    assert_eq!(clamp_zoom_factor(1.25), 1.25);
+    assert_eq!(clamp_zoom_factor(99.0), 5.0);
+    assert_eq!(clamp_zoom_factor(0.01), 0.25);
+    assert_eq!(clamp_zoom_factor(f32::NAN), 1.0);
+
+    let find_q = FindInPageQuery {
+        text: "Servo".to_owned(),
+        case_sensitive: true,
+        forward: true,
+        find_next: false,
+    };
+    let find_r = FindInPageResult {
+        active_match: 2,
+        total_matches: 5,
+    };
+    let ctx_payload = ContextMenuPayload {
+        x: 240,
+        y: 180,
+        link_url: Some("https://example.org/file.zip".to_owned()),
+        media_url: None,
+        selection_text: Some("Servo".to_owned()),
+        editable: false,
+        can_go_back: true,
+        can_go_forward: false,
+    };
+    let dl = DownloadItem {
+        id: 7,
+        tab_id: Some(t1.id),
+        url: "https://example.org/file.zip".to_owned(),
+        filename: "file.zip".to_owned(),
+        dest_path: "/tmp/file.zip".to_owned(),
+        mime_type: "application/zip".to_owned(),
+        received_bytes: 512,
+        total_bytes: Some(1024),
+        state: DownloadState::InProgress,
+        error: None,
+    };
+    let dl_back: DownloadItem = serde_json::from_str(&serde_json::to_string(&dl).unwrap()).unwrap();
+    assert_eq!(dl_back, dl);
+
+    let pacing = FramePacingMetrics {
+        dropped_busy_frames: 1,
+        triple_buffer_rotations: 120,
+        avg_frame_interval_us: 8_333,
+        p95_frame_interval_us: 9_100,
+    };
+    let shell_msgs = vec![
+        ShellToEngine::SetZoom { tab_id: t1.id, zoom_factor: 1.25 },
+        ShellToEngine::FindInPage { tab_id: t1.id, query: find_q },
+        ShellToEngine::ClearFindInPage { tab_id: t1.id },
+        ShellToEngine::RequestContextMenu { tab_id: t1.id, x: 100.0, y: 120.0 },
+        ShellToEngine::ContextMenuAction {
+            tab_id: t1.id,
+            action: ContextMenuActionKind::SaveLinkAs {
+                url: "https://example.org/file.zip".to_owned(),
+            },
+        },
+        ShellToEngine::TriggerDownload {
+            tab_id: Some(t1.id),
+            url: "https://example.org/file.zip".to_owned(),
+            suggested_filename: Some("file.zip".to_owned()),
+        },
+    ];
+    for msg in shell_msgs {
+        let encoded = serde_json::to_string(&msg).unwrap();
+        let _: ShellToEngine = serde_json::from_str(&encoded).unwrap();
+    }
+    let engine_msgs = vec![
+        EngineToShell::LinkHovered { tab_id: t1.id, url: Some("https://servo.org/".to_owned()) },
+        EngineToShell::FindResult { tab_id: t1.id, result: find_r },
+        EngineToShell::ZoomChanged { tab_id: t1.id, zoom_factor: 1.25 },
+        EngineToShell::ContextMenuRequested { tab_id: t1.id, payload: ctx_payload },
+        EngineToShell::OpenNewTabRequested {
+            parent_tab_id: t1.id,
+            child_tab_id: None,
+            url: "https://servo.org/".to_owned(),
+            background: false,
+        },
+        EngineToShell::DownloadRequested {
+            tab_id: t1.id,
+            url: "https://example.org/file.zip".to_owned(),
+            suggested_filename: "file.zip".to_owned(),
+        },
+        EngineToShell::FramePacingTelemetry { tab_id: t1.id, metrics: pacing },
+    ];
+    for msg in engine_msgs {
+        let encoded = serde_json::to_string(&msg).unwrap();
+        let _: EngineToShell = serde_json::from_str(&encoded).unwrap();
+    }
+
+    // 5. Verify all M3 source modules exist and viewport_view includes non-macOS Linux stubs.
+    let shell_src = workspace_root().join("crates/browser-shell/src");
+    for rel in ["storage.rs", "downloads.rs", "omnibox.rs", "viewport_view.rs", "tabs.rs", "theme.rs", "automation.rs"] {
+        assert!(shell_src.join(rel).is_file(), "expected M3 module {rel}");
+    }
+    let viewport_src = fs::read_to_string(shell_src.join("viewport_view.rs")).unwrap();
+    assert!(viewport_src.contains("#[cfg(not(target_os = \"macos\"))]"));
+    assert!(viewport_src.contains("SwipeTracker"));
+    assert!(viewport_src.contains("ViewportGesture"));
+}
+
+#[test]
+fn e2e_m3_daily_driver_ux_bench_and_session_restore() {
+    let server = LocalFixtureServer::start();
+    let base = server.base_url();
+    let tmp = TempDirGuard::new("rust-browser-m3-e2e");
+    let profile_dir = tmp.path().join("profile");
+    let downloads_dir = tmp.path().join("downloads");
+    let bench_path = tmp.path().join("bench.json");
+    let dark_dd_png = tmp.path().join("m3_dark_daily_driver.png");
+    let light_dd_png = tmp.path().join("m3_light_daily_driver.png");
+    let scenario_path = tmp.path().join("m3_scenario.json");
+
+    let scenario = json!({
+        "steps": [
+            { "action": "set_theme", "mode": "Dark" },
+            { "action": "wait_for_frames", "min_frames": 2, "timeout_ms": 12000 },
+            { "action": "toggle_bookmark" },
+            { "action": "set_bookmarks_bar", "open": true },
+            { "action": "set_zoom", "zoom_factor": 1.25 },
+            { "action": "open_container_tab", "container": "work", "url": format!("{base}/page2.html") },
+            { "action": "wait_for_frames", "min_frames": 1, "timeout_ms": 10000 },
+            { "action": "open_container_tab", "container": "ephemeral", "url": format!("{base}/target") },
+            { "action": "wait_for_frames", "min_frames": 1, "timeout_ms": 8000 },
+            { "action": "switch_tab", "index": 0 },
+            { "action": "wait_for_frames", "min_frames": 1, "timeout_ms": 8000 },
+            { "action": "toggle_find_bar", "open": true },
+            { "action": "find_in_page", "text": "Servo", "case_sensitive": false, "forward": true },
+            { "action": "simulate_link_hover", "url": format!("{base}/target") },
+            { "action": "trigger_download", "url": format!("{base}/download.zip"), "filename": "artifact.zip" },
+            { "action": "wait_ms", "ms": 400 },
+            { "action": "open_downloads", "open": true },
+            { "action": "open_omnibox_dropdown", "query": "page" },
+            { "action": "wait_ms", "ms": 200 },
+            { "action": "capture_window", "path": dark_dd_png },
+            { "action": "set_theme", "mode": "Light" },
+            { "action": "open_downloads", "open": false },
+            { "action": "show_context_menu", "x": 320, "y": 240, "link_url": format!("{base}/download.zip"), "selection_text": "Daily-Driver" },
+            { "action": "wait_ms", "ms": 200 },
+            { "action": "capture_window", "path": light_dd_png },
+            { "action": "save_session" },
+            { "action": "quit" }
+        ]
+    });
+    fs::write(&scenario_path, serde_json::to_vec_pretty(&scenario).unwrap()).unwrap();
+
+    let page1_url = format!("{base}/page1.html");
+    let profile_str = profile_dir.to_string_lossy().into_owned();
+    let downloads_str = downloads_dir.to_string_lossy().into_owned();
+    let bench_str = bench_path.to_string_lossy().into_owned();
+    let scenario_str = scenario_path.to_string_lossy().into_owned();
+
+    let (code, stdout, stderr) = run_browser_shell(
+        &[
+            "--engine",
+            "servo",
+            "--url",
+            &page1_url,
+            "--profile-dir",
+            &profile_str,
+            "--downloads-dir",
+            &downloads_str,
+            "--bench-json",
+            &bench_str,
+            "--capture-scenario",
+            &scenario_str,
+        ],
+        Duration::from_secs(60),
+        "m3 daily driver scenario",
+    );
+    assert_eq!(code, 0, "m3 scenario failed:\n{stdout}\n{stderr}");
+
+    if let Ok(dest_dir) = std::env::var("RUST_BROWSER_SAVE_SCREENSHOTS_DIR")
+        && !dest_dir.trim().is_empty()
+    {
+        let dest = PathBuf::from(dest_dir);
+        fs::create_dir_all(&dest).expect("create RUST_BROWSER_SAVE_SCREENSHOTS_DIR");
+        for (name, src) in [
+            ("m3_dark_daily_driver.png", &dark_dd_png),
+            ("m3_light_daily_driver.png", &light_dd_png),
+        ] {
+            let target = dest.join(name);
+            fs::copy(src, &target).unwrap();
+        }
+    }
+
+    // 1. Verify Dark & Light daily-driver screenshots.
+    let dark_lum = inspect_and_verify_png(&dark_dd_png);
+    let light_lum = inspect_and_verify_png(&light_dd_png);
+    assert!(
+        light_lum > dark_lum + 20.0,
+        "expected Light M3 capture ({light_lum:.2}) brighter than Dark ({dark_lum:.2})"
+    );
+
+    // 2. Verify live download completed via PrivacyBrokerProxy into downloads_dir.
+    let downloaded_file = downloads_dir.join("artifact.zip");
+    assert!(
+        downloaded_file.is_file(),
+        "expected downloaded file at '{}'",
+        downloaded_file.display()
+    );
+    assert_eq!(
+        fs::read(&downloaded_file).unwrap(),
+        b"PK\x03\x04rust-browser-e2e-download-artifact-payload"
+    );
+
+    // 3. Verify --bench-json telemetry report.
+    let bench_raw = fs::read_to_string(&bench_path).expect("read bench.json");
+    let bench_val: serde_json::Value = serde_json::from_str(&bench_raw).expect("parse bench.json");
+    assert!(bench_val["total_frames"].as_u64().unwrap_or(0) > 0);
+    assert!(bench_val["zero_copy_frames"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(bench_val["cpu_readback_count"].as_u64(), Some(0));
+    assert!(bench_val["avg_fps"].as_f64().unwrap_or(0.0) > 0.0);
+
+    // 4. Verify crash-safe session persistence excluded the ephemeral tab while keeping personal & work tabs.
+    let session_json_path = profile_dir.join("session.json");
+    assert!(session_json_path.is_file(), "expected session.json backup");
+    let session_raw = fs::read(&session_json_path).unwrap();
+    let snap: SessionSnapshot = serde_json::from_slice(&session_raw).unwrap();
+    assert_eq!(snap.tabs.len(), 2, "expected 2 non-ephemeral tabs, got: {snap:?}");
+    assert!(snap.tabs.iter().all(|t| !t.container_id.is_ephemeral()));
+    assert!(snap.tabs.iter().any(|t| t.container_id == ContainerId::work()));
+
+    // 5. Verify SQLite browser.sqlite exists and excluded ephemeral URL from history.
+    let db_path = profile_dir.join("browser.sqlite");
+    assert!(db_path.is_file(), "expected WAL browser.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).expect("open browser.sqlite");
+    let target_url = format!("{base}/target");
+    let ephem_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM history WHERE url = ?1",
+            [&target_url],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ephem_count, 0, "ephemeral URL leaked into SQLite history!");
+
+    // 6. Verify SQLite `sessions` table matches `session.json` and excludes ephemeral tabs.
+    let sql_session_raw: String = conn
+        .query_row("SELECT snapshot_json FROM sessions WHERE id = 1", [], |r| r.get(0))
+        .expect("load session row from SQLite");
+    let sql_snap: SessionSnapshot = serde_json::from_str(&sql_session_raw).unwrap();
+    assert_eq!(sql_snap.tabs.len(), 2);
+    assert!(sql_snap.tabs.iter().all(|t| !t.container_id.is_ephemeral()));
 }

@@ -20,8 +20,8 @@ pub mod sinkhole;
 
 pub use adblock::{AdblockEngine, CosmeticBundle, NetworkCheckResult};
 pub use dns::{
-    DnsHopResult, DnsLookup, DnsResolution, DnsUncloaker, HickoryDnsLookup, MAX_CNAME_DEPTH,
-    MockDnsLookup,
+    DnsCacheStore, DnsHopResult, DnsLookup, DnsResolution, DnsUncloaker, HickoryDnsLookup,
+    MAX_CNAME_DEPTH, MockDnsLookup,
 };
 pub use fst_sinkhole::FstDomainSinkhole;
 pub use html_filter::HtmlRewriterFilter;
@@ -30,7 +30,7 @@ pub use policy::{
     FilterListSource, ListKind, PrivacyPolicy, PrivacyTier, TierPreset, container_partition_key,
     is_eff_yellowlist_domain, is_third_party_host, normalize_host, upgrade_https_only,
 };
-pub use proxy::PrivacyBrokerProxy;
+pub use proxy::{IpFamily, PrivacyBrokerProxy};
 pub use sanitizer::{SanitizeResult, UrlSanitizer};
 pub use sinkhole::{DomainSinkhole, SinkholeVerdict};
 
@@ -347,6 +347,18 @@ impl PrivacyBroker {
         self.dns_uncloaker = uncloaker;
     }
 
+    /// Configures a persistent SQLite DNS cache at `cache_path` (e.g. `<profile_root>/dns_cache.sqlite3`),
+    /// hydrating non-expired entries immediately.
+    pub fn enable_dns_cache(&mut self, cache_path: std::path::PathBuf) -> Result<()> {
+        self.dns_uncloaker = DnsUncloaker::with_cache_path(Some(cache_path))?;
+        Ok(())
+    }
+
+    /// Flushes any pending persistent DNS cache writes to disk.
+    pub fn flush_dns_cache(&self) -> Result<()> {
+        self.dns_uncloaker.flush()
+    }
+
     /// Returns a reference to the [`AdblockEngine`].
     #[must_use]
     pub fn adblock(&self) -> &AdblockEngine {
@@ -485,7 +497,7 @@ impl PrivacyBroker {
         if !request_host.is_empty() {
             let owned_chain: Vec<String> = if preset.cname_uncloaking {
                 self.dns_uncloaker
-                    .cached_chain(&request_host)
+                    .cached_chain_for_container(&request_host, req.container_id.is_ephemeral())
                     .unwrap_or_else(|| vec![request_host.clone()])
             } else {
                 vec![request_host.clone()]
@@ -736,8 +748,23 @@ impl PrivacyBroker {
         html: &[u8],
         extra_selectors: &[&str],
     ) -> (Vec<u8>, u64) {
+        self.filter_html_for_context(url, "", &ContainerId::default_container(), html, extra_selectors)
+    }
+
+    /// Filters HTML bytes using container- and site-aware tier resolution
+    /// (`effective_tier_for_context`), keeping proxy and IPC evaluation consistent.
+    #[must_use]
+    pub fn filter_html_for_context(
+        &self,
+        url: &Url,
+        site_host: &str,
+        container_id: &ContainerId,
+        html: &[u8],
+        extra_selectors: &[&str],
+    ) -> (Vec<u8>, u64) {
         let host = url.host_str().unwrap_or("");
-        let tier = self.effective_tier(host);
+        let effective_site = if site_host.is_empty() { host } else { site_host };
+        let tier = self.effective_tier_for_context(effective_site, host, container_id);
         let preset = TierPreset::for_tier(tier);
         if !preset.html_filtering {
             return (html.to_vec(), 0);
@@ -753,7 +780,7 @@ impl PrivacyBroker {
             self.telemetry.record_event(PrivacyFilterEvent {
                 timestamp_ms: now_epoch_ms(),
                 url: url.to_string(),
-                source_host: policy::normalize_host(host),
+                source_host: policy::normalize_host(effective_site),
                 resource_kind: ResourceKind::Document,
                 decision: PrivacyDecisionKind::FilteredHtml,
                 rule: Some(format!("lol-html({stripped})")),

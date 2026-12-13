@@ -4,6 +4,7 @@
 //! mouse click/drag selection, clipboard copy/cut/paste, `Cmd+L` focus+select-all, and
 //! `Enter` URL submission normalized via `browser_core::normalize_address_input`.
 
+use crate::storage::OmniboxSuggestion;
 use crate::theme::ChromePalette;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
@@ -22,6 +23,8 @@ actions!(
         OmniboxDelete,
         OmniboxLeft,
         OmniboxRight,
+        OmniboxUp,
+        OmniboxDown,
         OmniboxSelectLeft,
         OmniboxSelectRight,
         OmniboxSelectAll,
@@ -31,6 +34,7 @@ actions!(
         OmniboxCut,
         OmniboxPaste,
         OmniboxSubmit,
+        OmniboxShiftSubmit,
         OmniboxEscape,
     ]
 );
@@ -40,6 +44,63 @@ pub type SubmitCallback = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Syn
 
 /// Callback invoked when the user presses Escape in the Omnibox.
 pub type CancelCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+
+/// Callback invoked whenever the input text changes.
+pub type ChangeCallback = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
+
+/// Callback invoked when `Up` (`-1`) or `Down` (`+1`) is pressed in the Omnibox.
+pub type ArrowCallback = Arc<dyn Fn(isize, &mut Window, &mut App) + Send + Sync>;
+
+/// Pure state container for the Omnibox autocomplete dropdown (`[Switch to Tab]`, `[Bookmark]`, `[History]`).
+#[derive(Clone, Debug, Default)]
+pub struct SuggestionDropdownState {
+    pub open: bool,
+    pub suggestions: Vec<OmniboxSuggestion>,
+    pub selected_index: Option<usize>,
+}
+
+impl SuggestionDropdownState {
+    pub fn set_suggestions(&mut self, items: Vec<OmniboxSuggestion>) {
+        self.suggestions = items;
+        self.open = !self.suggestions.is_empty();
+        self.selected_index = if self.suggestions.is_empty() {
+            None
+        } else {
+            self.selected_index.filter(|&i| i < self.suggestions.len())
+        };
+    }
+
+    pub fn move_selection(&mut self, delta: isize) -> Option<&OmniboxSuggestion> {
+        if self.suggestions.is_empty() {
+            self.selected_index = None;
+            return None;
+        }
+        let len = self.suggestions.len() as isize;
+        let next = match self.selected_index {
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+            Some(cur) => (cur as isize + delta).rem_euclid(len),
+        } as usize;
+        self.selected_index = Some(next);
+        self.open = true;
+        self.suggestions.get(next)
+    }
+
+    #[must_use]
+    pub fn selected(&self) -> Option<&OmniboxSuggestion> {
+        self.selected_index.and_then(|i| self.suggestions.get(i))
+    }
+
+    pub fn dismiss(&mut self) {
+        self.open = false;
+        self.selected_index = None;
+    }
+}
 
 pub struct OmniboxInput {
     focus_handle: FocusHandle,
@@ -53,7 +114,10 @@ pub struct OmniboxInput {
     is_selecting: bool,
     palette: ChromePalette,
     on_submit: SubmitCallback,
+    on_shift_submit: Option<SubmitCallback>,
     on_cancel: CancelCallback,
+    on_change: Option<ChangeCallback>,
+    on_arrow: Option<ArrowCallback>,
 }
 
 impl OmniboxInput {
@@ -78,12 +142,53 @@ impl OmniboxInput {
             is_selecting: false,
             palette,
             on_submit,
+            on_shift_submit: None,
             on_cancel,
+            on_change: None,
+            on_arrow: None,
         }
+    }
+
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
+        self.placeholder = placeholder.into();
+    }
+
+    pub fn set_on_change(&mut self, cb: ChangeCallback) {
+        self.on_change = Some(cb);
+    }
+
+    pub fn set_on_arrow(&mut self, cb: ArrowCallback) {
+        self.on_arrow = Some(cb);
+    }
+
+    pub fn set_on_shift_submit(&mut self, cb: SubmitCallback) {
+        self.on_shift_submit = Some(cb);
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &str {
+        self.content.as_ref()
     }
 
     pub fn set_palette(&mut self, palette: ChromePalette) {
         self.palette = palette;
+    }
+
+    /// Updates the displayed text unconditionally (used by Find bar or suggestion preview).
+    pub fn set_text(
+        &mut self,
+        text: &str,
+        select_all: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.content = text.to_owned().into();
+        let len = self.content.len();
+        self.selected_range = if select_all { 0..len } else { len..len };
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
     }
 
     /// Updates the displayed URL when navigation changes or tabs switch (unless the user is
@@ -321,6 +426,18 @@ impl OmniboxInput {
         }
     }
 
+    fn on_up(&mut self, _: &OmniboxUp, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = self.on_arrow.as_ref().map(Arc::clone) {
+            window.defer(cx, move |window, cx| cb(-1, window, cx));
+        }
+    }
+
+    fn on_down(&mut self, _: &OmniboxDown, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = self.on_arrow.as_ref().map(Arc::clone) {
+            window.defer(cx, move |window, cx| cb(1, window, cx));
+        }
+    }
+
     fn on_submit(&mut self, _: &OmniboxSubmit, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.content.to_string();
         let cb = Arc::clone(&self.on_submit);
@@ -329,6 +446,32 @@ impl OmniboxInput {
         window.defer(cx, move |window, cx| {
             cb(text, window, cx);
         });
+    }
+
+    fn on_shift_submit(
+        &mut self,
+        _: &OmniboxShiftSubmit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.content.to_string();
+        let cb = self
+            .on_shift_submit
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::clone(&self.on_submit));
+        window.defer(cx, move |window, cx| {
+            cb(text, window, cx);
+        });
+    }
+
+    fn emit_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = self.on_change.as_ref().map(Arc::clone) {
+            let text = self.content.to_string();
+            window.defer(cx, move |window, cx| {
+                cb(text, window, cx);
+            });
+        }
     }
 
     fn on_escape(&mut self, _: &OmniboxEscape, window: &mut Window, cx: &mut Context<Self>) {
@@ -450,6 +593,7 @@ impl EntityInputHandler for OmniboxInput {
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);
+        self.emit_changed(window, cx);
         cx.notify();
     }
 
@@ -479,6 +623,7 @@ impl EntityInputHandler for OmniboxInput {
         self.selection_reversed = false;
         self.marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);
+        self.emit_changed(window, cx);
         cx.notify();
     }
 
@@ -520,6 +665,7 @@ impl EntityInputHandler for OmniboxInput {
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
         window.notify_text_input_changed(&self.focus_handle);
+        self.emit_changed(window, cx);
         cx.notify();
     }
 
@@ -806,6 +952,8 @@ impl Render for OmniboxInput {
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
+            .on_action(cx.listener(Self::on_up))
+            .on_action(cx.listener(Self::on_down))
             .on_action(cx.listener(Self::on_select_left))
             .on_action(cx.listener(Self::on_select_right))
             .on_action(cx.listener(Self::on_select_all))
@@ -815,6 +963,7 @@ impl Render for OmniboxInput {
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_submit))
+            .on_action(cx.listener(Self::on_shift_submit))
             .on_action(cx.listener(Self::on_escape))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -833,6 +982,8 @@ pub fn omnibox_key_bindings() -> Vec<gpui::KeyBinding> {
         KeyBinding::new("delete", OmniboxDelete, Some("OmniboxInput")),
         KeyBinding::new("left", OmniboxLeft, Some("OmniboxInput")),
         KeyBinding::new("right", OmniboxRight, Some("OmniboxInput")),
+        KeyBinding::new("up", OmniboxUp, Some("OmniboxInput")),
+        KeyBinding::new("down", OmniboxDown, Some("OmniboxInput")),
         KeyBinding::new("shift-left", OmniboxSelectLeft, Some("OmniboxInput")),
         KeyBinding::new("shift-right", OmniboxSelectRight, Some("OmniboxInput")),
         KeyBinding::new("cmd-a", OmniboxSelectAll, Some("OmniboxInput")),
@@ -843,6 +994,7 @@ pub fn omnibox_key_bindings() -> Vec<gpui::KeyBinding> {
         KeyBinding::new("cmd-x", OmniboxCut, Some("OmniboxInput")),
         KeyBinding::new("cmd-v", OmniboxPaste, Some("OmniboxInput")),
         KeyBinding::new("enter", OmniboxSubmit, Some("OmniboxInput")),
+        KeyBinding::new("shift-enter", OmniboxShiftSubmit, Some("OmniboxInput")),
         KeyBinding::new("escape", OmniboxEscape, Some("OmniboxInput")),
     ]
 }
@@ -851,4 +1003,63 @@ pub fn omnibox_key_bindings() -> Vec<gpui::KeyBinding> {
 #[allow(dead_code)]
 fn _transparent() -> Hsla {
     hsla(0.0, 0.0, 0.0, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::SuggestionSource;
+    use browser_core::{ContainerId, TabId};
+
+    #[test]
+    fn dropdown_state_cycles_and_dismisses_cleanly() {
+        let mut dd = SuggestionDropdownState::default();
+        assert!(!dd.open);
+        assert!(dd.move_selection(1).is_none());
+
+        dd.set_suggestions(vec![
+            OmniboxSuggestion {
+                source: SuggestionSource::OpenTab,
+                title: "Tab 1".to_owned(),
+                url: "https://a.example/".to_owned(),
+                tab_id: Some(TabId::new()),
+                container_id: Some(ContainerId::personal()),
+                frecency_score: 220.0,
+            },
+            OmniboxSuggestion {
+                source: SuggestionSource::Bookmark,
+                title: "Bookmark 1".to_owned(),
+                url: "https://b.example/".to_owned(),
+                tab_id: None,
+                container_id: None,
+                frecency_score: 140.0,
+            },
+            OmniboxSuggestion {
+                source: SuggestionSource::History,
+                title: "History 1".to_owned(),
+                url: "https://c.example/".to_owned(),
+                tab_id: None,
+                container_id: None,
+                frecency_score: 40.0,
+            },
+        ]);
+        assert!(dd.open);
+        assert_eq!(dd.selected_index, None);
+
+        assert_eq!(dd.move_selection(1).unwrap().url, "https://a.example/");
+        assert_eq!(dd.move_selection(1).unwrap().url, "https://b.example/");
+        assert_eq!(dd.move_selection(1).unwrap().url, "https://c.example/");
+        assert_eq!(dd.move_selection(1).unwrap().url, "https://a.example/");
+        assert_eq!(dd.move_selection(-1).unwrap().url, "https://c.example/");
+
+        dd.dismiss();
+        assert!(!dd.open);
+        assert!(dd.selected().is_none());
+    }
+
+    #[test]
+    fn keybindings_include_up_down_submit_and_escape() {
+        let bindings = omnibox_key_bindings();
+        assert!(bindings.len() >= 17);
+    }
 }

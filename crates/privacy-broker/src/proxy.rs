@@ -1,23 +1,34 @@
 //! Zero-MITM Loopback HTTP/CONNECT Proxy (`PrivacyBrokerProxy`).
 //!
-//! Binds `127.0.0.1:0` and enforces:
+//! Binds `127.0.0.1:0` (plus per-container isolated loopback ports via
+//! [`PrivacyBrokerProxy::bind_container_port`] / [`PrivacyBrokerProxy::bind_container_port_blocking`])
+//! and enforces:
 //! - `CONNECT host:port`: Runs `DnsUncloaker` (`hickory-resolver` + CNAME chasing up to 8 hops)
 //!   and `FstDomainSinkhole`; blocks CNAME-cloaked trackers with `403 Forbidden` before opening
-//!   any upstream TCP socket, and tunnels allowed HTTPS connections end-to-end (zero MITM CA).
-//! - Plain HTTP (`GET`/`POST` etc.): Enforces DNS+CNAME sinkhole, `adblock-rust`, LocalCDN
-//!   substitution, ClearURLs query/redirector sanitization, `Sec-GPC: 1` / `DNT: 1` headers,
-//!   EFF yellowlist third-party `Cookie`/`Set-Cookie`/`Referer` stripping, and streaming
-//!   `lol_html` filtering on `text/html` responses.
+//!   any upstream TCP socket, races dual-stack endpoints via RFC 8305 Happy Eyeballs with
+//!   eTLD+1 address-family affinity, and tunnels allowed HTTPS connections end-to-end with
+//!   64 KiB bidirectional buffers (zero MITM CA).
+//! - Plain HTTP (`GET`/`POST` etc.): Enforces container-scoped DNS+CNAME sinkhole, `adblock-rust`,
+//!   LocalCDN substitution, ClearURLs query/redirector sanitization, `Sec-GPC: 1` / `DNT: 1`
+//!   headers, EFF yellowlist third-party `Cookie`/`Set-Cookie`/`Referer` stripping, streaming
+//!   `lol_html` filtering on `text/html` responses, and bounded per-host HTTP/1.1 keep-alive
+//!   connection reuse (`<= 8` idle connections per host).
 
+use std::collections::{HashMap, VecDeque};
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser_core::{ContainerId, ResourceKind, TabId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tracing::{debug, warn};
 use url::Url;
 
@@ -29,17 +40,240 @@ use crate::sinkhole::SinkholeVerdict;
 use crate::{EvaluateRequest, PrivacyBroker, PrivacyDecision};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const CONNECT_TUNNEL_BUF_BYTES: usize = 64 * 1024;
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const FAMILY_AFFINITY_TTL: Duration = Duration::from_secs(300);
+const MAX_AFFINITY_ENTRIES: usize = 4_096;
+const POOL_MAX_IDLE_PER_HOST: usize = 8;
+const POOL_MAX_HOSTS: usize = 256;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+
+/// IP address family used for RFC 8305 Happy Eyeballs racing and eTLD+1 affinity caching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpFamily {
+    V4,
+    V6,
+}
+
+impl IpFamily {
+    const fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(_) => Self::V4,
+            IpAddr::V6(_) => Self::V6,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FamilyAffinityCache {
+    entries: Mutex<HashMap<(ContainerId, String), (IpFamily, Instant)>>,
+}
+
+impl FamilyAffinityCache {
+    fn get(&self, container_id: &ContainerId, host: &str) -> Option<IpFamily> {
+        let etld1 = etld_plus_one(host);
+        let now = Instant::now();
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some(&(family, expires_at)) = guard.get(&(container_id.clone(), etld1.clone())) {
+            if expires_at > now {
+                return Some(family);
+            }
+            guard.remove(&(container_id.clone(), etld1.clone()));
+        }
+
+        // Keep YouTube and its media CDN domains on the same IP family within the container
+        // so `videoplayback?ip=...` does not hit IPv4/IPv6 egress mismatch 403s.
+        for sibling in related_affinity_sites(&etld1) {
+            if let Some(&(family, expires_at)) =
+                guard.get(&(container_id.clone(), (*sibling).to_owned()))
+            {
+                if expires_at > now {
+                    return Some(family);
+                }
+                guard.remove(&(container_id.clone(), (*sibling).to_owned()));
+            }
+        }
+        None
+    }
+
+    fn record(&self, container_id: &ContainerId, host: &str, family: IpFamily) {
+        let etld1 = etld_plus_one(host);
+        if etld1.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_AFFINITY_ENTRIES {
+            guard.retain(|_, (_, exp)| *exp > now);
+            if guard.len() >= MAX_AFFINITY_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            (container_id.clone(), etld1),
+            (family, now + FAMILY_AFFINITY_TTL),
+        );
+    }
+}
+
+fn related_affinity_sites(etld1: &str) -> &'static [&'static str] {
+    match etld1 {
+        "googlevideo.com" | "ytimg.com" | "ggpht.com" => &["youtube.com", "googlevideo.com"],
+        "youtube.com" | "youtu.be" => &["googlevideo.com", "youtube.com"],
+        _ => &[],
+    }
+}
+
+#[derive(Debug)]
+struct PooledConn {
+    stream: TcpStream,
+    last_used: Instant,
+}
+
+#[derive(Debug, Default)]
+struct UpstreamPool {
+    idle: Mutex<HashMap<(ContainerId, String, u16), VecDeque<PooledConn>>>,
+}
+
+impl UpstreamPool {
+    fn take(&self, container_id: &ContainerId, host: &str, port: u16) -> Option<TcpStream> {
+        let key = (container_id.clone(), normalize_host(host), port);
+        let now = Instant::now();
+        let mut guard = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let queue = guard.get_mut(&key)?;
+
+        while let Some(entry) = queue.pop_back() {
+            if now.duration_since(entry.last_used) > POOL_IDLE_TTL {
+                continue;
+            }
+            if is_socket_idle_healthy(&entry.stream) {
+                if queue.is_empty() {
+                    guard.remove(&key);
+                }
+                return Some(entry.stream);
+            }
+        }
+
+        if queue.is_empty() {
+            guard.remove(&key);
+        }
+        None
+    }
+
+    fn put(&self, container_id: &ContainerId, host: &str, port: u16, stream: TcpStream) {
+        let key = (container_id.clone(), normalize_host(host), port);
+        let now = Instant::now();
+        let mut guard = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if !guard.contains_key(&key) && guard.len() >= POOL_MAX_HOSTS {
+            guard.retain(|_, q| {
+                q.retain(|c| now.duration_since(c.last_used) <= POOL_IDLE_TTL);
+                !q.is_empty()
+            });
+            if guard.len() >= POOL_MAX_HOSTS
+                && let Some(evict_key) = guard.keys().next().cloned()
+            {
+                guard.remove(&evict_key);
+            }
+        }
+
+        let queue = guard.entry(key).or_default();
+        queue.retain(|c| now.duration_since(c.last_used) <= POOL_IDLE_TTL);
+        while queue.len() >= POOL_MAX_IDLE_PER_HOST {
+            queue.pop_front();
+        }
+        queue.push_back(PooledConn {
+            stream,
+            last_used: now,
+        });
+    }
+
+    #[cfg(test)]
+    fn idle_count(&self, container_id: &ContainerId, host: &str, port: u16) -> usize {
+        let key = (container_id.clone(), normalize_host(host), port);
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map_or(0, VecDeque::len)
+    }
+}
+
+fn is_socket_idle_healthy(stream: &TcpStream) -> bool {
+    let mut probe = [0u8; 1];
+    matches!(
+        stream.try_read(&mut probe),
+        Err(ref err) if err.kind() == ErrorKind::WouldBlock
+    )
+}
+
+struct ProxyState {
+    broker: Arc<RwLock<PrivacyBroker>>,
+    runtime_handle: Handle,
+    pool: Arc<UpstreamPool>,
+    affinity: Arc<FamilyAffinityCache>,
+    container_listeners: Mutex<HashMap<ContainerId, (u16, oneshot::Sender<()>)>>,
+}
+
+impl Drop for ProxyState {
+    fn drop(&mut self) {
+        let mut guard = self
+            .container_listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, (_, shutdown_tx)) in guard.drain() {
+            let _ = shutdown_tx.send(());
+        }
+    }
+}
 
 /// Loopback HTTP/1.1 + HTTPS `CONNECT` proxy enforcing `PrivacyBroker` policies.
-pub struct PrivacyBrokerProxy;
+#[derive(Clone)]
+pub struct PrivacyBrokerProxy {
+    state: Arc<ProxyState>,
+}
+
+impl std::fmt::Debug for PrivacyBrokerProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrivacyBrokerProxy").finish()
+    }
+}
 
 impl PrivacyBrokerProxy {
+    /// Creates a [`PrivacyBrokerProxy`] handle attached to an existing Tokio runtime [`Handle`].
+    #[must_use]
+    pub fn new(broker: Arc<RwLock<PrivacyBroker>>, runtime_handle: Handle) -> Self {
+        Self {
+            state: Arc::new(ProxyState {
+                broker,
+                runtime_handle,
+                pool: Arc::new(UpstreamPool::default()),
+                affinity: Arc::new(FamilyAffinityCache::default()),
+                container_listeners: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
     /// Starts the proxy on `127.0.0.1:0`, spawning its accept loop onto the current Tokio
     /// runtime and returning the bound [`SocketAddr`].
     pub async fn start(broker: Arc<RwLock<PrivacyBroker>>) -> Result<SocketAddr> {
-        let (addr, _shutdown_tx) = Self::start_with_shutdown(broker).await?;
+        let (addr, shutdown_tx) = Self::start_with_shutdown(broker).await?;
         // Keep the shutdown sender alive by forgetting it when caller doesn't need explicit stop.
-        std::mem::forget(_shutdown_tx);
+        std::mem::forget(shutdown_tx);
         Ok(addr)
     }
 
@@ -48,40 +282,142 @@ impl PrivacyBrokerProxy {
     pub async fn start_with_shutdown(
         broker: Arc<RwLock<PrivacyBroker>>,
     ) -> Result<(SocketAddr, oneshot::Sender<()>)> {
+        let (_proxy, addr, shutdown_tx) = Self::start_handle(broker).await?;
+        Ok((addr, shutdown_tx))
+    }
+
+    /// Starts the proxy on `127.0.0.1:0` and returns `(PrivacyBrokerProxy, SocketAddr, shutdown_tx)`
+    /// so callers can additionally bind per-container ports via [`Self::bind_container_port`] or
+    /// [`Self::bind_container_port_blocking`].
+    pub async fn start_handle(
+        broker: Arc<RwLock<PrivacyBroker>>,
+    ) -> Result<(Self, SocketAddr, oneshot::Sender<()>)> {
+        let proxy = Self::new(broker, Handle::current());
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .context("failed to bind loopback PrivacyBrokerProxy listener")?;
         let local_addr = listener.local_addr()?;
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => {
-                        debug!("PrivacyBrokerProxy shutting down");
-                        break;
+        let state_ref = Arc::clone(&proxy.state);
+        proxy.state.runtime_handle.spawn(run_accept_loop(
+            listener,
+            state_ref,
+            None,
+            shutdown_rx,
+        ));
+
+        Ok((proxy, local_addr, shutdown_tx))
+    }
+
+    /// Binds (or returns the already-bound) loopback proxy port (`127.0.0.1:<port>`) dedicated to
+    /// `container_id`, evaluating `PrivacyBroker::container_overrides` and isolating upstream pools
+    /// and eTLD+1 IP family affinity per container.
+    pub async fn bind_container_port(&self, container_id: ContainerId) -> Result<u16> {
+        if let Some(port) = self.existing_container_port(&container_id) {
+            return Ok(port);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("failed to bind container PrivacyBrokerProxy listener")?;
+        let port = listener.local_addr()?.port();
+        Ok(self.register_container_listener(container_id, listener, port))
+    }
+
+    /// Synchronous/blocking helper that binds a container-tagged loopback listener onto the proxy's
+    /// Tokio runtime handle and returns its bound `127.0.0.1:<port>` port.
+    ///
+    /// Safe to invoke from any thread (including non-Tokio UI threads) without `block_on`.
+    pub fn bind_container_port_blocking(&self, container_id: ContainerId) -> Result<u16> {
+        if let Some(port) = self.existing_container_port(&container_id) {
+            return Ok(port);
+        }
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .context("failed to bind container PrivacyBrokerProxy std listener")?;
+        std_listener
+            .set_nonblocking(true)
+            .context("failed to set nonblocking on container proxy listener")?;
+        let port = std_listener.local_addr()?.port();
+
+        let _guard = self.state.runtime_handle.enter();
+        let listener = TcpListener::from_std(std_listener)
+            .context("failed to adopt container proxy listener into Tokio runtime")?;
+        Ok(self.register_container_listener(container_id, listener, port))
+    }
+
+    fn existing_container_port(&self, container_id: &ContainerId) -> Option<u16> {
+        self.state
+            .container_listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(container_id)
+            .map(|(port, _)| *port)
+    }
+
+    fn register_container_listener(
+        &self,
+        container_id: ContainerId,
+        listener: TcpListener,
+        port: u16,
+    ) -> u16 {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        {
+            let mut guard = self
+                .state
+                .container_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&(existing_port, _)) = guard.get(&container_id) {
+                let _ = shutdown_tx.send(());
+                return existing_port;
+            }
+            guard.insert(container_id.clone(), (port, shutdown_tx));
+        }
+
+        let state_ref = Arc::clone(&self.state);
+        self.state.runtime_handle.spawn(run_accept_loop(
+            listener,
+            state_ref,
+            Some(container_id),
+            shutdown_rx,
+        ));
+        port
+    }
+}
+
+async fn run_accept_loop(
+    listener: TcpListener,
+    state: Arc<ProxyState>,
+    bound_container: Option<ContainerId>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_rx => {
+                debug!(?bound_container, "PrivacyBrokerProxy shutting down");
+                break;
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_nodelay(true);
+                        let state_ref = Arc::clone(&state);
+                        let container_ref = bound_container.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = handle_client(stream, state_ref, container_ref).await {
+                                debug!(?err, "proxy connection ended");
+                            }
+                        });
                     }
-                    accept_res = listener.accept() => {
-                        match accept_res {
-                            Ok((stream, _peer)) => {
-                                let broker_ref = Arc::clone(&broker);
-                                tokio::spawn(async move {
-                                    if let Err(err) = handle_client(stream, broker_ref).await {
-                                        debug!(?err, "proxy connection ended");
-                                    }
-                                });
-                            }
-                            Err(err) => {
-                                warn!(?err, "proxy accept error");
-                                break;
-                            }
-                        }
+                    Err(err) => {
+                        warn!(?err, "proxy accept error");
+                        break;
                     }
                 }
             }
-        });
-
-        Ok((local_addr, shutdown_tx))
+        }
     }
 }
 
@@ -92,7 +428,11 @@ struct ParsedHttpRequest {
     body: Vec<u8>,
 }
 
-async fn handle_client(mut client: TcpStream, broker: Arc<RwLock<PrivacyBroker>>) -> Result<()> {
+async fn handle_client(
+    mut client: TcpStream,
+    state: Arc<ProxyState>,
+    bound_container: Option<ContainerId>,
+) -> Result<()> {
     let req = match read_http_request(&mut client).await {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()),
@@ -107,17 +447,41 @@ async fn handle_client(mut client: TcpStream, broker: Arc<RwLock<PrivacyBroker>>
         }
     };
 
+    // Dedicated container ports enforce their bound ContainerId (cannot be spoofed by headers).
+    // Shared/default port honors an internal `Proxy-Authorization: Basic <base64(container_id)>`
+    // tag (stripped before upstream forwarding).
+    let container_id = bound_container
+        .or_else(|| parse_container_from_proxy_auth(&req.headers))
+        .unwrap_or_else(ContainerId::default_container);
+
     if req.method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(client, &req.target, broker).await
+        handle_connect(client, &req.target, state, container_id).await
     } else {
-        handle_plain_http(client, req, broker).await
+        handle_plain_http(client, req, state, container_id).await
     }
+}
+
+fn parse_container_from_proxy_auth(headers: &[(String, String)]) -> Option<ContainerId> {
+    let auth = header_value(headers, "proxy-authorization")?;
+    let token = auth
+        .trim()
+        .strip_prefix("Basic ")
+        .or_else(|| auth.trim().strip_prefix("basic "))?
+        .trim();
+    let decoded_bytes = BASE64_STANDARD.decode(token).ok()?;
+    let decoded = std::str::from_utf8(&decoded_bytes).ok()?;
+    let raw_id = decoded.split(':').next().unwrap_or("").trim();
+    if raw_id.is_empty() {
+        return None;
+    }
+    Some(ContainerId::new(raw_id))
 }
 
 async fn handle_connect(
     mut client: TcpStream,
     target: &str,
-    broker: Arc<RwLock<PrivacyBroker>>,
+    state: Arc<ProxyState>,
+    container_id: ContainerId,
 ) -> Result<()> {
     let started = Instant::now();
     let (host, port) = match parse_host_port(target, 443) {
@@ -136,16 +500,19 @@ async fn handle_connect(
     };
 
     let (cname_uncloaking, dns_uncloaker) = {
-        let guard = broker
+        let guard = state
+            .broker
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tier = guard.effective_tier(&host);
+        let tier = guard.effective_tier_for_context(&host, &host, &container_id);
         let preset = TierPreset::for_tier(tier);
         (preset.cname_uncloaking, guard.dns_uncloaker().clone())
     };
 
     let resolution = if cname_uncloaking {
-        dns_uncloaker.resolve_chain(&host).await
+        dns_uncloaker
+            .resolve_for_container(&host, container_id.is_ephemeral())
+            .await
     } else {
         DnsResolution {
             chain: vec![normalize_host(&host)],
@@ -156,7 +523,8 @@ async fn handle_connect(
     };
 
     let verdict = {
-        let guard = broker
+        let guard = state
+            .broker
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let chain_refs: Vec<&str> = resolution.chain.iter().map(String::as_str).collect();
@@ -187,7 +555,8 @@ async fn handle_connect(
         return Ok(());
     }
 
-    let mut upstream = match connect_upstream(&host, port, &resolution).await {
+    let mut upstream = match connect_upstream(&host, port, &resolution, &state, &container_id).await
+    {
         Ok(s) => s,
         Err(err) => {
             warn!(%host, port, ?err, "CONNECT upstream connection failed");
@@ -205,14 +574,21 @@ async fn handle_connect(
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(
+        &mut client,
+        &mut upstream,
+        CONNECT_TUNNEL_BUF_BYTES,
+        CONNECT_TUNNEL_BUF_BYTES,
+    )
+    .await;
     Ok(())
 }
 
 async fn handle_plain_http(
     mut client: TcpStream,
     req: ParsedHttpRequest,
-    broker: Arc<RwLock<PrivacyBroker>>,
+    state: Arc<ProxyState>,
+    container_id: ContainerId,
 ) -> Result<()> {
     let raw_url = build_request_url(&req.target, &req.headers)?;
     let parsed_url = Url::parse(&raw_url).context("invalid proxy HTTP URL")?;
@@ -227,29 +603,38 @@ async fn handle_plain_http(
         return Ok(());
     }
 
+    let referer = header_value(&req.headers, "referer").map(str::to_owned);
+    let origin = header_value(&req.headers, "origin").map(str::to_owned);
+    let top_level_url = referer.clone().or_else(|| origin.clone());
+    let initial_site_host = top_level_url
+        .as_deref()
+        .and_then(|u| Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(normalize_host))
+        .unwrap_or_else(|| host.clone());
+
     let (cname_uncloaking, dns_uncloaker) = {
-        let guard = broker
+        let guard = state
+            .broker
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tier = guard.effective_tier(&host);
+        let tier = guard.effective_tier_for_context(&initial_site_host, &host, &container_id);
         let preset = TierPreset::for_tier(tier);
         (preset.cname_uncloaking, guard.dns_uncloaker().clone())
     };
 
     if cname_uncloaking {
         // Populate DNS/CNAME cache before calling synchronous evaluate_request.
-        let _ = dns_uncloaker.resolve_chain(&host).await;
+        let _ = dns_uncloaker
+            .resolve_for_container(&host, container_id.is_ephemeral())
+            .await;
     }
 
-    let referer = header_value(&req.headers, "referer").map(str::to_owned);
-    let origin = header_value(&req.headers, "origin").map(str::to_owned);
-    let top_level_url = referer.clone().or_else(|| origin.clone());
     let resource_kind = infer_resource_kind(&req.headers, &parsed_url);
     let is_main_frame = matches!(resource_kind, ResourceKind::Document);
 
     let eval_req = EvaluateRequest {
         tab_id: TabId::new(),
-        container_id: ContainerId::default_container(),
+        container_id: container_id.clone(),
         url: parsed_url.to_string(),
         source_url: referer.clone(),
         top_level_url: top_level_url.clone(),
@@ -258,7 +643,8 @@ async fn handle_plain_http(
     };
 
     let decision = {
-        let mut guard = broker
+        let mut guard = state
+            .broker
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.evaluate_request_with_options(&eval_req, false)
@@ -321,7 +707,9 @@ async fn handle_plain_http(
         .map(normalize_host)
         .unwrap_or_else(|| host.clone());
     let target_port = effective_url.port_or_known_default().unwrap_or(80);
-    let resolution = dns_uncloaker.resolve_chain(&target_host).await;
+    let resolution = dns_uncloaker
+        .resolve_for_container(&target_host, container_id.is_ephemeral())
+        .await;
 
     let site_host = top_level_url
         .as_deref()
@@ -330,13 +718,14 @@ async fn handle_plain_http(
         .unwrap_or_else(|| target_host.clone());
 
     let preset = {
-        let guard = broker
+        let guard = state
+            .broker
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         TierPreset::for_tier(guard.effective_tier_for_context(
             &site_host,
             &target_host,
-            &ContainerId::default_container(),
+            &container_id,
         ))
     };
 
@@ -345,19 +734,6 @@ async fn handle_plain_http(
     let strip_yellowlist = preset.eff_yellowlist_cookie_strip
         && is_third_party
         && is_eff_yellowlist_domain(&target_host);
-
-    let mut upstream = match connect_upstream(&target_host, target_port, &resolution).await {
-        Ok(s) => s,
-        Err(err) => {
-            let msg = format!("502 Bad Gateway: {err}");
-            let resp = format!(
-                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
-                msg.len()
-            );
-            client.write_all(resp.as_bytes()).await?;
-            return Ok(());
-        }
-    };
 
     // Build sanitized origin-form HTTP/1.1 request
     let mut path_and_query = effective_url.path().to_owned();
@@ -419,22 +795,69 @@ async fn handle_plain_http(
     if preset.html_filtering {
         out_head.push_str("Accept-Encoding: identity\r\n");
     }
-    out_head.push_str("Connection: close\r\n\r\n");
+    out_head.push_str("Connection: keep-alive\r\n\r\n");
 
-    upstream.write_all(out_head.as_bytes()).await?;
-    if !req.body.is_empty() {
-        upstream.write_all(&req.body).await?;
+    let mut upstream = None;
+    let mut from_pool = false;
+    if let Some(pooled) = state.pool.take(&container_id, &target_host, target_port) {
+        upstream = Some(pooled);
+        from_pool = true;
     }
 
-    // Read response head first; only buffer HTML bodies when html_filtering is active,
-    // streaming all non-HTML / unfiltered bodies incrementally.
-    let (status_code, reason, mut resp_headers, leftover) =
-        read_http_response_head(&mut upstream).await?;
+    let (mut upstream, status_code, http_version, reason, mut resp_headers, leftover) = loop {
+        let mut conn = match upstream.take() {
+            Some(s) => s,
+            None => {
+                from_pool = false;
+                match connect_upstream(&target_host, target_port, &resolution, &state, &container_id)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let msg = format!("502 Bad Gateway: {err}");
+                        let resp = format!(
+                            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                            msg.len()
+                        );
+                        client.write_all(resp.as_bytes()).await?;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+
+        let write_ok = async {
+            conn.write_all(out_head.as_bytes()).await?;
+            if !req.body.is_empty() {
+                conn.write_all(&req.body).await?;
+            }
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+
+        if write_ok.is_err() && from_pool {
+            // Stale pooled socket closed by server; retry once on a fresh upstream socket.
+            continue;
+        }
+        write_ok?;
+
+        match read_http_response_head(&mut conn).await {
+            Ok((code, version, reason, headers, leftover)) => {
+                break (conn, code, version, reason, headers, leftover);
+            }
+            Err(_) if from_pool => {
+                // Idle pooled connection was closed right as we wrote; retry with fresh socket.
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    };
 
     if strip_yellowlist {
         resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"));
     }
 
+    let upstream_keep_alive = response_allows_keep_alive(http_version, &resp_headers);
     let has_body = !req.method.eq_ignore_ascii_case("HEAD")
         && status_code != 204
         && status_code != 304
@@ -443,15 +866,33 @@ async fn handle_plain_http(
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
     let is_uncompressed = header_value(&resp_headers, "content-encoding")
         .is_none_or(|ce| ce.trim().is_empty() || ce.eq_ignore_ascii_case("identity"));
+    let is_chunked = header_value(&resp_headers, "transfer-encoding")
+        .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"));
+    let content_len = header_value(&resp_headers, "content-length")
+        .and_then(|v| v.trim().parse::<usize>().ok());
 
     if has_body && preset.html_filtering && is_html && is_uncompressed {
-        let mut resp_body = read_full_http_body(&mut upstream, &resp_headers, leftover).await?;
+        let (mut resp_body, cleanly_framed) =
+            read_full_http_body(&mut upstream, &resp_headers, leftover).await?;
+        if upstream_keep_alive && cleanly_framed {
+            state
+                .pool
+                .put(&container_id, &target_host, target_port, upstream);
+        }
+
         if !resp_body.is_empty() {
             let (filtered, _stripped) = {
-                let guard = broker
+                let guard = state
+                    .broker
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.filter_html(&effective_url, &resp_body)
+                guard.filter_html_for_context(
+                    &effective_url,
+                    &site_host,
+                    &container_id,
+                    &resp_body,
+                    &[],
+                )
             };
             resp_body = filtered;
         }
@@ -481,10 +922,8 @@ async fn handle_plain_http(
     }
 
     // Stream non-HTML / unfiltered response directly without buffering entire body in RAM
-    let content_len = header_value(&resp_headers, "content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok());
     let mut client_head = format!("HTTP/1.1 {status_code} {reason}\r\n");
-    for (k, v) in resp_headers {
+    for (k, v) in &resp_headers {
         if k.eq_ignore_ascii_case("connection") {
             continue;
         }
@@ -493,55 +932,257 @@ async fn handle_plain_http(
     client_head.push_str("Connection: close\r\n\r\n");
     client.write_all(client_head.as_bytes()).await?;
 
-    if has_body {
-        stream_response_body(&mut upstream, &mut client, leftover, content_len).await?;
+    let cleanly_framed = if has_body {
+        if content_len.is_some() {
+            stream_response_body(&mut upstream, &mut client, leftover, content_len).await?
+        } else if is_chunked {
+            stream_chunked_response_body(&mut upstream, &mut client, leftover).await?
+        } else {
+            if !leftover.is_empty() {
+                client.write_all(&leftover).await?;
+            }
+            let _ = tokio::io::copy(&mut upstream, &mut client).await?;
+            false
+        }
+    } else {
+        leftover.is_empty()
+    };
+
+    if upstream_keep_alive && cleanly_framed {
+        state
+            .pool
+            .put(&container_id, &target_host, target_port, upstream);
     }
+
     let _ = client.shutdown().await;
     Ok(())
 }
 
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+fn response_allows_keep_alive(http_version: u8, headers: &[(String, String)]) -> bool {
+    let mut saw_keep_alive = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection") {
+            for token in v.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                if token == "close" {
+                    return false;
+                }
+                if token == "keep-alive" {
+                    saw_keep_alive = true;
+                }
+            }
+        }
+    }
+    if http_version == 0 {
+        saw_keep_alive
+    } else {
+        true
+    }
+}
 
 async fn connect_upstream(
     host: &str,
     port: u16,
     resolution: &DnsResolution,
+    state: &ProxyState,
+    container_id: &ContainerId,
 ) -> Result<TcpStream> {
-    if !resolution.ips.is_empty() {
-        // Order IPv4 and IPv6 addresses so an unreachable/blackholed address family
-        // (e.g., IPv6 AAAA on an IPv4-only host) falls through cleanly to all remaining IPs.
-        let mut candidates: Vec<IpAddr> = Vec::with_capacity(resolution.ips.len());
-        candidates.extend(resolution.ips.iter().copied().filter(IpAddr::is_ipv4));
-        candidates.extend(resolution.ips.iter().copied().filter(IpAddr::is_ipv6));
-
-        let mut last_err: Option<anyhow::Error> = None;
-        for ip in candidates {
-            match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((ip, port)))
-                .await
-            {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(err)) => {
-                    last_err = Some(
-                        anyhow::Error::new(err)
-                            .context(format!("failed to connect upstream {ip}:{port}")),
-                    );
-                }
-                Err(_) => {
-                    last_err = Some(anyhow::anyhow!(
-                        "timed out connecting upstream {ip}:{port}"
-                    ));
+    let mut ips = resolution.ips.clone();
+    if ips.is_empty() {
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            ips.push(ip);
+        } else if let Ok(resolved) = tokio::net::lookup_host((host, port)).await {
+            for addr in resolved {
+                if !ips.contains(&addr.ip()) {
+                    ips.push(addr.ip());
                 }
             }
         }
-        if let Some(err) = last_err {
-            return Err(err);
+    }
+
+    if !ips.is_empty() {
+        let preferred = state.affinity.get(container_id, host);
+        let ordered_addrs = interleave_socket_addrs(&ips, port, preferred);
+        let (stream, winning_addr) =
+            connect_happy_eyeballs(&ordered_addrs, UPSTREAM_CONNECT_TIMEOUT).await?;
+        state
+            .affinity
+            .record(container_id, host, IpFamily::from_ip(winning_addr.ip()));
+        return Ok(stream);
+    }
+
+    let stream = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out connecting upstream {host}:{port}"))?
+        .with_context(|| format!("failed to connect upstream {host}:{port}"))?;
+    let _ = stream.set_nodelay(true);
+    if let Ok(peer) = stream.peer_addr() {
+        state
+            .affinity
+            .record(container_id, host, IpFamily::from_ip(peer.ip()));
+    }
+    Ok(stream)
+}
+
+/// Orders `ips` per RFC 8305 §4, interleaving address families starting with `preferred`
+/// (or IPv6 first per RFC 8305 when no preference is cached).
+#[must_use]
+pub fn interleave_socket_addrs(
+    ips: &[IpAddr],
+    port: u16,
+    preferred: Option<IpFamily>,
+) -> Vec<SocketAddr> {
+    let mut v6 = VecDeque::new();
+    let mut v4 = VecDeque::new();
+    for &ip in ips {
+        match ip {
+            IpAddr::V6(_) if !v6.contains(&ip) => v6.push_back(ip),
+            IpAddr::V4(_) if !v4.contains(&ip) => v4.push_back(ip),
+            _ => {}
         }
     }
 
-    tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out connecting upstream {host}:{port}"))?
-        .with_context(|| format!("failed to connect upstream {host}:{port}"))
+    let prefer_v4 = preferred == Some(IpFamily::V4);
+    let mut ordered = Vec::with_capacity(v6.len() + v4.len());
+    let mut take_v4 = prefer_v4;
+    while !v6.is_empty() || !v4.is_empty() {
+        if take_v4 {
+            if let Some(ip) = v4.pop_front() {
+                ordered.push(SocketAddr::new(ip, port));
+            } else if let Some(ip) = v6.pop_front() {
+                ordered.push(SocketAddr::new(ip, port));
+            }
+        } else if let Some(ip) = v6.pop_front() {
+            ordered.push(SocketAddr::new(ip, port));
+        } else if let Some(ip) = v4.pop_front() {
+            ordered.push(SocketAddr::new(ip, port));
+        }
+        take_v4 = !take_v4;
+    }
+    ordered
+}
+
+/// Races TCP connection attempts across `addrs` following RFC 8305 Happy Eyeballs:
+/// - Starts attempt #0 immediately;
+/// - Staggers subsequent attempts by `250ms` (or immediately if an active attempt fails early);
+/// - Cancels all losing connection attempts on first success and enables `TCP_NODELAY`.
+pub async fn connect_happy_eyeballs(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+) -> Result<(TcpStream, SocketAddr)> {
+    connect_happy_eyeballs_with_delay(addrs, timeout, HAPPY_EYEBALLS_DELAY).await
+}
+
+async fn connect_happy_eyeballs_with_delay(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+    stagger_delay: Duration,
+) -> Result<(TcpStream, SocketAddr)> {
+    if addrs.is_empty() {
+        bail!("no candidate socket addresses for Happy Eyeballs");
+    }
+
+    let mut pending: JoinSet<(SocketAddr, std::io::Result<TcpStream>)> = JoinSet::new();
+    let mut next_idx: usize = 0;
+
+    let first_addr = addrs[next_idx];
+    next_idx += 1;
+    pending.spawn(async move { (first_addr, TcpStream::connect(first_addr).await) });
+
+    let overall_sleep = tokio::time::sleep(timeout);
+    tokio::pin!(overall_sleep);
+
+    let stagger_sleep = tokio::time::sleep(stagger_delay);
+    tokio::pin!(stagger_sleep);
+
+    let mut last_err: Option<anyhow::Error> = None;
+
+    while !pending.is_empty() || next_idx < addrs.len() {
+        if pending.is_empty() && next_idx < addrs.len() {
+            let addr = addrs[next_idx];
+            next_idx += 1;
+            pending.spawn(async move { (addr, TcpStream::connect(addr).await) });
+            stagger_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + stagger_delay);
+        }
+
+        tokio::select! {
+            biased;
+            joined = pending.join_next(), if !pending.is_empty() => {
+                match joined {
+                    Some(Ok((addr, Ok(stream)))) => {
+                        let _ = stream.set_nodelay(true);
+                        pending.abort_all();
+                        return Ok((stream, addr));
+                    }
+                    Some(Ok((addr, Err(err)))) => {
+                        last_err = Some(
+                            anyhow::Error::new(err)
+                                .context(format!("failed to connect upstream {addr}")),
+                        );
+                        // RFC 8305 §5: If an attempt fails before the stagger timer expires,
+                        // start the next candidate immediately.
+                        if next_idx < addrs.len() {
+                            let next_addr = addrs[next_idx];
+                            next_idx += 1;
+                            pending.spawn(async move {
+                                (next_addr, TcpStream::connect(next_addr).await)
+                            });
+                            stagger_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + stagger_delay);
+                        }
+                    }
+                    Some(Err(join_err)) => {
+                        last_err = Some(anyhow::anyhow!("connect task aborted: {join_err}"));
+                    }
+                    None => {}
+                }
+            }
+            _ = &mut stagger_sleep, if next_idx < addrs.len() => {
+                let next_addr = addrs[next_idx];
+                next_idx += 1;
+                pending.spawn(async move { (next_addr, TcpStream::connect(next_addr).await) });
+                stagger_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + stagger_delay);
+            }
+            _ = &mut overall_sleep => {
+                pending.abort_all();
+                return Err(last_err.unwrap_or_else(|| {
+                    anyhow::anyhow!("timed out connecting upstream via Happy Eyeballs")
+                }));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all upstream Happy Eyeballs attempts failed")))
+}
+
+fn etld_plus_one(host: &str) -> String {
+    let normalized = normalize_host(host);
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let unbracketed = normalized.trim_matches(['[', ']']);
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return unbracketed.to_owned();
+    }
+    let parts: Vec<&str> = unbracketed.split('.').collect();
+    if parts.len() <= 2 {
+        return unbracketed.to_owned();
+    }
+    let last_two_len = parts[parts.len() - 1].len() + parts[parts.len() - 2].len() + 1;
+    let second_last = parts[parts.len() - 2];
+    let last = parts[parts.len() - 1];
+    if matches!(second_last, "co" | "org" | "net" | "com" | "edu" | "gov")
+        && last.len() == 2
+        && parts.len() >= 3
+    {
+        let len3 = parts[parts.len() - 3].len() + 1 + last_two_len;
+        return unbracketed[unbracketed.len() - len3..].to_owned();
+    }
+    unbracketed[unbracketed.len() - last_two_len..].to_owned()
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRequest>> {
@@ -611,7 +1252,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
 
 async fn read_http_response_head(
     stream: &mut TcpStream,
-) -> Result<(u16, String, Vec<(String, String)>, Vec<u8>)> {
+) -> Result<(u16, u8, String, Vec<(String, String)>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(4096);
     let head_end = loop {
         if let Some(pos) = find_header_end(&buf) {
@@ -638,6 +1279,7 @@ async fn read_http_response_head(
     }
 
     let code = parsed.code.unwrap_or(200);
+    let version = parsed.version.unwrap_or(1);
     let reason = parsed.reason.unwrap_or("OK").to_owned();
     let headers: Vec<(String, String)> = parsed
         .headers
@@ -650,21 +1292,21 @@ async fn read_http_response_head(
         })
         .collect();
 
-    Ok((code, reason, headers, buf[head_end..].to_vec()))
+    Ok((code, version, reason, headers, buf[head_end..].to_vec()))
 }
 
 async fn read_full_http_body(
     stream: &mut TcpStream,
     headers: &[(String, String)],
     mut raw_body: Vec<u8>,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, bool)> {
     let is_chunked = header_value(headers, "transfer-encoding")
         .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"));
 
     if is_chunked {
         loop {
             if let Some(decoded) = try_decode_chunked(&raw_body) {
-                return Ok(decoded);
+                return Ok((decoded, true));
             }
             let mut chunk = [0u8; 4096];
             let n = stream.read(&mut chunk).await?;
@@ -673,26 +1315,31 @@ async fn read_full_http_body(
             }
             raw_body.extend_from_slice(&chunk[..n]);
         }
-        return Ok(try_decode_chunked(&raw_body).unwrap_or(raw_body));
+        let decoded = try_decode_chunked(&raw_body);
+        let ok = decoded.is_some();
+        return Ok((decoded.unwrap_or(raw_body), ok));
     }
 
     if let Some(content_len) = header_value(headers, "content-length")
         .and_then(|v| v.trim().parse::<usize>().ok())
     {
+        let mut eof = false;
         while raw_body.len() < content_len {
             let mut chunk = vec![0u8; (content_len - raw_body.len()).min(8192)];
             let n = stream.read(&mut chunk).await?;
             if n == 0 {
+                eof = true;
                 break;
             }
             raw_body.extend_from_slice(&chunk[..n]);
         }
+        let exact = !eof && raw_body.len() == content_len;
         raw_body.truncate(content_len);
-        return Ok(raw_body);
+        return Ok((raw_body, exact));
     }
 
     stream.read_to_end(&mut raw_body).await?;
-    Ok(raw_body)
+    Ok((raw_body, false))
 }
 
 async fn stream_response_body(
@@ -700,7 +1347,7 @@ async fn stream_response_body(
     client: &mut TcpStream,
     leftover: Vec<u8>,
     content_len: Option<usize>,
-) -> Result<()> {
+) -> Result<bool> {
     if let Some(expected) = content_len {
         let mut remaining = expected;
         if !leftover.is_empty() && remaining > 0 {
@@ -713,19 +1360,94 @@ async fn stream_response_body(
             let to_read = remaining.min(buf.len());
             let n = upstream.read(&mut buf[..to_read]).await?;
             if n == 0 {
-                break;
+                return Ok(false);
             }
             client.write_all(&buf[..n]).await?;
             remaining -= n;
         }
-        return Ok(());
+        return Ok(leftover.len() <= expected);
     }
 
     if !leftover.is_empty() {
         client.write_all(&leftover).await?;
     }
     let _ = tokio::io::copy(upstream, client).await?;
-    Ok(())
+    Ok(false)
+}
+
+async fn stream_chunked_response_body(
+    upstream: &mut TcpStream,
+    client: &mut TcpStream,
+    mut buf: Vec<u8>,
+) -> Result<bool> {
+    loop {
+        let crlf_pos = loop {
+            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            let mut tmp = [0u8; 4096];
+            let n = upstream.read(&mut tmp).await?;
+            if n == 0 {
+                if !buf.is_empty() {
+                    client.write_all(&buf).await?;
+                }
+                return Ok(false);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let size_line = std::str::from_utf8(&buf[..crlf_pos]).ok();
+        let chunk_size = size_line
+            .and_then(|line| line.split(';').next())
+            .map(str::trim)
+            .and_then(|hex| usize::from_str_radix(hex, 16).ok());
+
+        let Some(chunk_size) = chunk_size else {
+            if !buf.is_empty() {
+                client.write_all(&buf).await?;
+            }
+            let _ = tokio::io::copy(upstream, client).await?;
+            return Ok(false);
+        };
+
+        let size_line_end = crlf_pos + 2;
+        if chunk_size == 0 {
+            // Drain empty terminator `\r\n` or optional trailers + `\r\n\r\n`.
+            let trailer_start = crlf_pos;
+            let end_offset = loop {
+                if let Some(rel_end) = find_header_end(&buf[trailer_start..]) {
+                    break trailer_start + rel_end;
+                }
+                let mut tmp = [0u8; 1024];
+                let n = upstream.read(&mut tmp).await?;
+                if n == 0 {
+                    if !buf.is_empty() {
+                        client.write_all(&buf).await?;
+                    }
+                    return Ok(false);
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            client.write_all(&buf[..end_offset]).await?;
+            return Ok(end_offset == buf.len());
+        }
+
+        let needed = size_line_end + chunk_size + 2;
+        while buf.len() < needed {
+            let mut tmp = [0u8; 8192];
+            let n = upstream.read(&mut tmp).await?;
+            if n == 0 {
+                if !buf.is_empty() {
+                    client.write_all(&buf).await?;
+                }
+                return Ok(false);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        client.write_all(&buf[..needed]).await?;
+        buf.drain(..needed);
+    }
 }
 
 fn try_decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
@@ -738,6 +1460,7 @@ fn try_decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
         let size = usize::from_str_radix(size_hex, 16).ok()?;
         pos += rel_crlf + 2;
         if size == 0 {
+            let _trailers_end = find_header_end(&data[pos - 2..])?;
             return Some(out);
         }
         if pos + size + 2 > data.len() {
@@ -855,31 +1578,190 @@ fn infer_resource_kind(headers: &[(String, String)], url: &Url) -> ResourceKind 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{DnsUncloaker, MockDnsLookup};
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
-    async fn connect_upstream_falls_back_across_resolved_ips() {
+    async fn connect_upstream_races_happy_eyeballs_quickly_on_unreachable_ipv6() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind test listener");
         let port = listener.local_addr().expect("local_addr").port();
 
-        // Put an IPv6 address (which will fail on this IPv4-only listener) BEFORE IPv4 localhost.
+        let broker = Arc::new(RwLock::new(PrivacyBroker::default()));
+        let proxy = PrivacyBrokerProxy::new(broker, Handle::current());
+        let container_id = ContainerId::default_container();
+
+        // Put an IPv6 address (which is unreachable/refused on this IPv4-only listener) BEFORE IPv4 localhost.
         let resolution = DnsResolution {
-            chain: vec!["example.test".to_owned()],
+            chain: vec!["www.youtube.com".to_owned()],
             ips: vec![IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::LOCALHOST)],
             cycle_detected: false,
             from_cache: false,
         };
 
         let accept_task = tokio::spawn(async move { listener.accept().await });
-        let stream = connect_upstream("example.test", port, &resolution)
+        let started = Instant::now();
+        let stream = connect_upstream("www.youtube.com", port, &resolution, &proxy.state, &container_id)
             .await
-            .expect("connect_upstream should fall back to reachable IPv4 address");
+            .expect("connect_upstream should race and connect via IPv4");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "Happy Eyeballs took {elapsed:?}, expected <400ms"
+        );
         assert_eq!(stream.peer_addr().expect("peer_addr").port(), port);
+        assert_eq!(
+            proxy.state.affinity.get(&container_id, "rr3---sn-test.googlevideo.com"),
+            Some(IpFamily::V4),
+            "winning YouTube V4 affinity must carry over to googlevideo.com"
+        );
         accept_task
             .await
             .expect("accept task joined")
             .expect("accepted connection");
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_stagger_recovers_from_blackholed_first_address_under_400ms() {
+        // Reserve a port on IPv4 localhost for the fast second candidate, and simulate a stalled
+        // first candidate by passing a non-routable TEST-NET-1 IP (192.0.2.1) or unbound IPv6
+        // using connect_happy_eyeballs_with_delay.
+        let fast_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind fast listener");
+        let fast_port = fast_listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move { fast_listener.accept().await });
+
+        // First candidate: TEST-NET-1 blackhole (SYN stalls, does not fail immediately),
+        // Second candidate: 127.0.0.1:fast_port (succeeds immediately once staggered at 250ms).
+        let addrs = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 65534),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), fast_port),
+        ];
+
+        let started = Instant::now();
+        let (stream, winner) =
+            connect_happy_eyeballs(&addrs, Duration::from_secs(5))
+                .await
+                .expect("Happy Eyeballs must connect to fast candidate");
+        let elapsed = started.elapsed();
+
+        assert_eq!(winner.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(winner.port(), fast_port);
+        assert!(stream.nodelay().unwrap_or(false), "TCP_NODELAY should be enabled");
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "Happy Eyeballs stagger took {elapsed:?}, expected <400ms (must not wait 5s timeout)"
+        );
+        accept_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn interleave_socket_addrs_obeys_preference_and_rfc8305_default() {
+        let v4_a = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        let v4_b = IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1));
+        let v6_a = IpAddr::V6("2606:4700:4700::1111".parse().unwrap());
+        let v6_b = IpAddr::V6("2606:4700:4700::1001".parse().unwrap());
+
+        let default_order = interleave_socket_addrs(&[v4_a, v4_b, v6_a, v6_b], 443, None);
+        assert_eq!(
+            default_order.into_iter().map(|s| s.ip()).collect::<Vec<_>>(),
+            vec![v6_a, v4_a, v6_b, v4_b]
+        );
+
+        let v4_preferred =
+            interleave_socket_addrs(&[v6_a, v6_b, v4_a, v4_b], 443, Some(IpFamily::V4));
+        assert_eq!(
+            v4_preferred.into_iter().map(|s| s.ip()).collect::<Vec<_>>(),
+            vec![v4_a, v6_a, v4_b, v6_b]
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_http_pool_reuses_keep_alive_connections_bounded_to_8() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let accepted_tcp_conns = Arc::new(AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&accepted_tcp_conns);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin.accept().await {
+                counter_clone.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mock = MockDnsLookup::new();
+        mock.add_ip("pool.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST), 120);
+        let mut broker = PrivacyBroker::default();
+        broker.set_dns_uncloaker(DnsUncloaker::with_mock(mock));
+        let broker = Arc::new(RwLock::new(broker));
+
+        let (proxy, proxy_addr, shutdown_tx) =
+            PrivacyBrokerProxy::start_handle(broker).await.unwrap();
+
+        // Issue 5 sequential requests; keep-alive pooling should reuse 1 TCP connection.
+        for i in 0..5 {
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!(
+                "GET http://pool.example.test:{}/item/{i} HTTP/1.1\r\nHost: pool.example.test:{}\r\n\r\n",
+                origin_addr.port(),
+                origin_addr.port()
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let s = String::from_utf8_lossy(&resp);
+            assert!(s.starts_with("HTTP/1.1 200 OK"), "unexpected resp: {s}");
+            assert!(s.ends_with("ok"));
+        }
+
+        assert_eq!(
+            accepted_tcp_conns.load(Ordering::Relaxed),
+            1,
+            "sequential HTTP/1.1 requests should reuse the pooled keep-alive socket"
+        );
+        assert_eq!(
+            proxy.state.pool.idle_count(
+                &ContainerId::default_container(),
+                "pool.example.test",
+                origin_addr.port()
+            ),
+            1
+        );
+
+        // Verify pool cap <= 8 per host even if 12 connections are returned.
+        for _ in 0..12 {
+            let s = TcpStream::connect(origin_addr).await.unwrap();
+            proxy.state.pool.put(
+                &ContainerId::default_container(),
+                "cap.example.test",
+                origin_addr.port(),
+                s,
+            );
+        }
+        assert!(
+            proxy.state.pool.idle_count(
+                &ContainerId::default_container(),
+                "cap.example.test",
+                origin_addr.port()
+            ) <= POOL_MAX_IDLE_PER_HOST
+        );
+
+        let _ = shutdown_tx.send(());
     }
 }

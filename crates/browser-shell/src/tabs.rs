@@ -3,13 +3,17 @@
 use anyhow::{Context, Result};
 use browser_core::{
     ContainerId, EngineKind, NavigationState, SessionSnapshot, TabGroup, TabGroupColor,
-    TabGroupId, TabId, TabLifecycleState, TabMediaState, TabRecord,
+    TabGroupId, TabId, TabLifecycleState, TabMediaState, TabRecord, clamp_zoom_factor,
 };
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
+
+const ZOOM_STEPS: &[f32] = &[
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+];
 
 /// Result of closing a tab so the shell can synchronize engine processes cleanly.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +94,24 @@ impl TabManager {
     pub fn to_snapshot(&self) -> SessionSnapshot {
         SessionSnapshot {
             tabs: self.tabs.clone(),
+            groups: self.groups.clone(),
+            active_tab_id: Some(self.active_tab_id),
+        }
+        .normalized()
+    }
+
+    /// Exports a normalized [`SessionSnapshot`] excluding all ephemeral-container tabs
+    /// for automatic crash-safe session restore.
+    #[must_use]
+    pub fn to_persistable_snapshot(&self) -> SessionSnapshot {
+        let non_ephemeral_tabs: Vec<TabRecord> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.container_id.is_ephemeral())
+            .cloned()
+            .collect();
+        SessionSnapshot {
+            tabs: non_ephemeral_tabs,
             groups: self.groups.clone(),
             active_tab_id: Some(self.active_tab_id),
         }
@@ -448,6 +470,54 @@ impl TabManager {
         }
     }
 
+    /// Sets a tab's page zoom factor (clamped `[0.25, 5.0]`), returning the effective value.
+    pub fn set_zoom(&mut self, tab_id: TabId, zoom_factor: f32) -> Option<f32> {
+        let tab = self.tab_mut(tab_id)?;
+        let clamped = clamp_zoom_factor(zoom_factor);
+        tab.zoom_factor = clamped;
+        Some(clamped)
+    }
+
+    /// Steps page zoom up to the next Firefox-aligned preset.
+    pub fn zoom_in(&mut self, tab_id: TabId) -> Option<f32> {
+        let cur = self.tab(tab_id)?.zoom_factor;
+        let next = ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&step| step > cur + 0.01)
+            .unwrap_or(5.0);
+        self.set_zoom(tab_id, next)
+    }
+
+    /// Steps page zoom down to the previous Firefox-aligned preset.
+    pub fn zoom_out(&mut self, tab_id: TabId) -> Option<f32> {
+        let cur = self.tab(tab_id)?.zoom_factor;
+        let next = ZOOM_STEPS
+            .iter()
+            .copied()
+            .rev()
+            .find(|&step| step < cur - 0.01)
+            .unwrap_or(0.25);
+        self.set_zoom(tab_id, next)
+    }
+
+    /// Resets page zoom to `1.0` (`100%`).
+    pub fn reset_zoom(&mut self, tab_id: TabId) -> Option<f32> {
+        self.set_zoom(tab_id, 1.0)
+    }
+
+    /// Duplicates `tab_id` into a new active tab in the same container, returning the cloned record.
+    pub fn duplicate_tab(&mut self, tab_id: TabId) -> Option<TabRecord> {
+        let src = self.tab(tab_id)?.clone();
+        let new_id = self.new_tab(src.container_id, src.engine_kind, src.nav.url, true);
+        if let Some(dst) = self.tab_mut(new_id) {
+            dst.nav.title = src.nav.title;
+            dst.zoom_factor = src.zoom_factor;
+            return Some(dst.clone());
+        }
+        None
+    }
+
     /// Updates media state on a tab while preserving shell-side mute state if needed.
     pub fn update_media(&mut self, tab_id: TabId, mut media: TabMediaState) {
         if let Some(tab) = self.tab_mut(tab_id) {
@@ -741,5 +811,33 @@ mod tests {
         assert_eq!(restored.tab(t3).unwrap().lifecycle, TabLifecycleState::Parked);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn zoom_stepping_duplicate_and_persistable_snapshot_exclude_ephemeral() {
+        let mut mgr = TabManager::new(EngineKind::Servo, "https://servo.org/");
+        let t1 = mgr.active_tab_id();
+        assert_eq!(mgr.tab(t1).unwrap().zoom_factor, 1.0);
+        assert_eq!(mgr.zoom_in(t1), Some(1.1));
+        assert_eq!(mgr.zoom_in(t1), Some(1.25));
+        assert_eq!(mgr.zoom_out(t1), Some(1.1));
+        assert_eq!(mgr.reset_zoom(t1), Some(1.0));
+        assert_eq!(mgr.set_zoom(t1, 99.0), Some(5.0));
+
+        let dup = mgr.duplicate_tab(t1).expect("duplicate tab");
+        assert_eq!(dup.nav.url, "https://servo.org/");
+        assert_eq!(dup.zoom_factor, 5.0);
+        assert_eq!(mgr.active_tab_id(), dup.id);
+
+        let _ephem = mgr.new_tab(
+            ContainerId::ephemeral(),
+            EngineKind::Servo,
+            "https://private.example/",
+            true,
+        );
+        let persistable = mgr.to_persistable_snapshot();
+        assert_eq!(persistable.tabs.len(), 2);
+        assert!(persistable.tabs.iter().all(|t| !t.container_id.is_ephemeral()));
+        assert_ne!(persistable.active_tab_id, Some(_ephem));
     }
 }

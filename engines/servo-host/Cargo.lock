@@ -7164,6 +7164,7 @@ dependencies = [
  "serde_json",
  "servo",
  "surfman",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "url",

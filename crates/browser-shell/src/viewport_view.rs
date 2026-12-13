@@ -13,8 +13,84 @@ use browser_core::{InputEvent, RgbaColor};
 use gpui::{Action, App, FocusHandle, Focusable, Hsla, Rgba, Window};
 use std::sync::{Arc, Mutex};
 
+/// Navigation gesture detected by the viewport host (two-finger horizontal trackpad swipe).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ViewportGesture {
+    SwipeBack,
+    SwipeForward,
+}
+
 /// Callback invoked when the native viewport receives pointer, scroll, pinch, key, or IME input.
 pub type ViewportInputCallback = Box<dyn Fn(InputEvent) + Send + Sync>;
+
+/// Callback invoked when a trackpad horizontal navigation swipe is recognized.
+pub type ViewportGestureCallback = Box<dyn Fn(ViewportGesture) + Send + Sync>;
+
+/// Callback invoked when the user right-clicks inside the viewport to request a context menu.
+pub type ViewportContextMenuCallback = Box<dyn Fn(f32, f32) + Send + Sync>;
+
+/// Platform-neutral scroll gesture phase for trackpad two-finger swipe detection.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GesturePhase {
+    Began,
+    Changed,
+    Ended,
+    Cancelled,
+}
+
+/// Stateful horizontal two-finger swipe accumulator (`|accum_x| >= 90.0` and `|accum_x| > |accum_y| * 1.5`).
+#[derive(Clone, Debug, Default)]
+pub struct SwipeTracker {
+    accum_x: f64,
+    accum_y: f64,
+    fired_in_gesture: bool,
+}
+
+impl SwipeTracker {
+    pub const THRESHOLD_X: f64 = 90.0;
+    pub const AXIS_RATIO: f64 = 1.5;
+
+    pub fn handle_scroll(
+        &mut self,
+        phase: GesturePhase,
+        is_momentum: bool,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> Option<ViewportGesture> {
+        if is_momentum {
+            return None;
+        }
+        match phase {
+            GesturePhase::Began => {
+                self.accum_x = delta_x;
+                self.accum_y = delta_y;
+                self.fired_in_gesture = false;
+            }
+            GesturePhase::Changed => {
+                self.accum_x += delta_x;
+                self.accum_y += delta_y;
+            }
+            GesturePhase::Ended | GesturePhase::Cancelled => {
+                self.accum_x = 0.0;
+                self.accum_y = 0.0;
+                self.fired_in_gesture = false;
+                return None;
+            }
+        }
+
+        if !self.fired_in_gesture
+            && self.accum_x.abs() >= Self::THRESHOLD_X
+            && self.accum_x.abs() > self.accum_y.abs() * Self::AXIS_RATIO
+        {
+            self.fired_in_gesture = true;
+            if self.accum_x > 0.0 {
+                return Some(ViewportGesture::SwipeBack);
+            }
+            return Some(ViewportGesture::SwipeForward);
+        }
+        None
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -28,7 +104,9 @@ mod macos {
         rc::{Allocated, Retained},
         runtime::{AnyObject, NSObjectProtocol, Sel},
     };
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSTextInputClient, NSView};
+    use objc2_app_kit::{
+        NSEvent, NSEventModifierFlags, NSEventPhase, NSTextInputClient, NSView,
+    };
     use objc2_foundation::{
         NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSPoint, NSRange,
         NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
@@ -54,6 +132,9 @@ mod macos {
     pub(super) struct ViewportViewIvars {
         content_layer: Retained<CALayer>,
         input_sink: Arc<Mutex<Option<ViewportInputCallback>>>,
+        gesture_sink: Arc<Mutex<Option<ViewportGestureCallback>>>,
+        context_menu_sink: Arc<Mutex<Option<ViewportContextMenuCallback>>>,
+        swipe_tracker: RefCell<SwipeTracker>,
         ime: RefCell<ImeClientState>,
     }
 
@@ -77,6 +158,9 @@ mod macos {
                 let this = this.set_ivars(ViewportViewIvars {
                     content_layer: content_layer.clone(),
                     input_sink: Arc::new(Mutex::new(None)),
+                    gesture_sink: Arc::new(Mutex::new(None)),
+                    context_menu_sink: Arc::new(Mutex::new(None)),
+                    swipe_tracker: RefCell::new(SwipeTracker::default()),
                     ime: RefCell::new(ImeClientState::default()),
                 });
                 let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
@@ -134,6 +218,8 @@ mod macos {
             fn right_mouse_down(&self, event: &NSEvent) {
                 self.claim_first_responder();
                 self.emit_pointer_button(event, CoreMouseButton::Right, true);
+                let (x, y) = self.event_point(event);
+                self.emit_context_menu(x, y);
             }
 
             #[unsafe(method(rightMouseUp:))]
@@ -178,14 +264,43 @@ mod macos {
 
             #[unsafe(method(scrollWheel:))]
             fn scroll_wheel(&self, event: &NSEvent) {
+                let phase = event.phase();
+                let momentum = event.momentumPhase();
+                let mapped_phase = if phase.contains(NSEventPhase::Began)
+                    || phase.contains(NSEventPhase::MayBegin)
+                {
+                    Some(GesturePhase::Began)
+                } else if phase.contains(NSEventPhase::Changed)
+                    || phase.contains(NSEventPhase::Stationary)
+                {
+                    Some(GesturePhase::Changed)
+                } else if phase.contains(NSEventPhase::Ended) {
+                    Some(GesturePhase::Ended)
+                } else if phase.contains(NSEventPhase::Cancelled) {
+                    Some(GesturePhase::Cancelled)
+                } else {
+                    None
+                };
+
+                let raw_dx = event.scrollingDeltaX();
+                let raw_dy = event.scrollingDeltaY();
+                if let Some(gp) = mapped_phase
+                    && let Some(gesture) = self.ivars().swipe_tracker.borrow_mut().handle_scroll(
+                        gp,
+                        !momentum.is_empty(),
+                        raw_dx,
+                        raw_dy,
+                    )
+                {
+                    self.emit_gesture(gesture);
+                    return;
+                }
+
                 let (x, y) = self.event_point(event);
                 let (dx, dy) = if event.hasPreciseScrollingDeltas() {
-                    (event.scrollingDeltaX() as f32, event.scrollingDeltaY() as f32)
+                    (raw_dx as f32, raw_dy as f32)
                 } else {
-                    (
-                        (event.scrollingDeltaX() * 20.0) as f32,
-                        (event.scrollingDeltaY() * 20.0) as f32,
-                    )
+                    ((raw_dx * 20.0) as f32, (raw_dy * 20.0) as f32)
                 };
                 self.emit_input(InputEvent::Scroll {
                     delta_x: dx,
@@ -193,6 +308,16 @@ mod macos {
                     x,
                     y,
                 });
+            }
+
+            #[unsafe(method(swipeWithEvent:))]
+            fn swipe_with_event(&self, event: &NSEvent) {
+                let dx = event.deltaX();
+                if dx > 0.0 {
+                    self.emit_gesture(ViewportGesture::SwipeBack);
+                } else if dx < 0.0 {
+                    self.emit_gesture(ViewportGesture::SwipeForward);
+                }
             }
 
             #[unsafe(method(magnifyWithEvent:))]
@@ -436,6 +561,28 @@ mod macos {
                 cb(event);
             }
         }
+
+        fn emit_gesture(&self, gesture: ViewportGesture) {
+            let guard = self
+                .ivars()
+                .gesture_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cb) = guard.as_ref() {
+                cb(gesture);
+            }
+        }
+
+        fn emit_context_menu(&self, x: f32, y: f32) {
+            let guard = self
+                .ivars()
+                .context_menu_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cb) = guard.as_ref() {
+                cb(x, y);
+            }
+        }
     }
 
     fn extract_text_from_id(obj: &AnyObject) -> String {
@@ -551,6 +698,28 @@ mod macos {
             *guard = Some(callback);
         }
 
+        /// Registers the callback invoked on horizontal trackpad Back/Forward swipe gestures.
+        pub fn set_gesture_sink(&self, callback: ViewportGestureCallback) {
+            let mut guard = self
+                .ns_view
+                .ivars()
+                .gesture_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(callback);
+        }
+
+        /// Registers the callback invoked when the user right-clicks inside the viewport.
+        pub fn set_context_menu_sink(&self, callback: ViewportContextMenuCallback) {
+            let mut guard = self
+                .ns_view
+                .ivars()
+                .context_menu_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(callback);
+        }
+
         /// Reserves a global GPUI action so its shortcut always triggers before the native viewport.
         pub fn reserve_action<A: Action>(&self) {
             self.native_view.reserve_action::<A>();
@@ -611,6 +780,8 @@ pub use macos::ViewportSurfaceHost;
 pub struct ViewportSurfaceHost {
     focus_handle: FocusHandle,
     input_sink: Arc<Mutex<Option<ViewportInputCallback>>>,
+    gesture_sink: Arc<Mutex<Option<ViewportGestureCallback>>>,
+    context_menu_sink: Arc<Mutex<Option<ViewportContextMenuCallback>>>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -619,6 +790,8 @@ impl ViewportSurfaceHost {
         Ok(Self {
             focus_handle: cx.focus_handle(),
             input_sink: Arc::new(Mutex::new(None)),
+            gesture_sink: Arc::new(Mutex::new(None)),
+            context_menu_sink: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -628,6 +801,32 @@ impl ViewportSurfaceHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(callback);
+    }
+
+    pub fn set_gesture_sink(&self, callback: ViewportGestureCallback) {
+        let mut guard = self
+            .gesture_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(callback);
+    }
+
+    pub fn set_context_menu_sink(&self, callback: ViewportContextMenuCallback) {
+        let mut guard = self
+            .context_menu_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(callback);
+    }
+
+    pub fn trigger_gesture(&self, gesture: ViewportGesture) {
+        let guard = self
+            .gesture_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cb) = guard.as_ref() {
+            cb(gesture);
+        }
     }
 
     pub fn reserve_action<A: Action>(&self) {}
@@ -650,4 +849,76 @@ pub fn rgba_to_hsla(c: RgbaColor) -> Hsla {
         a: f32::from(c.a) / 255.0,
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swipe_tracker_requires_threshold_horizontal_dominance_and_non_momentum() {
+        let mut tracker = SwipeTracker::default();
+
+        // Vertical scroll does not trigger swipe.
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Began, false, 10.0, 120.0),
+            None
+        );
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Changed, false, 15.0, 80.0),
+            None
+        );
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Ended, false, 0.0, 0.0),
+            None
+        );
+
+        // Momentum phase never triggers navigation swipe.
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Changed, true, 160.0, 0.0),
+            None
+        );
+
+        // Diagonal scroll (ratio < 1.5) does not trigger swipe.
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Began, false, 50.0, 40.0),
+            None
+        );
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Changed, false, 50.0, 40.0),
+            None
+        );
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Ended, false, 0.0, 0.0),
+            None
+        );
+
+        // Clean right two-finger swipe -> SwipeBack once per gesture.
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Began, false, 40.0, 4.0),
+            None
+        );
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Changed, false, 55.0, 5.0),
+            Some(ViewportGesture::SwipeBack)
+        );
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Changed, false, 60.0, 0.0),
+            None
+        );
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Ended, false, 0.0, 0.0),
+            None
+        );
+
+        // Clean left two-finger swipe -> SwipeForward.
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Began, false, -50.0, 2.0),
+            None
+        );
+        assert_eq!(
+            tracker.handle_scroll(GesturePhase::Changed, false, -45.0, 2.0),
+            Some(ViewportGesture::SwipeForward)
+        );
+    }
 }

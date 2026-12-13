@@ -3,6 +3,7 @@
 
 pub mod messages;
 pub mod privacy_channel;
+pub mod sandbox;
 
 #[cfg(target_os = "macos")]
 pub mod mach_surface;

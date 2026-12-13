@@ -15,6 +15,12 @@ pub struct ShellCliOptions {
     pub engine: Option<EngineSelection>,
     pub initial_url: Option<String>,
     pub capture_scenario: Option<PathBuf>,
+    pub bench_json: Option<PathBuf>,
+    pub profile_dir: Option<PathBuf>,
+    pub downloads_dir: Option<PathBuf>,
+    pub no_restore: bool,
+    pub no_sandbox: bool,
+    pub mute_audio: bool,
     pub smoke_test: bool,
 }
 
@@ -42,6 +48,27 @@ impl ShellCliOptions {
                         .context("missing value for --capture-scenario")?;
                     out.capture_scenario = Some(PathBuf::from(raw));
                 }
+                "--bench-json" => {
+                    let raw = iter.next().context("missing value for --bench-json")?;
+                    out.bench_json = Some(PathBuf::from(raw));
+                }
+                "--profile-dir" => {
+                    let raw = iter.next().context("missing value for --profile-dir")?;
+                    out.profile_dir = Some(PathBuf::from(raw));
+                }
+                "--downloads-dir" => {
+                    let raw = iter.next().context("missing value for --downloads-dir")?;
+                    out.downloads_dir = Some(PathBuf::from(raw));
+                }
+                "--no-restore" => {
+                    out.no_restore = true;
+                }
+                "--no-sandbox" => {
+                    out.no_sandbox = true;
+                }
+                "--mute-audio" => {
+                    out.mute_audio = true;
+                }
                 "--smoke-test" => {
                     out.smoke_test = true;
                 }
@@ -58,6 +85,67 @@ impl ShellCliOptions {
         }
         EngineSelection::from_env_or_cli(None).unwrap_or(EngineSelection::Servo)
     }
+
+    /// Returns `true` when crash-safe session auto-restore should run on startup.
+    #[must_use]
+    pub fn should_auto_restore(&self) -> bool {
+        !self.smoke_test
+            && self.capture_scenario.is_none()
+            && self.initial_url.is_none()
+            && !self.no_restore
+            && self.bench_json.is_none()
+    }
+}
+
+/// Per-navigation load latency telemetry recorded for `--bench-json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavTimingEntry {
+    pub url: String,
+    pub nav_start_to_complete_ms: u64,
+}
+
+/// Machine-readable performance telemetry emitted to `--bench-json <path>`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BenchTelemetryReport {
+    pub engine: String,
+    pub startup_to_first_frame_ms: u64,
+    pub nav_start_to_complete_ms: u64,
+    pub navigations: Vec<NavTimingEntry>,
+    pub avg_fps: f64,
+    pub p95_frame_ms: f64,
+    pub total_frames: u64,
+    pub zero_copy_frames: u64,
+    pub dropped_busy_frames: u64,
+    pub cpu_readback_count: u64,
+}
+
+impl BenchTelemetryReport {
+    /// Writes this benchmark report atomically as pretty JSON.
+    pub fn write_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec_pretty(self)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &json)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+/// Computes the 95th-percentile frame interval in milliseconds from microsecond samples.
+#[must_use]
+pub fn compute_p95_frame_ms(intervals_us: &[u64]) -> f64 {
+    if intervals_us.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = intervals_us.to_vec();
+    sorted.sort_unstable();
+    let idx = ((sorted.len() as f64) * 0.95).ceil() as usize;
+    let clamped = idx.saturating_sub(1).min(sorted.len() - 1);
+    (sorted[clamped] as f64) / 1000.0
 }
 
 /// Deterministic UI automation scenario loaded via `--capture-scenario <file.json>`.
@@ -109,6 +197,9 @@ pub enum ScenarioStep {
     SetThemeMode {
         mode: ThemeMode,
     },
+    SetTheme {
+        mode: ThemeMode,
+    },
     SetPrivacyTier {
         tier: PrivacyTier,
     },
@@ -122,6 +213,87 @@ pub enum ScenarioStep {
         url: String,
         key_system: String,
     },
+    Scroll {
+        delta_x: f32,
+        delta_y: f32,
+        #[serde(default = "default_pointer_x")]
+        x: f32,
+        #[serde(default = "default_pointer_y")]
+        y: f32,
+    },
+    Click {
+        x: f32,
+        y: f32,
+    },
+    TypeText {
+        text: String,
+        #[serde(default)]
+        submit_enter: bool,
+    },
+    KeyPress {
+        key: String,
+        #[serde(default)]
+        platform: bool,
+        #[serde(default)]
+        shift: bool,
+    },
+    FindInPage {
+        text: String,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default = "default_true")]
+        forward: bool,
+    },
+    ToggleFindBar {
+        open: bool,
+    },
+    SetZoom {
+        zoom_factor: f32,
+    },
+    GoBack,
+    GoForward,
+    OpenOmniboxDropdown {
+        #[serde(default)]
+        query: String,
+    },
+    OpenDownloads {
+        open: bool,
+    },
+    ToggleBookmark,
+    SetBookmarksBar {
+        open: bool,
+    },
+    SetHistoryPanel {
+        open: bool,
+    },
+    OpenContainerTab {
+        container: String,
+        url: String,
+    },
+    TriggerDownload {
+        url: String,
+        #[serde(default)]
+        filename: Option<String>,
+    },
+    ShowContextMenu {
+        #[serde(default = "default_ctx_x")]
+        x: i32,
+        #[serde(default = "default_ctx_y")]
+        y: i32,
+        #[serde(default)]
+        link_url: Option<String>,
+        #[serde(default)]
+        selection_text: Option<String>,
+    },
+    SimulateLinkHover {
+        #[serde(default)]
+        url: Option<String>,
+    },
+    MuteTab {
+        #[serde(default = "default_true")]
+        muted: bool,
+    },
+    SaveSession,
     CaptureWindow {
         path: PathBuf,
     },
@@ -130,6 +302,26 @@ pub enum ScenarioStep {
 
 const fn default_wait_timeout_ms() -> u64 {
     10_000
+}
+
+const fn default_pointer_x() -> f32 {
+    400.0
+}
+
+const fn default_pointer_y() -> f32 {
+    300.0
+}
+
+const fn default_ctx_x() -> i32 {
+    360
+}
+
+const fn default_ctx_y() -> i32 {
+    260
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Captures the active `browser-shell` macOS window to a PNG file via `screencapture -x -o -l <id>`,
@@ -321,6 +513,8 @@ mod tests {
             "http://127.0.0.1:8080/".to_owned(),
             "--capture-scenario".to_owned(),
             "/tmp/scenario.json".to_owned(),
+            "--bench-json".to_owned(),
+            "/tmp/bench.json".to_owned(),
             "--smoke-test".to_owned(),
         ])
         .expect("parse cli options");
@@ -334,7 +528,31 @@ mod tests {
             opts.capture_scenario.as_deref(),
             Some(Path::new("/tmp/scenario.json"))
         );
+        assert_eq!(
+            opts.bench_json.as_deref(),
+            Some(Path::new("/tmp/bench.json"))
+        );
         assert!(opts.smoke_test);
+        assert!(!opts.should_auto_restore());
+
+        let restore_opts = ShellCliOptions::parse_from(Vec::<String>::new()).unwrap();
+        assert!(restore_opts.should_auto_restore());
+
+        let no_restore_opts = ShellCliOptions::parse_from([
+            "--no-restore".to_owned(),
+            "--no-sandbox".to_owned(),
+            "--mute-audio".to_owned(),
+            "--profile-dir".to_owned(),
+            "/tmp/prof".to_owned(),
+        ])
+        .unwrap();
+        assert!(!no_restore_opts.should_auto_restore());
+        assert!(no_restore_opts.no_sandbox);
+        assert!(no_restore_opts.mute_audio);
+        assert_eq!(
+            no_restore_opts.profile_dir.as_deref(),
+            Some(Path::new("/tmp/prof"))
+        );
 
         assert!(ShellCliOptions::parse_from(["--bogus".to_owned()]).is_err());
     }
@@ -348,14 +566,34 @@ mod tests {
                 {"action": "create_group", "title": "Docs", "color": "Teal", "tab_indices": [0, 1]},
                 {"action": "toggle_group_collapsed", "group_index": 0},
                 {"action": "set_theme_mode", "mode": "Light"},
+                {"action": "set_theme", "mode": "Dark"},
                 {"action": "set_privacy_tier", "tier": "paranoid"},
                 {"action": "set_shield_popover", "open": true},
                 {"action": "show_drm_banner", "url": "https://drm.example/", "key_system": "com.widevine.alpha"},
+                {"action": "scroll", "delta_x": 0.0, "delta_y": -120.0},
+                {"action": "click", "x": 150.0, "y": 200.0},
+                {"action": "type_text", "text": "rust", "submit_enter": true},
+                {"action": "find_in_page", "text": "Servo", "case_sensitive": false},
+                {"action": "toggle_find_bar", "open": true},
+                {"action": "set_zoom", "zoom_factor": 1.25},
+                {"action": "go_back"},
+                {"action": "go_forward"},
+                {"action": "open_omnibox_dropdown", "query": "servo"},
+                {"action": "open_downloads", "open": true},
+                {"action": "toggle_bookmark"},
+                {"action": "set_bookmarks_bar", "open": true},
+                {"action": "set_history_panel", "open": true},
+                {"action": "open_container_tab", "container": "shopping", "url": "https://shop.example/"},
+                {"action": "mute_tab"},
+                {"action": "mute_tab", "muted": false},
                 {"action": "capture_window", "path": "/tmp/out.png"},
                 {"action": "quit"}
             ]
         }"#;
         let parsed: CaptureScenario = serde_json::from_str(json).expect("parse scenario");
-        assert_eq!(parsed.steps.len(), 10);
+        assert_eq!(parsed.steps.len(), 27);
+
+        let p95 = compute_p95_frame_ms(&[8000, 8200, 8500, 16000, 8100]);
+        assert!((p95 - 16.0).abs() < 0.01);
     }
 }

@@ -66,6 +66,20 @@ pub enum PrivacyResponse {
     },
 }
 
+impl PrivacyResponse {
+    /// Returns the recommended renderer-side verdict cache TTL in seconds (`0` if uncacheable).
+    #[must_use]
+    pub const fn cache_ttl_secs(&self) -> u32 {
+        match self {
+            Self::Blocked { event }
+            | Self::Substitute { event, .. }
+            | Self::RedirectSanitized { event, .. }
+            | Self::Allow { event } => event.recommended_cache_ttl_secs(),
+            Self::CosmeticRules { .. } | Self::FilteredHtml { .. } => 0,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PrivacyHandshake {
     request_rx: IpcReceiver<PrivacyRequest>,

@@ -154,6 +154,20 @@ pub enum TabLifecycleState {
     Parked,
 }
 
+const fn default_zoom_factor() -> f32 {
+    1.0
+}
+
+/// Clamps a page zoom factor to a safe finite range `[0.25, 5.0]`, defaulting invalid values to `1.0`.
+#[must_use]
+pub fn clamp_zoom_factor(zoom_factor: f32) -> f32 {
+    if zoom_factor.is_finite() {
+        zoom_factor.clamp(0.25, 5.0)
+    } else {
+        1.0
+    }
+}
+
 /// Serializable state of an open browser tab.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TabRecord {
@@ -167,6 +181,8 @@ pub struct TabRecord {
     pub media: TabMediaState,
     pub blocked_count: u64,
     pub engine_kind: EngineKind,
+    #[serde(default = "default_zoom_factor")]
+    pub zoom_factor: f32,
 }
 
 impl TabRecord {
@@ -184,6 +200,7 @@ impl TabRecord {
             media: TabMediaState::default(),
             blocked_count: 0,
             engine_kind,
+            zoom_factor: default_zoom_factor(),
         }
     }
 }

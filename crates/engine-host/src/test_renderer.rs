@@ -1,19 +1,23 @@
-//! Lightweight multi-tab double-buffered 120Hz test renderer implementing [`EngineBackend`].
+//! Lightweight multi-tab triple-buffered 120Hz test renderer implementing [`EngineBackend`].
 //!
-//! On macOS, paints directly into a double-buffered `32BGRA` `IOSurface` ring so `engine-host`
-//! proves real out-of-process zero-copy Mach-port compositing into `browser-shell` with sub-second
-//! compile times (no `mozjs` build required).
+//! On macOS, paints directly into a triple-buffered `32BGRA` `IOSurface` ring checking
+//! `IOSurfaceIsInUse()` so `engine-host` proves real out-of-process zero-copy Mach-port
+//! compositing into `browser-shell` without tearing or overwriting surfaces held by WindowServer
+//! (no `mozjs` build required).
 
 use browser_core::{
     CompositingPath, CompositingStats, ContainerId, EngineBackend, EngineError, EngineKind,
-    InputEvent, MediaCommand, NavigationState, RenderedFrameMeta, ResolvedTheme, RgbaColor, TabId,
-    ViewportSize, normalize_address_input,
+    FramePacingMetrics, InputEvent, MediaCommand, NavigationState, RenderedFrameMeta,
+    ResolvedTheme, RgbaColor, TabId, ViewportSize, normalize_address_input,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
 use browser_ipc::mach_surface::SharedIosurface;
+
+const SWAPCHAIN_SLOTS: usize = 3;
+const FRAME_INTERVAL_WINDOW: usize = 120;
 
 #[derive(Debug)]
 struct ClickRipple {
@@ -41,6 +45,9 @@ struct TestTabState {
     ripples: Vec<ClickRipple>,
     url_accent: (u8, u8, u8),
     stats: CompositingStats,
+    pacing: FramePacingMetrics,
+    last_frame_at: Option<Instant>,
+    frame_intervals_us: VecDeque<u64>,
     total_present_us: u64,
 }
 
@@ -77,7 +84,27 @@ impl TestTabState {
                 active_path: default_compositing_path(),
                 ..CompositingStats::default()
             },
+            pacing: FramePacingMetrics::default(),
+            last_frame_at: None,
+            frame_intervals_us: VecDeque::with_capacity(FRAME_INTERVAL_WINDOW),
             total_present_us: 0,
+        }
+    }
+
+    fn record_frame_interval(&mut self, now: Instant) {
+        if let Some(prev) = self.last_frame_at.replace(now) {
+            let interval_us = now.duration_since(prev).as_micros() as u64;
+            if self.frame_intervals_us.len() >= FRAME_INTERVAL_WINDOW {
+                self.frame_intervals_us.pop_front();
+            }
+            self.frame_intervals_us.push_back(interval_us);
+            let sum: u64 = self.frame_intervals_us.iter().sum();
+            let count = self.frame_intervals_us.len() as u64;
+            self.pacing.avg_frame_interval_us = sum / count.max(1);
+            let mut sorted: Vec<u64> = self.frame_intervals_us.iter().copied().collect();
+            sorted.sort_unstable();
+            let p95_idx = ((sorted.len() * 95) / 100).min(sorted.len().saturating_sub(1));
+            self.pacing.p95_frame_interval_us = sorted[p95_idx];
         }
     }
 
@@ -155,15 +182,14 @@ const fn default_compositing_path() -> CompositingPath {
     }
 }
 
-/// Interactive multi-tab double-buffered 120Hz GPU/IOSurface test renderer.
+/// Interactive multi-tab triple-buffered 120Hz GPU/IOSurface test renderer.
 pub struct TestRenderer {
     tabs: HashMap<TabId, TestTabState>,
     active_tab_id: TabId,
     placeholder_tab_id: Option<TabId>,
     frame_id: u64,
     #[cfg(target_os = "macos")]
-    surfaces: Option<[SharedIosurface; 2]>,
-    #[cfg(target_os = "macos")]
+    surfaces: Option<[SharedIosurface; SWAPCHAIN_SLOTS]>,
     active_slot: usize,
 }
 
@@ -183,7 +209,6 @@ impl TestRenderer {
             frame_id: 0,
             #[cfg(target_os = "macos")]
             surfaces: None,
-            #[cfg(target_os = "macos")]
             active_slot: 0,
         };
         let _ = renderer.ensure_surfaces_for_active();
@@ -402,11 +427,17 @@ impl TestRenderer {
         self.tabs.get(&tab_id).map(|t| t.stats)
     }
 
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn frame_pacing_metrics(&self, tab_id: TabId) -> Option<FramePacingMetrics> {
+        self.tabs.get(&tab_id).map(|t| t.pacing)
+    }
+
     /// Returns the most recently painted `IOSurface` on macOS for zero-copy Mach-port presentation.
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn front_surface(&self) -> Option<&SharedIosurface> {
-        self.surfaces.as_ref().map(|pair| &pair[self.active_slot])
+        self.surfaces.as_ref().map(|ring| &ring[self.active_slot])
     }
 
     fn ensure_surfaces_for_active(&mut self) -> Result<(), EngineError> {
@@ -418,7 +449,7 @@ impl TestRenderer {
             let pw = active.viewport.physical_width();
             let ph = active.viewport.physical_height();
             let needs_alloc = match &self.surfaces {
-                Some([a, _]) => a.width() != pw as usize || a.height() != ph as usize,
+                Some([a, _, _]) => a.width() != pw as usize || a.height() != ph as usize,
                 None => true,
             };
             if needs_alloc {
@@ -426,7 +457,9 @@ impl TestRenderer {
                     .map_err(|e| EngineError::SurfaceAllocation(e.to_string()))?;
                 let s1 = SharedIosurface::new_bgra(pw, ph)
                     .map_err(|e| EngineError::SurfaceAllocation(e.to_string()))?;
-                self.surfaces = Some([s0, s1]);
+                let s2 = SharedIosurface::new_bgra(pw, ph)
+                    .map_err(|e| EngineError::SurfaceAllocation(e.to_string()))?;
+                self.surfaces = Some([s0, s1, s2]);
                 self.active_slot = 0;
             }
         }
@@ -606,22 +639,56 @@ impl EngineBackend for TestRenderer {
         }
 
         #[cfg(target_os = "macos")]
+        let mut rotated = false;
+        #[cfg(target_os = "macos")]
+        let mut dropped_busy = false;
+        #[cfg(target_os = "macos")]
         {
-            let next_slot = 1 - self.active_slot;
-            if let (Some(pair), Some(tab)) = (&self.surfaces, self.tabs.get(&active_id)) {
-                Self::paint_tab_into_surface(tab, frame_id, &pair[next_slot])?;
+            if let Some(ring) = &self.surfaces {
+                let in_use = [
+                    ring[0].is_in_use(),
+                    ring[1].is_in_use(),
+                    ring[2].is_in_use(),
+                ];
+                if let Some(next_slot) = select_next_slot(self.active_slot, in_use) {
+                    if let Some(tab) = self.tabs.get(&active_id) {
+                        Self::paint_tab_into_surface(tab, frame_id, &ring[next_slot])?;
+                    }
+                    if next_slot != self.active_slot {
+                        rotated = true;
+                    }
+                    self.active_slot = next_slot;
+                } else {
+                    dropped_busy = true;
+                }
             }
-            self.active_slot = next_slot;
         }
+        #[cfg(not(target_os = "macos"))]
+        let (rotated, dropped_busy) = {
+            let next_slot = (self.active_slot + 1) % SWAPCHAIN_SLOTS;
+            let did_rotate = next_slot != self.active_slot;
+            self.active_slot = next_slot;
+            (did_rotate, false)
+        };
 
-        let elapsed_us = start.elapsed().as_micros() as u64;
+        let now = Instant::now();
+        let elapsed_us = now.duration_since(start).as_micros() as u64;
         let tab = self
             .tabs
             .get_mut(&active_id)
             .ok_or_else(|| EngineError::Unavailable("no active tab".to_owned()))?;
-        tab.stats.frames_presented = tab.stats.frames_presented.saturating_add(1);
-        if cfg!(target_os = "macos") {
-            tab.stats.zero_copy_frames = tab.stats.zero_copy_frames.saturating_add(1);
+        tab.record_frame_interval(now);
+        if rotated {
+            tab.pacing.triple_buffer_rotations =
+                tab.pacing.triple_buffer_rotations.saturating_add(1);
+        }
+        if dropped_busy {
+            tab.pacing.dropped_busy_frames = tab.pacing.dropped_busy_frames.saturating_add(1);
+        } else {
+            tab.stats.frames_presented = tab.stats.frames_presented.saturating_add(1);
+            if cfg!(target_os = "macos") {
+                tab.stats.zero_copy_frames = tab.stats.zero_copy_frames.saturating_add(1);
+            }
         }
         tab.stats.cpu_readback_count = 0;
         tab.stats.active_path = default_compositing_path();
@@ -643,6 +710,24 @@ impl EngineBackend for TestRenderer {
     fn navigation_state(&self) -> &NavigationState {
         self.tabs[&self.active_tab_id].current_nav()
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const fn select_next_slot(active_slot: usize, in_use: [bool; SWAPCHAIN_SLOTS]) -> Option<usize> {
+    let candidates = [
+        (active_slot + 1) % SWAPCHAIN_SLOTS,
+        (active_slot + 2) % SWAPCHAIN_SLOTS,
+        active_slot % SWAPCHAIN_SLOTS,
+    ];
+    let mut i = 0;
+    while i < SWAPCHAIN_SLOTS {
+        let idx = candidates[i];
+        if !in_use[idx] {
+            return Some(idx);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn accent_for_url(url: &str) -> (u8, u8, u8) {
@@ -760,5 +845,63 @@ mod tests {
         renderer.close_tab(tab2);
         assert_eq!(renderer.tab_count(), 1);
         assert_eq!(renderer.active_tab_id(), tab1);
+    }
+
+    #[test]
+    fn triple_buffer_slot_selector_skips_in_use_and_detects_all_busy() {
+        assert_eq!(select_next_slot(0, [false, false, false]), Some(1));
+        assert_eq!(select_next_slot(0, [false, true, false]), Some(2));
+        assert_eq!(select_next_slot(0, [false, true, true]), Some(0));
+        assert_eq!(select_next_slot(1, [false, true, true]), Some(0));
+        assert_eq!(select_next_slot(2, [true, false, true]), Some(1));
+        assert_eq!(select_next_slot(0, [true, true, true]), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn triple_buffer_skips_real_iosurface_in_use_and_records_telemetry() {
+        let mut renderer = TestRenderer::new(ViewportSize::new(64, 64, 1.0), ResolvedTheme::Dark);
+        let tab_id = renderer.active_tab_id();
+
+        // Render initial frame -> moves to slot 1.
+        renderer.render_frame().expect("frame 1");
+        assert_eq!(renderer.active_slot, 1);
+
+        // Hold slot 2 in-use via kernel IOSurfaceIncrementUseCount so slot 2 MUST be skipped.
+        let slot2 = renderer.surfaces.as_ref().expect("surfaces")[2].clone();
+        slot2.as_ref_cf().increment_use_count();
+        assert!(slot2.is_in_use());
+
+        renderer.render_frame().expect("frame 2");
+        assert_ne!(
+            renderer.active_slot, 2,
+            "triple buffer must skip in-use IOSurface slot 2"
+        );
+        assert_eq!(renderer.active_slot, 0);
+
+        // Now mark ALL 3 slots in use -> dropped_busy_frames increments and front surface stays intact.
+        let slot0 = renderer.surfaces.as_ref().expect("surfaces")[0].clone();
+        let slot1 = renderer.surfaces.as_ref().expect("surfaces")[1].clone();
+        slot0.as_ref_cf().increment_use_count();
+        slot1.as_ref_cf().increment_use_count();
+
+        let prev_slot = renderer.active_slot;
+        renderer.render_frame().expect("frame 3 busy");
+        assert_eq!(renderer.active_slot, prev_slot);
+
+        let pacing = renderer
+            .frame_pacing_metrics(tab_id)
+            .expect("pacing metrics");
+        assert_eq!(pacing.dropped_busy_frames, 1);
+        assert!(pacing.triple_buffer_rotations >= 2);
+        assert!(pacing.p95_frame_interval_us >= pacing.avg_frame_interval_us);
+
+        let stats = renderer.compositing_stats(tab_id).expect("stats");
+        assert_eq!(stats.cpu_readback_count, 0);
+        assert_eq!(stats.frames_presented, 2);
+
+        slot0.as_ref_cf().decrement_use_count();
+        slot1.as_ref_cf().decrement_use_count();
+        slot2.as_ref_cf().decrement_use_count();
     }
 }

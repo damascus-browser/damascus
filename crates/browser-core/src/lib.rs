@@ -13,8 +13,9 @@ pub use privacy::{
 };
 pub use tab::{
     SessionSnapshot, TabGroup, TabGroupColor, TabGroupId, TabLifecycleState, TabRecord,
+    clamp_zoom_factor,
 };
-pub use telemetry::{CompositingPath, CompositingStats};
+pub use telemetry::{CompositingPath, CompositingStats, FramePacingMetrics};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -70,6 +71,30 @@ impl ContainerId {
         Self("default".to_owned())
     }
 
+    /// Personal browsing container (`"personal"`).
+    #[must_use]
+    pub fn personal() -> Self {
+        Self("personal".to_owned())
+    }
+
+    /// Work browsing container (`"work"`).
+    #[must_use]
+    pub fn work() -> Self {
+        Self("work".to_owned())
+    }
+
+    /// Shopping browsing container (`"shopping"`).
+    #[must_use]
+    pub fn shopping() -> Self {
+        Self("shopping".to_owned())
+    }
+
+    /// Ephemeral/private container (`"ephemeral"`), excluded from disk history and session restore.
+    #[must_use]
+    pub fn ephemeral() -> Self {
+        Self("ephemeral".to_owned())
+    }
+
     /// Creates a named container identifier (e.g., `"work"`, `"banking"`, `"ephemeral-1"`).
     #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
@@ -80,6 +105,56 @@ impl ContainerId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Returns `true` when this container is ephemeral (private/temporary) and must never be
+    /// persisted to disk history, DNS caches, or session snapshots.
+    #[must_use]
+    pub fn is_ephemeral(&self) -> bool {
+        self.0 == "ephemeral" || self.0.starts_with("ephemeral-")
+    }
+}
+
+/// User-facing metadata and isolation policy for a browsing container.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerProfile {
+    pub id: ContainerId,
+    pub name: String,
+    pub color_hex: u32,
+    /// Private/Temp container: excluded from disk history & session restore.
+    pub ephemeral: bool,
+}
+
+impl ContainerProfile {
+    /// Returns the built-in container profiles (`Personal`, `Work`, `Shopping`, `Private / Ephemeral`).
+    #[must_use]
+    pub fn builtins() -> Vec<Self> {
+        vec![
+            Self {
+                id: ContainerId::personal(),
+                name: "Personal".to_owned(),
+                color_hex: 0x0060DF,
+                ephemeral: false,
+            },
+            Self {
+                id: ContainerId::work(),
+                name: "Work".to_owned(),
+                color_hex: 0x0E7490,
+                ephemeral: false,
+            },
+            Self {
+                id: ContainerId::shopping(),
+                name: "Shopping".to_owned(),
+                color_hex: 0xD95F02,
+                ephemeral: false,
+            },
+            Self {
+                id: ContainerId::ephemeral(),
+                name: "Private (Ephemeral)".to_owned(),
+                color_hex: 0x7B3FE4,
+                ephemeral: true,
+            },
+        ]
     }
 }
 
@@ -358,6 +433,75 @@ impl Default for NavigationState {
     }
 }
 
+/// Query parameters for in-page text search (`Cmd+F`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindInPageQuery {
+    pub text: String,
+    pub case_sensitive: bool,
+    pub forward: bool,
+    pub find_next: bool,
+}
+
+/// Match count result for an in-page text search query.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindInPageResult {
+    /// 1-based index of the active match; `0` when there are no matches.
+    pub active_match: usize,
+    pub total_matches: usize,
+}
+
+/// Action dispatched from a page or link context menu.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextMenuActionKind {
+    GoBack,
+    GoForward,
+    Reload,
+    OpenLinkInNewTab { url: String },
+    CopyLink { url: String },
+    SaveLinkAs { url: String },
+    CopySelection { text: String },
+    CopyImageLocation { url: String },
+}
+
+/// Hit-test metadata emitted by the renderer for displaying a native/GPUI context menu.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextMenuPayload {
+    pub x: i32,
+    pub y: i32,
+    pub link_url: Option<String>,
+    pub media_url: Option<String>,
+    pub selection_text: Option<String>,
+    pub editable: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+/// Lifecycle state of a file download managed by the shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadState {
+    Queued,
+    InProgress,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Persistent download record tracked across shell UI and SQLite storage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadItem {
+    pub id: u64,
+    pub tab_id: Option<TabId>,
+    pub url: String,
+    pub filename: String,
+    pub dest_path: String,
+    pub mime_type: String,
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub state: DownloadState,
+    pub error: Option<String>,
+}
+
 /// Normalized RGBA background color reported by an engine so resize catch-up strips match the page.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RgbaColor {
@@ -443,6 +587,21 @@ pub trait EngineBackend: Send {
 
     /// Returns the latest navigation state.
     fn navigation_state(&self) -> &NavigationState;
+
+    /// Sets the page zoom factor (clamped `[0.25, 5.0]` by implementations).
+    fn set_zoom(&mut self, _zoom_factor: f32) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// Searches for text within the active page and highlights matches.
+    fn find_in_page(&mut self, _query: FindInPageQuery) -> Result<FindInPageResult, EngineError> {
+        Ok(FindInPageResult::default())
+    }
+
+    /// Clears active in-page search highlights.
+    fn clear_find_in_page(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
 }
 
 /// Normalizes user-typed address bar input into a valid URL string.
@@ -646,5 +805,68 @@ mod tests {
         let ev_back: PrivacyFilterEvent =
             serde_json::from_str(&ev_json).expect("deserialize PrivacyFilterEvent");
         assert_eq!(ev_back, ev);
+        assert_eq!(ev_back.recommended_cache_ttl_secs(), 60);
+
+        let doc_ev = PrivacyFilterEvent {
+            resource_kind: ResourceKind::Document,
+            decision: PrivacyDecisionKind::Allowed,
+            ..ev
+        };
+        assert_eq!(doc_ev.recommended_cache_ttl_secs(), 0);
+    }
+
+    #[test]
+    fn container_profiles_and_m0_contracts_roundtrip() {
+        assert!(!ContainerId::personal().is_ephemeral());
+        assert!(!ContainerId::work().is_ephemeral());
+        assert!(!ContainerId::shopping().is_ephemeral());
+        assert!(ContainerId::ephemeral().is_ephemeral());
+        assert!(ContainerId::new("ephemeral-42").is_ephemeral());
+
+        let builtins = ContainerProfile::builtins();
+        assert_eq!(builtins.len(), 4);
+        assert_eq!(builtins.iter().filter(|p| p.ephemeral).count(), 1);
+
+        let query = FindInPageQuery {
+            text: "rust".to_owned(),
+            case_sensitive: false,
+            forward: true,
+            find_next: false,
+        };
+        let q_json = serde_json::to_string(&query).expect("serialize FindInPageQuery");
+        let q_back: FindInPageQuery = serde_json::from_str(&q_json).expect("deserialize");
+        assert_eq!(q_back, query);
+
+        let dl = DownloadItem {
+            id: 7,
+            tab_id: Some(TabId::new()),
+            url: "https://example.org/archive.zip".to_owned(),
+            filename: "archive.zip".to_owned(),
+            dest_path: "/tmp/archive.zip".to_owned(),
+            mime_type: "application/zip".to_owned(),
+            received_bytes: 1024,
+            total_bytes: Some(2048),
+            state: DownloadState::InProgress,
+            error: None,
+        };
+        let dl_json = serde_json::to_string(&dl).expect("serialize DownloadItem");
+        let dl_back: DownloadItem = serde_json::from_str(&dl_json).expect("deserialize");
+        assert_eq!(dl_back, dl);
+
+        // Legacy TabRecord JSON without `zoom_factor` defaults to 1.0.
+        let legacy_tab = serde_json::json!({
+            "id": TabId::new(),
+            "group_id": null,
+            "container_id": ContainerId::default_container(),
+            "pinned": false,
+            "muted": false,
+            "lifecycle": "Active",
+            "nav": NavigationState::default(),
+            "media": TabMediaState::default(),
+            "blocked_count": 0,
+            "engine_kind": "Servo"
+        });
+        let tab: TabRecord = serde_json::from_value(legacy_tab).expect("deserialize legacy TabRecord");
+        assert_eq!(tab.zoom_factor, 1.0);
     }
 }

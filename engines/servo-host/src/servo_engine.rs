@@ -4,10 +4,11 @@
 use crate::rendering_context::SurfmanIosurfaceRenderingContext;
 use anyhow::{Context, Result, anyhow};
 use browser_core::{
-    ContainerId, DrmDetectionInfo, DrmHandoffTarget, DrmTrigger, EngineBackend, EngineError,
-    EngineKind, InputEvent, MediaCommand, MediaPlaybackState, MouseButton, NavigationState,
-    RenderedFrameMeta, ResolvedTheme, ResourceKind, RgbaColor, TabId, TabMediaState, ViewportSize,
-    normalize_address_input,
+    ContainerId, ContextMenuActionKind, ContextMenuPayload, DrmDetectionInfo, DrmHandoffTarget,
+    DrmTrigger, EngineBackend, EngineError, EngineKind, FindInPageQuery, FindInPageResult,
+    InputEvent, MediaCommand, MediaPlaybackState, MouseButton, NavigationState,
+    PrivacyDecisionKind, RenderedFrameMeta, ResolvedTheme, ResourceKind, RgbaColor, TabId,
+    TabMediaState, ViewportSize, normalize_address_input,
 };
 use browser_ipc::privacy_channel::{PrivacyBrokerClient, PrivacyResponse};
 use browser_ipc::{EngineControlChannel, EngineToShell, ShellToEngine};
@@ -22,7 +23,7 @@ use serde::Deserialize;
 use servo::user_contents::UserStyleSheet;
 use servo::{
     ConsoleLogLevel, DevicePoint, EmbedderControl, EventLoopWaker, ImeEvent,
-    InputEvent as ServoInputEvent, KeyboardEvent as ServoKeyboardEvent, LoadStatus,
+    InputEvent as ServoInputEvent, JSValue, KeyboardEvent as ServoKeyboardEvent, LoadStatus,
     MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState,
     MouseButton as ServoMouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
     NavigationRequest, Opts, PixelFormat, Preferences, RenderingContext, Servo, ServoBuilder,
@@ -31,8 +32,9 @@ use servo::{
     WheelDelta, WheelEvent, WheelMode,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,6 +48,8 @@ use uuid::Uuid;
 use browser_ipc::mach_surface::MachSurfaceSender;
 
 const PRIVACY_WORKER_COUNT: usize = 4;
+const PRIVACY_CACHE_CAPACITY: usize = 4096;
+const HTTP_DISK_CACHE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
 const COSMETIC_STYLESHEET_URL: &str = "https://cosmetic.internal/rules.css";
 const EME_MARKER_PREFIX: &str = "__RUST_BROWSER_EME__:";
 
@@ -58,6 +62,10 @@ pub struct ServoHostConfig {
     pub privacy_proxy: Option<String>,
     pub sandbox: bool,
     pub headless: bool,
+    pub container_dir: Option<PathBuf>,
+    pub ephemeral: bool,
+    pub proxy_port: Option<u16>,
+    pub sandbox_self_test: bool,
 }
 
 #[derive(Debug)]
@@ -117,10 +125,12 @@ struct TabWebViewState {
     container_id: ContainerId,
     viewport: ViewportSize,
     theme: ResolvedTheme,
+    zoom_factor: f32,
     muted: bool,
     suspended: bool,
     constellation_ready: bool,
     pending_navigation: Option<Url>,
+    pending_popup_parent: Option<TabId>,
     eme_nonce: String,
     top_level_url: Option<String>,
     last_url: String,
@@ -145,6 +155,96 @@ impl TabWebViewState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PrivacyCacheKey {
+    policy_gen: u64,
+    top_level_site: String,
+    scope: String,
+    kind: ResourceKind,
+}
+
+#[derive(Clone, Debug)]
+enum CachedPrivacyVerdict {
+    Allow,
+    Blocked,
+}
+
+struct CachedPrivacyEntry {
+    expires_at: Instant,
+    verdict: CachedPrivacyVerdict,
+}
+
+struct PrivacyDecisionCache {
+    entries: HashMap<PrivacyCacheKey, CachedPrivacyEntry>,
+    insertion_order: VecDeque<PrivacyCacheKey>,
+    capacity: usize,
+}
+
+impl PrivacyDecisionCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity.min(256)),
+            insertion_order: VecDeque::with_capacity(capacity.min(256)),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.insertion_order.clear();
+    }
+
+    fn get(&mut self, key: &PrivacyCacheKey, now: Instant) -> Option<CachedPrivacyVerdict> {
+        if let Some(entry) = self.entries.get(key) {
+            if now < entry.expires_at {
+                return Some(entry.verdict.clone());
+            }
+            self.entries.remove(key);
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        key: PrivacyCacheKey,
+        verdict: CachedPrivacyVerdict,
+        ttl_secs: u32,
+        now: Instant,
+    ) {
+        if ttl_secs == 0 {
+            return;
+        }
+        let expires_at = now + Duration::from_secs(u64::from(ttl_secs));
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = CachedPrivacyEntry {
+                expires_at,
+                verdict,
+            };
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.insertion_order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        self.insertion_order.push_back(key.clone());
+        self.entries
+            .insert(key, CachedPrivacyEntry { expires_at, verdict });
+    }
+}
+
+struct PendingLoadMeta {
+    load: WebResourceLoad,
+    policy_gen: u64,
+    url: String,
+    host: String,
+    top_level_host: Option<String>,
+    resource_kind: ResourceKind,
+}
+
 struct SharedEngineState {
     control_tx: ipc_channel::ipc::IpcSender<EngineToShell>,
     rendering_context: Rc<SurfmanIosurfaceRenderingContext>,
@@ -154,8 +254,12 @@ struct SharedEngineState {
     webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
     active_tab_id: Cell<Option<TabId>>,
     needs_present: Cell<bool>,
-    pending_loads: RefCell<HashMap<u64, WebResourceLoad>>,
+    default_muted: bool,
+    pending_loads: RefCell<HashMap<u64, PendingLoadMeta>>,
     next_load_id: AtomicU64,
+    privacy_policy_gen: Cell<u64>,
+    privacy_cache: RefCell<PrivacyDecisionCache>,
+    last_context_menu_request: RefCell<Option<(TabId, Instant)>>,
 }
 
 impl SharedEngineState {
@@ -246,6 +350,45 @@ impl SharedEngineState {
             return;
         }
 
+        let url_str = load.request.url.to_string();
+        let host = load
+            .request
+            .url
+            .host_str()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let resource_kind = map_destination_to_resource_kind(load.request.destination);
+
+        if host.ends_with("googlevideo.com") || url_str.contains("/youtubei/v1/player") {
+            let referer = load
+                .request
+                .referrer_url
+                .as_ref()
+                .map(|u| u.as_str())
+                .unwrap_or("<none>");
+            let origin = load
+                .request
+                .headers
+                .get(http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("<none>");
+            let ua = load
+                .request
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("<default>");
+            info!(
+                %host,
+                method = %load.request.method,
+                %referer,
+                %origin,
+                %ua,
+                url = %url_str,
+                "YouTube/googlevideo pre-flight request"
+            );
+        }
+
         let Some(job_tx) = &self.privacy_job_tx else {
             // No privacy broker wired -> DoNotIntercept.
             drop(load);
@@ -264,10 +407,40 @@ impl SharedEngineState {
             if let Some(tab) = tabs.get_mut(&mapped_tab) {
                 container_id = tab.container_id.clone();
                 if load.request.is_for_main_frame {
-                    tab.top_level_url = Some(load.request.url.to_string());
+                    tab.top_level_url = Some(url_str.clone());
                 }
                 if let Some(existing_top) = &tab.top_level_url {
                     top_level_url = Some(existing_top.clone());
+                }
+            }
+        }
+
+        let top_level_host = top_level_url
+            .as_deref()
+            .and_then(|u| Url::parse(u).ok())
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        let policy_gen = self.privacy_policy_gen.get();
+
+        if !load.request.is_for_main_frame
+            && let Some(cached) = self.lookup_privacy_cache(
+                policy_gen,
+                &host,
+                top_level_host.as_deref(),
+                &url_str,
+                resource_kind,
+            )
+        {
+            match cached {
+                CachedPrivacyVerdict::Allow => {
+                    drop(load);
+                    return;
+                }
+                CachedPrivacyVerdict::Blocked => {
+                    let req_url = load.request.url.clone().into_url();
+                    let resp =
+                        WebResourceResponse::new(req_url).status_code(StatusCode::FORBIDDEN);
+                    load.intercept(resp).cancel();
+                    return;
                 }
             }
         }
@@ -277,29 +450,147 @@ impl SharedEngineState {
             load_id,
             tab_id,
             container_id,
-            url: load.request.url.to_string(),
+            url: url_str.clone(),
             source_url: load.request.referrer_url.as_ref().map(|u| u.to_string()),
             top_level_url,
-            resource_kind: map_destination_to_resource_kind(load.request.destination),
+            resource_kind,
             is_main_frame: load.request.is_for_main_frame,
         };
 
-        self.pending_loads.borrow_mut().insert(load_id, load);
+        self.pending_loads.borrow_mut().insert(
+            load_id,
+            PendingLoadMeta {
+                load,
+                policy_gen,
+                url: url_str,
+                host,
+                top_level_host,
+                resource_kind,
+            },
+        );
         if let Err(err) = job_tx.send(job) {
             warn!(?err, "privacy worker pool disconnected; allowing load");
             self.pending_loads.borrow_mut().remove(&load_id);
         }
     }
 
+    fn lookup_privacy_cache(
+        &self,
+        policy_gen: u64,
+        host: &str,
+        top_level_host: Option<&str>,
+        url: &str,
+        kind: ResourceKind,
+    ) -> Option<CachedPrivacyVerdict> {
+        let now = Instant::now();
+        let mut cache = self.privacy_cache.borrow_mut();
+        let top_level_site = top_level_host.unwrap_or_default().to_ascii_lowercase();
+
+        if !host.is_empty() {
+            let host_key = PrivacyCacheKey {
+                policy_gen,
+                top_level_site: top_level_site.clone(),
+                scope: format!("host:{host}"),
+                kind,
+            };
+            if let Some(verdict) = cache.get(&host_key, now) {
+                return Some(verdict);
+            }
+        }
+
+        let exact_key = PrivacyCacheKey {
+            policy_gen,
+            top_level_site,
+            scope: format!("url:{url}"),
+            kind,
+        };
+        cache.get(&exact_key, now)
+    }
+
+    fn store_privacy_cache(
+        &self,
+        meta: &PendingLoadMeta,
+        response: &PrivacyResponse,
+    ) {
+        let ttl_secs = response.cache_ttl_secs();
+        if ttl_secs == 0 || meta.policy_gen != self.privacy_policy_gen.get() {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self.privacy_cache.borrow_mut();
+        let top_level_site = meta
+            .top_level_host
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        match response {
+            PrivacyResponse::Blocked { event } => {
+                let host_wide = matches!(
+                    event.decision,
+                    PrivacyDecisionKind::BlockedDns | PrivacyDecisionKind::BlockedCname
+                );
+                let scope = if host_wide && !meta.host.is_empty() {
+                    format!("host:{}", meta.host)
+                } else {
+                    format!("url:{}", meta.url)
+                };
+                cache.insert(
+                    PrivacyCacheKey {
+                        policy_gen: meta.policy_gen,
+                        top_level_site,
+                        scope,
+                        kind: meta.resource_kind,
+                    },
+                    CachedPrivacyVerdict::Blocked,
+                    ttl_secs,
+                    now,
+                );
+            }
+            PrivacyResponse::Allow { .. } => {
+                let is_third_party_static = !meta.host.is_empty()
+                    && meta.top_level_host.as_deref() != Some(meta.host.as_str())
+                    && matches!(
+                        meta.resource_kind,
+                        ResourceKind::Image | ResourceKind::Font | ResourceKind::Stylesheet
+                    );
+                let scope = if is_third_party_static {
+                    format!("host:{}", meta.host)
+                } else {
+                    format!("url:{}", meta.url)
+                };
+                cache.insert(
+                    PrivacyCacheKey {
+                        policy_gen: meta.policy_gen,
+                        top_level_site,
+                        scope,
+                        kind: meta.resource_kind,
+                    },
+                    CachedPrivacyVerdict::Allow,
+                    ttl_secs,
+                    now,
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn resolve_privacy_result(&self, load_id: u64, response: Option<PrivacyResponse>) {
-        let Some(load) = self.pending_loads.borrow_mut().remove(&load_id) else {
+        let Some(meta) = self.pending_loads.borrow_mut().remove(&load_id) else {
             return;
         };
         let Some(response) = response else {
             // Drop -> DoNotIntercept.
-            drop(load);
+            drop(meta.load);
             return;
         };
+
+        self.store_privacy_cache(&meta, &response);
+        let load = meta.load;
+
+        if meta.host.ends_with("googlevideo.com") || meta.url.contains("/youtubei/v1/player") {
+            info!(host = %meta.host, ?response, "YouTube/googlevideo privacy verdict");
+        }
 
         let req_url = load.request.url.clone().into_url();
         match response {
@@ -471,6 +762,22 @@ struct EngineWebViewDelegate {
 impl WebViewDelegate for EngineWebViewDelegate {
     fn notify_url_changed(&self, webview: WebView, url: Url) {
         debug!(wv = ?webview.id(), %url, "notify_url_changed");
+        if let Some(tab_id) = self.shared.tab_id_for_webview(webview.id()) {
+            let popup_parent = self
+                .shared
+                .tabs
+                .borrow_mut()
+                .get_mut(&tab_id)
+                .and_then(|t| t.pending_popup_parent.take());
+            if let Some(parent_tab_id) = popup_parent {
+                self.shared.emit(EngineToShell::OpenNewTabRequested {
+                    parent_tab_id,
+                    child_tab_id: Some(tab_id),
+                    url: url.to_string(),
+                    background: false,
+                });
+            }
+        }
         if self.shared.mark_constellation_ready_and_flush(&webview) {
             return;
         }
@@ -482,8 +789,38 @@ impl WebViewDelegate for EngineWebViewDelegate {
         self.shared.sync_nav_state(&webview);
     }
 
+    fn notify_status_text_changed(&self, webview: WebView, status: Option<String>) {
+        let Some(tab_id) = self.shared.tab_id_for_webview(webview.id()) else {
+            return;
+        };
+        let url = status.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+        self.shared.emit(EngineToShell::LinkHovered { tab_id, url });
+    }
+
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         debug!(wv = ?webview.id(), ?status, "notify_load_status_changed");
+        if matches!(
+            status,
+            LoadStatus::Started | LoadStatus::HeadParsed | LoadStatus::Complete
+        ) && let Some(tab_id) = self.shared.tab_id_for_webview(webview.id())
+        {
+            let tab_muted = self
+                .shared
+                .tabs
+                .borrow()
+                .get(&tab_id)
+                .is_some_and(|t| t.muted);
+            if tab_muted {
+                webview.evaluate_javascript(build_mute_script(true), |_| {});
+            }
+        }
         if matches!(status, LoadStatus::Complete)
             && self.shared.mark_constellation_ready_and_flush(&webview)
         {
@@ -549,6 +886,7 @@ impl WebViewDelegate for EngineWebViewDelegate {
                     tab.media.artist = (!meta.artist.is_empty()).then_some(meta.artist);
                 }
                 MediaSessionEvent::PlaybackStateChange(state) => {
+                    debug!(%tab_id, ?state, "notify_media_session_event playback");
                     tab.media.playback = match state {
                         MediaSessionPlaybackState::None_ => MediaPlaybackState::None,
                         MediaSessionPlaybackState::Playing => {
@@ -577,20 +915,177 @@ impl WebViewDelegate for EngineWebViewDelegate {
 
     fn request_navigation(&self, webview: WebView, navigation_request: NavigationRequest) {
         if let Some(tab_id) = self.shared.tab_id_for_webview(webview.id()) {
+            if let Some(suggested_filename) = detect_download_url(&navigation_request.url) {
+                let download_url = navigation_request.url.to_string();
+                info!(%tab_id, url = %download_url, %suggested_filename, "intercepting non-renderable download navigation");
+                self.shared.emit(EngineToShell::DownloadRequested {
+                    tab_id,
+                    url: download_url,
+                    suggested_filename,
+                });
+                navigation_request.deny();
+                return;
+            }
             self.shared
                 .fetch_and_swap_cosmetic_for_url(tab_id, &navigation_request.url);
         }
         navigation_request.allow();
     }
 
+    fn request_create_new(
+        &self,
+        parent_webview: WebView,
+        request: servo::CreateNewWebViewRequest,
+    ) {
+        let Some(parent_tab_id) = self.shared.tab_id_for_webview(parent_webview.id()) else {
+            return;
+        };
+        let (container_id, viewport, theme) = {
+            let tabs = self.shared.tabs.borrow();
+            let Some(parent) = tabs.get(&parent_tab_id) else {
+                return;
+            };
+            (parent.container_id.clone(), parent.viewport, parent.theme)
+        };
+
+        let aux_webview = request
+            .builder(self.shared.rendering_context.clone())
+            .delegate(parent_webview.delegate())
+            .hidpi_scale_factor(Scale::new(viewport.scale_factor))
+            .build();
+        aux_webview.notify_theme_change(map_theme(theme));
+        aux_webview.hide();
+
+        let default_muted = self.shared.default_muted;
+        if default_muted {
+            aux_webview.evaluate_javascript(build_mute_script(true), |_| {});
+        }
+        let child_tab_id = TabId::new();
+        let eme_nonce = Uuid::new_v4().simple().to_string();
+        let tab_state = TabWebViewState {
+            tab_id: child_tab_id,
+            container_id,
+            viewport,
+            theme,
+            zoom_factor: 1.0,
+            muted: default_muted,
+            suspended: false,
+            constellation_ready: true,
+            pending_navigation: None,
+            pending_popup_parent: Some(parent_tab_id),
+            eme_nonce,
+            top_level_url: None,
+            last_url: "about:blank".to_owned(),
+            last_nav: NavigationState::default(),
+            history_entries: Vec::new(),
+            history_current: 0,
+            media: TabMediaState {
+                muted: default_muted,
+                ..Default::default()
+            },
+            animating: false,
+            ucm: None,
+            webview: Some(aux_webview.clone()),
+            cosmetic_stylesheet: None,
+            cosmetic_scripts: Vec::new(),
+            mute_script: None,
+        };
+
+        self.shared
+            .webview_to_tab
+            .borrow_mut()
+            .insert(aux_webview.id(), child_tab_id);
+        self.shared.tabs.borrow_mut().insert(child_tab_id, tab_state);
+    }
+
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
         self.shared.handle_load_web_resource(Some(webview), load);
     }
 
-    fn show_embedder_control(&self, _webview: WebView, embedder_control: EmbedderControl) {
-        // Automatically confirm simple dialogs in headless/daemon mode if unhandled by chrome.
-        if let EmbedderControl::SimpleDialog(SimpleDialog::Alert(alert)) = embedder_control {
-            alert.confirm();
+    fn show_embedder_control(&self, webview: WebView, embedder_control: EmbedderControl) {
+        match embedder_control {
+            EmbedderControl::SimpleDialog(SimpleDialog::Alert(alert)) => {
+                alert.confirm();
+            }
+            EmbedderControl::SimpleDialog(SimpleDialog::Confirm(confirm)) => {
+                confirm.dismiss();
+            }
+            EmbedderControl::SimpleDialog(SimpleDialog::Prompt(prompt)) => {
+                prompt.dismiss();
+            }
+            EmbedderControl::ContextMenu(menu) => {
+                let info = menu.element_info().clone();
+                let pos = menu.position();
+                menu.dismiss();
+
+                let Some(tab_id) = self.shared.tab_id_for_webview(webview.id()) else {
+                    return;
+                };
+                let recent_explicit = self
+                    .shared
+                    .last_context_menu_request
+                    .borrow()
+                    .is_some_and(|(tid, ts)| {
+                        tid == tab_id && ts.elapsed() < Duration::from_millis(500)
+                    });
+                if recent_explicit {
+                    return;
+                }
+
+                let scale = self
+                    .shared
+                    .tabs
+                    .borrow()
+                    .get(&tab_id)
+                    .map(|t| t.viewport.scale_factor)
+                    .unwrap_or(1.0)
+                    .max(0.5);
+                let x = ((pos.min.x as f32) / scale).round() as i32;
+                let y = ((pos.min.y as f32) / scale).round() as i32;
+                let editable = info
+                    .flags
+                    .contains(servo::ContextMenuElementInformationFlags::EditableText);
+                let has_selection = info
+                    .flags
+                    .contains(servo::ContextMenuElementInformationFlags::Selection);
+                let payload = ContextMenuPayload {
+                    x,
+                    y,
+                    link_url: info.link_url.map(|u| u.to_string()),
+                    media_url: info.image_url.map(|u| u.to_string()),
+                    selection_text: None,
+                    editable,
+                    can_go_back: webview.can_go_back(),
+                    can_go_forward: webview.can_go_forward(),
+                };
+                if has_selection {
+                    let shared = self.shared.clone();
+                    webview.evaluate_javascript(
+                        "window.getSelection ? String(window.getSelection()).trim() : ''",
+                        move |res| {
+                            let mut payload = payload;
+                            if let Ok(JSValue::String(s)) = res
+                                && !s.is_empty()
+                            {
+                                payload.selection_text = Some(s);
+                            }
+                            shared.emit(EngineToShell::ContextMenuRequested { tab_id, payload });
+                        },
+                    );
+                } else {
+                    self.shared
+                        .emit(EngineToShell::ContextMenuRequested { tab_id, payload });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn notify_closed(&self, webview: WebView) {
+        if let Some(tab_id) = self.shared.webview_to_tab.borrow_mut().remove(&webview.id())
+            && let Some(tab) = self.shared.tabs.borrow_mut().get_mut(&tab_id)
+        {
+            tab.webview = None;
         }
     }
 
@@ -685,16 +1180,28 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         .map_err(|err| anyhow!("failed to initialize SurfmanIosurfaceRenderingContext: {err:?}"))?,
     );
 
+    let (_storage_temp_dir, active_container_dir, http_disk_cache_path, http_disk_cache_size) =
+        prepare_container_storage(&config)?;
+
     let opts = Opts {
         multiprocess: false,
         sandbox: config.sandbox,
-        temporary_storage: true,
+        config_dir: Some(active_container_dir.clone()),
+        temporary_storage: false,
         ..Default::default()
     };
 
     let mut preferences = Preferences::default();
+    let effective_proxy_port = config
+        .proxy_port
+        .or_else(|| config.privacy_proxy.as_deref().and_then(parse_proxy_port));
     if let Some(proxy) = &config.privacy_proxy {
         let proxy_uri = normalize_proxy_uri(proxy);
+        preferences.network_http_proxy_uri = proxy_uri.clone();
+        preferences.network_https_proxy_uri = proxy_uri;
+        preferences.network_http_no_proxy = String::new();
+    } else if let Some(port) = config.proxy_port {
+        let proxy_uri = format!("http://127.0.0.1:{port}");
         preferences.network_http_proxy_uri = proxy_uri.clone();
         preferences.network_https_proxy_uri = proxy_uri;
         preferences.network_http_no_proxy = String::new();
@@ -702,15 +1209,44 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         preferences.network_http_proxy_uri = String::new();
         preferences.network_https_proxy_uri = String::new();
     }
+
+    preferences.user_agent = compat_firefox_user_agent().to_owned();
+    preferences.dom_intersection_observer_enabled = true;
+    preferences.dom_adoptedstylesheet_enabled = true;
+    preferences.dom_web_animations_enabled = true;
+    preferences.dom_visual_viewport_enabled = true;
+    preferences.dom_fontface_enabled = true;
+    preferences.dom_indexeddb_enabled = true;
+    preferences.dom_offscreen_canvas_enabled = true;
+    preferences.dom_crypto_subtle_enabled = true;
+    preferences.dom_cookiestore_enabled = true;
+    preferences.layout_css_container_queries_enabled = true;
+    preferences.layout_css_aspect_ratio_enabled = true;
+    preferences.layout_css_backdrop_filter_enabled = true;
+    preferences.layout_css_columns_enabled = true;
+    preferences.layout_css_font_variations_enabled = true;
     preferences.media_glvideo_enabled = true;
     preferences.dom_webgpu_enabled = false;
     preferences.dom_webgl2_enabled = true;
+    preferences.network_use_webpki_roots = true;
+    preferences.network_http_disk_cache = http_disk_cache_path;
+    preferences.network_http_disk_cache_size = http_disk_cache_size;
 
     let servo = ServoBuilder::default()
         .opts(opts)
         .preferences(preferences)
         .event_loop_waker(Box::new(waker))
         .build();
+
+    if config.sandbox {
+        let sandbox_cfg = browser_ipc::sandbox::SandboxConfig {
+            container_dir: Some(active_container_dir),
+            proxy_port: effective_proxy_port,
+            extra_read_paths: Vec::new(),
+        };
+        browser_ipc::sandbox::apply_renderer_sandbox(&sandbox_cfg)
+            .context("failed to apply renderer sandbox")?;
+    }
 
     let privacy_job_tx = if let Some(client) = &privacy_client {
         let (job_tx, job_rx) = unbounded::<PrivacyEvalJob>();
@@ -729,8 +1265,12 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         webview_to_tab: RefCell::new(HashMap::new()),
         active_tab_id: Cell::new(None),
         needs_present: Cell::new(false),
+        default_muted: env_mute_audio_enabled(),
         pending_loads: RefCell::new(HashMap::new()),
         next_load_id: AtomicU64::new(1),
+        privacy_policy_gen: Cell::new(0),
+        privacy_cache: RefCell::new(PrivacyDecisionCache::new(PRIVACY_CACHE_CAPACITY)),
+        last_context_menu_request: RefCell::new(None),
     });
 
     let servo_delegate = Rc::new(EngineServoDelegate {
@@ -895,17 +1435,27 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
                         tab_id: active_id,
                         stats,
                     });
+                    let metrics = rendering_context.frame_pacing_metrics(active_id);
+                    shared.emit(EngineToShell::FramePacingTelemetry {
+                        tab_id: active_id,
+                        metrics,
+                    });
                 }
             }
         }
     }
 
-    // Emit final compositing telemetry and ShutdownAck before dropping Servo/RenderingContext.
+    // Emit final compositing & frame-pacing telemetry and ShutdownAck before dropping Servo/RenderingContext.
     if let Some(active_id) = shared.active_tab_id.get() {
         let stats = rendering_context.compositing_stats(active_id);
         shared.emit(EngineToShell::CompositingTelemetry {
             tab_id: active_id,
             stats,
+        });
+        let metrics = rendering_context.frame_pacing_metrics(active_id);
+        shared.emit(EngineToShell::FramePacingTelemetry {
+            tab_id: active_id,
+            metrics,
         });
     }
     shared.emit(EngineToShell::ShutdownAck);
@@ -917,6 +1467,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     drop(shared);
     drop(servo);
     drop(rendering_context);
+    drop(_storage_temp_dir);
     let _ = ipc_reader.join();
 
     Ok(())
@@ -1116,7 +1667,44 @@ fn handle_control_command(
             css,
             scriptlets,
         } => {
+            let next_gen = shared.privacy_policy_gen.get().saturating_add(1);
+            shared.privacy_policy_gen.set(next_gen);
+            shared.privacy_cache.borrow_mut().clear();
             shared.apply_cosmetic_rules_for_tab(tab_id, css, scriptlets, true);
+        }
+        ShellToEngine::SetZoom {
+            tab_id,
+            zoom_factor,
+        } => {
+            apply_tab_zoom(shared, tab_id, zoom_factor);
+        }
+        ShellToEngine::FindInPage { tab_id, query } => {
+            apply_find_in_page(shared, tab_id, query);
+        }
+        ShellToEngine::ClearFindInPage { tab_id } => {
+            clear_find_in_page(shared, tab_id);
+        }
+        ShellToEngine::RequestContextMenu { tab_id, x, y } => {
+            *shared.last_context_menu_request.borrow_mut() = Some((tab_id, Instant::now()));
+            trigger_context_menu_hittest(shared, tab_id, x, y);
+        }
+        ShellToEngine::ContextMenuAction { tab_id, action } => {
+            apply_context_menu_action(shared, tab_id, action);
+        }
+        ShellToEngine::TriggerDownload {
+            tab_id,
+            url,
+            suggested_filename,
+        } => {
+            let target_tab = tab_id
+                .or_else(|| shared.active_tab_id.get())
+                .unwrap_or_default();
+            let filename = suggested_filename.unwrap_or_else(|| infer_filename_from_url(&url));
+            shared.emit(EngineToShell::DownloadRequested {
+                tab_id: target_tab,
+                url,
+                suggested_filename: filename,
+            });
         }
         ShellToEngine::Shutdown => {
             return false;
@@ -1158,15 +1746,18 @@ fn create_or_replace_tab(
         can_go_forward: false,
     };
 
+    let default_muted = shared.default_muted;
     let tab_state = TabWebViewState {
         tab_id,
         container_id,
         viewport,
         theme,
-        muted: false,
+        zoom_factor: 1.0,
+        muted: default_muted,
         suspended: false,
         constellation_ready: false,
         pending_navigation: None,
+        pending_popup_parent: None,
         eme_nonce,
         top_level_url: (parsed_url.scheme() == "http" || parsed_url.scheme() == "https")
             .then(|| url_str.clone()),
@@ -1174,7 +1765,10 @@ fn create_or_replace_tab(
         last_nav: initial_nav.clone(),
         history_entries: Vec::new(),
         history_current: 0,
-        media: TabMediaState::default(),
+        media: TabMediaState {
+            muted: default_muted,
+            ..Default::default()
+        },
         animating: false,
         ucm: None,
         webview: None,
@@ -1218,17 +1812,25 @@ fn build_webview_for_tab(
     url: Url,
     is_active: bool,
 ) {
-    let (viewport, theme, eme_nonce, muted) = {
+    let (viewport, theme, eme_nonce, muted, zoom_factor) = {
         let tabs = shared.tabs.borrow();
         let Some(tab) = tabs.get(&tab_id) else {
             return;
         };
-        (tab.viewport, tab.theme, tab.eme_nonce.clone(), tab.muted)
+        (
+            tab.viewport,
+            tab.theme,
+            tab.eme_nonce.clone(),
+            tab.muted,
+            tab.zoom_factor,
+        )
     };
 
     let ucm = Rc::new(UserContentManager::new(servo));
     let eme_script = Rc::new(UserScript::from(build_eme_hook_script(&eme_nonce)));
     ucm.add_script(eme_script);
+    let document_all_script = Rc::new(UserScript::from(build_compat_document_all_script()));
+    ucm.add_script(document_all_script);
 
     let mute_script = if muted {
         let script = Rc::new(UserScript::from(build_mute_script(true)));
@@ -1271,6 +1873,9 @@ fn build_webview_for_tab(
         .build();
 
     webview.notify_theme_change(map_theme(theme));
+    if (zoom_factor - 1.0).abs() > f32::EPSILON {
+        webview.set_page_zoom(zoom_factor);
+    }
 
     if is_active {
         webview.resize(PhysicalSize::new(
@@ -1278,9 +1883,11 @@ fn build_webview_for_tab(
             viewport.physical_height(),
         ));
         webview.show();
+        webview.set_focused(true);
         shared.needs_present.set(true);
     } else {
         webview.hide();
+        webview.set_focused(false);
     }
 
     let wv_id = webview.id();
@@ -1326,6 +1933,7 @@ fn close_tab(shared: &Rc<SharedEngineState>, tab_id: TabId) {
                     vp.physical_height(),
                 ));
                 wv.show();
+                wv.set_focused(true);
                 shared.needs_present.set(true);
             }
         } else {
@@ -1349,6 +1957,7 @@ fn set_active_tab(
             .get(&old_id)
             .and_then(|t| t.webview.clone())
     {
+        old_wv.set_focused(false);
         old_wv.hide();
     }
 
@@ -1387,6 +1996,7 @@ fn set_active_tab(
             vp.physical_height(),
         ));
         wv.show();
+        wv.set_focused(true);
         shared.needs_present.set(true);
     }
 }
@@ -1471,6 +2081,17 @@ fn navigate_tab(shared: &Rc<SharedEngineState>, tab_id: TabId, raw_url: &str) {
         }
     };
 
+    if let Some(suggested_filename) = detect_download_url(&parsed) {
+        let download_url = parsed.to_string();
+        info!(%tab_id, url = %download_url, %suggested_filename, "intercepting non-renderable download navigation");
+        shared.emit(EngineToShell::DownloadRequested {
+            tab_id,
+            url: download_url,
+            suggested_filename,
+        });
+        return;
+    }
+
     let (webview, ready) = {
         let mut tabs = shared.tabs.borrow_mut();
         let Some(tab) = tabs.get_mut(&tab_id) else {
@@ -1534,30 +2155,73 @@ fn apply_media_command(shared: &Rc<SharedEngineState>, tab_id: TabId, command: M
             apply_tab_muted(shared, tab_id, muted);
         }
         MediaCommand::Play => {
-            if let Some(wv) = shared
+            let maybe = shared
                 .tabs
                 .borrow()
                 .get(&tab_id)
-                .and_then(|t| t.webview.clone())
-            {
-                wv.notify_media_session_action_event(MediaSessionActionType::Play);
+                .map(|t| (t.webview.clone(), t.media.playback != MediaPlaybackState::None));
+            if let Some((Some(wv), has_session)) = maybe {
+                if has_session {
+                    wv.notify_media_session_action_event(MediaSessionActionType::Play);
+                }
+                let shared_cb = shared.clone();
                 wv.evaluate_javascript(
-                    "document.querySelectorAll('audio,video').forEach(e=>e.play().catch(()=>{}))",
-                    |_| {},
+                    "(() => {\
+                        const els = Array.from(document.querySelectorAll('audio,video'));\
+                        els.forEach((e) => { try { const p = e.play(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (_) {} });\
+                        return els.length > 0;\
+                    })()",
+                    move |res| {
+                        if matches!(res, Ok(JSValue::Boolean(true))) {
+                            let updated = {
+                                let mut tabs = shared_cb.tabs.borrow_mut();
+                                tabs.get_mut(&tab_id).map(|tab| {
+                                    tab.media.playback = MediaPlaybackState::Playing;
+                                    tab.media.has_audio = true;
+                                    tab.media.muted = tab.muted;
+                                    tab.media.clone()
+                                })
+                            };
+                            if let Some(media) = updated {
+                                shared_cb.emit(EngineToShell::MediaStateChanged { tab_id, media });
+                            }
+                        }
+                    },
                 );
             }
         }
         MediaCommand::Pause => {
-            if let Some(wv) = shared
+            let maybe = shared
                 .tabs
                 .borrow()
                 .get(&tab_id)
-                .and_then(|t| t.webview.clone())
-            {
-                wv.notify_media_session_action_event(MediaSessionActionType::Pause);
+                .map(|t| (t.webview.clone(), t.media.playback != MediaPlaybackState::None));
+            if let Some((Some(wv), has_session)) = maybe {
+                if has_session {
+                    wv.notify_media_session_action_event(MediaSessionActionType::Pause);
+                }
+                let shared_cb = shared.clone();
                 wv.evaluate_javascript(
-                    "document.querySelectorAll('audio,video').forEach(e=>e.pause())",
-                    |_| {},
+                    "(() => {\
+                        const els = Array.from(document.querySelectorAll('audio,video'));\
+                        els.forEach((e) => { try { e.pause(); } catch (_) {} });\
+                        return els.length > 0 && els.every((e) => e.paused);\
+                    })()",
+                    move |res| {
+                        if matches!(res, Ok(JSValue::Boolean(true))) {
+                            let updated = {
+                                let mut tabs = shared_cb.tabs.borrow_mut();
+                                tabs.get_mut(&tab_id).map(|tab| {
+                                    tab.media.playback = MediaPlaybackState::Paused;
+                                    tab.media.muted = tab.muted;
+                                    tab.media.clone()
+                                })
+                            };
+                            if let Some(media) = updated {
+                                shared_cb.emit(EngineToShell::MediaStateChanged { tab_id, media });
+                            }
+                        }
+                    },
                 );
             }
         }
@@ -1594,6 +2258,237 @@ fn apply_media_command(shared: &Rc<SharedEngineState>, tab_id: TabId, command: M
     }
 }
 
+fn apply_tab_zoom(shared: &Rc<SharedEngineState>, tab_id: TabId, zoom_factor: f32) {
+    let clamped = if zoom_factor.is_finite() {
+        zoom_factor.clamp(0.25, 5.0)
+    } else {
+        1.0
+    };
+    let webview = {
+        let mut tabs = shared.tabs.borrow_mut();
+        let Some(tab) = tabs.get_mut(&tab_id) else {
+            return;
+        };
+        tab.zoom_factor = clamped;
+        tab.webview.clone()
+    };
+    if let Some(wv) = webview {
+        wv.set_page_zoom(clamped);
+        if shared.active_tab_id.get() == Some(tab_id) {
+            shared.needs_present.set(true);
+        }
+        shared.emit(EngineToShell::ZoomChanged {
+            tab_id,
+            zoom_factor: clamped,
+        });
+    }
+}
+
+fn apply_find_in_page(shared: &Rc<SharedEngineState>, tab_id: TabId, query: FindInPageQuery) {
+    if query.text.is_empty() {
+        clear_find_in_page(shared, tab_id);
+        return;
+    }
+    let Some(wv) = shared
+        .tabs
+        .borrow()
+        .get(&tab_id)
+        .and_then(|t| t.webview.clone())
+    else {
+        shared.emit(EngineToShell::FindResult {
+            tab_id,
+            result: FindInPageResult::default(),
+        });
+        return;
+    };
+
+    let js = find_in_page_js(&query);
+    let shared_cb = shared.clone();
+    wv.evaluate_javascript(js, move |res| {
+        let result = match res {
+            Ok(val) => extract_find_result(&val),
+            Err(err) => {
+                debug!(?err, %tab_id, "FindInPage evaluation failed");
+                FindInPageResult::default()
+            }
+        };
+        if shared_cb.active_tab_id.get() == Some(tab_id) {
+            shared_cb.needs_present.set(true);
+        }
+        shared_cb.emit(EngineToShell::FindResult { tab_id, result });
+    });
+}
+
+fn clear_find_in_page(shared: &Rc<SharedEngineState>, tab_id: TabId) {
+    if let Some(wv) = shared
+        .tabs
+        .borrow()
+        .get(&tab_id)
+        .and_then(|t| t.webview.clone())
+    {
+        let shared_cb = shared.clone();
+        wv.evaluate_javascript(clear_find_in_page_js(), move |_| {
+            if shared_cb.active_tab_id.get() == Some(tab_id) {
+                shared_cb.needs_present.set(true);
+            }
+        });
+    }
+    shared.emit(EngineToShell::FindResult {
+        tab_id,
+        result: FindInPageResult::default(),
+    });
+}
+
+fn trigger_context_menu_hittest(shared: &Rc<SharedEngineState>, tab_id: TabId, x: f32, y: f32) {
+    let maybe_wv = shared
+        .tabs
+        .borrow()
+        .get(&tab_id)
+        .and_then(|t| t.webview.clone());
+    let Some(wv) = maybe_wv else {
+        shared.emit(EngineToShell::ContextMenuRequested {
+            tab_id,
+            payload: ContextMenuPayload {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                ..Default::default()
+            },
+        });
+        return;
+    };
+
+    let can_go_back = wv.can_go_back();
+    let can_go_forward = wv.can_go_forward();
+    let px = x.round() as i32;
+    let py = y.round() as i32;
+    let js = context_menu_hittest_js(x, y);
+    let shared_cb = shared.clone();
+
+    wv.evaluate_javascript(js, move |res| {
+        let payload = match res {
+            Ok(val) => extract_context_menu_payload(&val, px, py, can_go_back, can_go_forward),
+            Err(err) => {
+                debug!(?err, %tab_id, "ContextMenu hit-test JS failed");
+                ContextMenuPayload {
+                    x: px,
+                    y: py,
+                    can_go_back,
+                    can_go_forward,
+                    ..Default::default()
+                }
+            }
+        };
+        shared_cb.emit(EngineToShell::ContextMenuRequested { tab_id, payload });
+    });
+}
+
+fn apply_context_menu_action(
+    shared: &Rc<SharedEngineState>,
+    tab_id: TabId,
+    action: ContextMenuActionKind,
+) {
+    match action {
+        ContextMenuActionKind::GoBack => {
+            let maybe = shared.tabs.borrow().get(&tab_id).map(|t| {
+                let target = t
+                    .history_current
+                    .checked_sub(1)
+                    .and_then(|idx| t.history_entries.get(idx).cloned());
+                (t.webview.clone(), target)
+            });
+            if let Some((Some(webview), target)) = maybe
+                && webview.can_go_back()
+            {
+                if let Some(target_url) = target {
+                    shared.fetch_and_swap_cosmetic_for_url(tab_id, &target_url);
+                }
+                let _ = webview.go_back(1);
+            }
+        }
+        ContextMenuActionKind::GoForward => {
+            let maybe = shared.tabs.borrow().get(&tab_id).map(|t| {
+                let target = t
+                    .history_current
+                    .checked_add(1)
+                    .and_then(|idx| t.history_entries.get(idx).cloned());
+                (t.webview.clone(), target)
+            });
+            if let Some((Some(webview), target)) = maybe
+                && webview.can_go_forward()
+            {
+                if let Some(target_url) = target {
+                    shared.fetch_and_swap_cosmetic_for_url(tab_id, &target_url);
+                }
+                let _ = webview.go_forward(1);
+            }
+        }
+        ContextMenuActionKind::Reload => {
+            let maybe = {
+                let mut tabs = shared.tabs.borrow_mut();
+                tabs.get_mut(&tab_id).map(|t| {
+                    if !t.constellation_ready && t.pending_navigation.is_none() {
+                        t.pending_navigation = Url::parse(&t.last_url).ok();
+                        (None, t.last_url.clone())
+                    } else {
+                        (t.webview.clone(), t.last_url.clone())
+                    }
+                })
+            };
+            if let Some((Some(webview), last_url)) = maybe {
+                if let Ok(parsed) = Url::parse(&last_url) {
+                    shared.fetch_and_swap_cosmetic_for_url(tab_id, &parsed);
+                }
+                webview.reload();
+            }
+        }
+        ContextMenuActionKind::OpenLinkInNewTab { url } => {
+            shared.emit(EngineToShell::OpenNewTabRequested {
+                parent_tab_id: tab_id,
+                child_tab_id: None,
+                url,
+                background: false,
+            });
+        }
+        ContextMenuActionKind::SaveLinkAs { url } => {
+            let suggested_filename = infer_filename_from_url(&url);
+            shared.emit(EngineToShell::DownloadRequested {
+                tab_id,
+                url,
+                suggested_filename,
+            });
+        }
+        ContextMenuActionKind::CopyLink { url }
+        | ContextMenuActionKind::CopyImageLocation { url } => {
+            if let Some(wv) = shared
+                .tabs
+                .borrow()
+                .get(&tab_id)
+                .and_then(|t| t.webview.clone())
+            {
+                let json = serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".to_owned());
+                let js = format!(
+                    "try {{ if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText({json}).catch(()=>{{}}); }} catch (_) {{}}"
+                );
+                wv.evaluate_javascript(js, |_| {});
+            }
+        }
+        ContextMenuActionKind::CopySelection { text } => {
+            if let Some(wv) = shared
+                .tabs
+                .borrow()
+                .get(&tab_id)
+                .and_then(|t| t.webview.clone())
+            {
+                let json = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_owned());
+                let js = format!(
+                    "try {{ if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText({json}).catch(()=>{{}}); }} catch (_) {{}}"
+                );
+                wv.evaluate_javascript(js, |_| {});
+            }
+        }
+    }
+}
+
 fn apply_tab_input(shared: &Rc<SharedEngineState>, tab_id: TabId, event: InputEvent) {
     let (webview, scale_factor) = {
         let tabs = shared.tabs.borrow();
@@ -1606,6 +2501,10 @@ fn apply_tab_input(shared: &Rc<SharedEngineState>, tab_id: TabId, event: InputEv
     let Some(wv) = webview else {
         return;
     };
+
+    if matches!(event, InputEvent::PointerDown { .. }) {
+        wv.set_focused(true);
+    }
 
     match event {
         InputEvent::Pinch {
@@ -1767,6 +2666,311 @@ fn map_destination_to_resource_kind(dest: Destination) -> ResourceKind {
     }
 }
 
+fn compat_firefox_user_agent() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0"
+    } else {
+        "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0"
+    }
+}
+
+fn env_mute_audio_enabled() -> bool {
+    matches!(
+        std::env::var("RUST_BROWSER_MUTE_AUDIO")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+fn prepare_container_storage(
+    config: &ServoHostConfig,
+) -> Result<(Option<tempfile::TempDir>, PathBuf, String, u64)> {
+    if config.ephemeral {
+        if let Some(dir) = &config.container_dir {
+            std::fs::create_dir_all(dir).with_context(|| {
+                format!("create ephemeral container storage dir {}", dir.display())
+            })?;
+            return Ok((None, dir.clone(), String::new(), 0));
+        }
+        let temp_dir = tempfile::tempdir().context("create ephemeral Servo container dir")?;
+        let active_dir = temp_dir.path().to_path_buf();
+        std::fs::create_dir_all(&active_dir).context("ensure ephemeral container dir exists")?;
+        return Ok((Some(temp_dir), active_dir, String::new(), 0));
+    }
+
+    if let Some(dir) = &config.container_dir {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create container storage dir {}", dir.display()))?;
+        let cache_path = dir.join("http_cache.sqlite3").to_string_lossy().into_owned();
+        return Ok((None, dir.clone(), cache_path, HTTP_DISK_CACHE_SIZE_BYTES));
+    }
+
+    let temp_dir = tempfile::tempdir().context("create fallback Servo container dir")?;
+    let active_dir = temp_dir.path().to_path_buf();
+    std::fs::create_dir_all(&active_dir).context("ensure fallback container dir exists")?;
+    let cache_path = active_dir
+        .join("http_cache.sqlite3")
+        .to_string_lossy()
+        .into_owned();
+    Ok((
+        Some(temp_dir),
+        active_dir,
+        cache_path,
+        HTTP_DISK_CACHE_SIZE_BYTES,
+    ))
+}
+
+fn parse_proxy_port(proxy: &str) -> Option<u16> {
+    let normalized = normalize_proxy_uri(proxy);
+    Url::parse(&normalized).ok().and_then(|u| u.port())
+}
+
+fn detect_download_url(url: &Url) -> Option<String> {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return None;
+    }
+
+    const DOWNLOAD_EXTS: &[&str] = &[
+        ".tar.gz",
+        ".tar.xz",
+        ".tar.bz2",
+        ".tar.zst",
+        ".zip",
+        ".dmg",
+        ".pkg",
+        ".tgz",
+        ".tbz2",
+        ".txz",
+        ".xz",
+        ".gz",
+        ".bz2",
+        ".7z",
+        ".rar",
+        ".iso",
+        ".img",
+        ".exe",
+        ".msi",
+        ".deb",
+        ".rpm",
+        ".appimage",
+        ".apk",
+        ".ipa",
+        ".bin",
+        ".whl",
+        ".crate",
+    ];
+
+    let last_segment = url
+        .path_segments()
+        .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+        .unwrap_or("");
+    let lower_seg = last_segment.to_ascii_lowercase();
+
+    let ext_match = DOWNLOAD_EXTS.iter().any(|ext| lower_seg.ends_with(ext));
+    let query_download = url.query_pairs().any(|(k, v)| {
+        let kl = k.to_ascii_lowercase();
+        let vl = v.to_ascii_lowercase();
+        (kl == "download" && (vl == "1" || vl == "true" || vl.is_empty()))
+            || (kl == "response-content-disposition" && vl.contains("attachment"))
+    });
+
+    if ext_match || query_download {
+        Some(infer_filename_from_url(url.as_str()))
+    } else {
+        None
+    }
+}
+
+fn infer_filename_from_url(raw_url: &str) -> String {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()).map(str::to_owned))
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "download".to_owned())
+}
+
+fn find_in_page_js(query: &FindInPageQuery) -> String {
+    let needle_json = serde_json::to_string(&query.text).unwrap_or_else(|_| "\"\"".to_owned());
+    let case_sensitive = if query.case_sensitive { "true" } else { "false" };
+    let forward = if query.forward { "true" } else { "false" };
+    let find_next = if query.find_next { "true" } else { "false" };
+
+    format!(
+        "(() => {{\
+            const rawNeedle = {needle_json};\
+            const caseSensitive = {case_sensitive};\
+            const forward = {forward};\
+            const findNext = {find_next};\
+            if (!rawNeedle || !document.body) {{\
+                window.__rustBrowserFind = null;\
+                return [0, 0];\
+            }}\
+            const needle = caseSensitive ? rawNeedle : rawNeedle.toLowerCase();\
+            const matches = [];\
+            const walker = document.createTreeWalker(\
+                document.body,\
+                NodeFilter.SHOW_TEXT,\
+                {{\
+                    acceptNode(node) {{\
+                        const parent = node.parentElement;\
+                        if (!parent) return NodeFilter.FILTER_REJECT;\
+                        const tag = parent.tagName;\
+                        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') {{\
+                            return NodeFilter.FILTER_REJECT;\
+                        }}\
+                        const st = window.getComputedStyle(parent);\
+                        if (!st || st.display === 'none' || st.visibility === 'hidden') {{\
+                            return NodeFilter.FILTER_REJECT;\
+                        }}\
+                        return node.nodeValue && node.nodeValue.length > 0\
+                            ? NodeFilter.FILTER_ACCEPT\
+                            : NodeFilter.FILTER_SKIP;\
+                    }}\
+                }}\
+            );\
+            let node;\
+            while ((node = walker.nextNode())) {{\
+                const text = node.nodeValue || '';\
+                const hay = caseSensitive ? text : text.toLowerCase();\
+                let from = 0;\
+                while (from <= hay.length - needle.length) {{\
+                    const idx = hay.indexOf(needle, from);\
+                    if (idx === -1) break;\
+                    matches.push({{ node, start: idx, end: idx + needle.length }});\
+                    from = idx + Math.max(1, needle.length);\
+                }}\
+            }}\
+            const total = matches.length;\
+            if (total === 0) {{\
+                window.__rustBrowserFind = {{ key: rawNeedle + '|' + caseSensitive, index: -1 }};\
+                const sel = window.getSelection();\
+                if (sel) sel.removeAllRanges();\
+                return [0, 0];\
+            }}\
+            const key = rawNeedle + '|' + caseSensitive;\
+            const prev = window.__rustBrowserFind;\
+            let activeIdx = forward ? 0 : total - 1;\
+            if (findNext && prev && prev.key === key && prev.index >= 0) {{\
+                activeIdx = forward\
+                    ? (prev.index + 1) % total\
+                    : (prev.index - 1 + total) % total;\
+            }}\
+            window.__rustBrowserFind = {{ key, index: activeIdx }};\
+            const hit = matches[activeIdx];\
+            try {{\
+                const range = document.createRange();\
+                range.setStart(hit.node, hit.start);\
+                range.setEnd(hit.node, hit.end);\
+                const sel = window.getSelection();\
+                if (sel) {{\
+                    sel.removeAllRanges();\
+                    sel.addRange(range);\
+                }}\
+                const el = hit.node.parentElement;\
+                if (el && typeof el.scrollIntoView === 'function') {{\
+                    el.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'instant' }});\
+                }}\
+            }} catch (_) {{}}\
+            return [activeIdx + 1, total];\
+        }})()"
+    )
+}
+
+fn clear_find_in_page_js() -> &'static str {
+    "(() => {\
+        window.__rustBrowserFind = null;\
+        try {\
+            const sel = window.getSelection();\
+            if (sel) sel.removeAllRanges();\
+        } catch (_) {}\
+        return true;\
+    })()"
+}
+
+fn context_menu_hittest_js(x: f32, y: f32) -> String {
+    let sx = if x.is_finite() { x } else { 0.0 };
+    let sy = if y.is_finite() { y } else { 0.0 };
+    format!(
+        "(() => {{\
+            const el = document.elementFromPoint({sx}, {sy});\
+            const link = el && typeof el.closest === 'function' ? el.closest('a[href]') : null;\
+            const mediaEl = el && typeof el.closest === 'function'\
+                ? el.closest('img[src],video[src],audio[src]')\
+                : null;\
+            const mediaUrl = mediaEl ? (mediaEl.currentSrc || mediaEl.src || null) : null;\
+            const sel = window.getSelection ? String(window.getSelection()).trim() : '';\
+            const editable = Boolean(\
+                el && (\
+                    el.isContentEditable ||\
+                    el.tagName === 'TEXTAREA' ||\
+                    (el.tagName === 'INPUT' && !['button','submit','reset','checkbox','radio','file','image'].includes((el.type || '').toLowerCase()))\
+                )\
+            );\
+            return {{\
+                linkUrl: link ? link.href : null,\
+                mediaUrl: mediaUrl || null,\
+                selectionText: sel || null,\
+                editable\
+            }};\
+        }})()"
+    )
+}
+
+fn extract_find_result(val: &JSValue) -> FindInPageResult {
+    if let JSValue::Array(items) = val
+        && items.len() >= 2
+        && let (JSValue::Number(active), JSValue::Number(total)) = (&items[0], &items[1])
+    {
+        return FindInPageResult {
+            active_match: (*active).max(0.0).round() as usize,
+            total_matches: (*total).max(0.0).round() as usize,
+        };
+    }
+    FindInPageResult::default()
+}
+
+fn extract_context_menu_payload(
+    val: &JSValue,
+    x: i32,
+    y: i32,
+    can_go_back: bool,
+    can_go_forward: bool,
+) -> ContextMenuPayload {
+    let mut payload = ContextMenuPayload {
+        x,
+        y,
+        can_go_back,
+        can_go_forward,
+        ..Default::default()
+    };
+    if let JSValue::Object(map) = val {
+        if let Some(JSValue::String(s)) = map.get("linkUrl")
+            && !s.is_empty()
+        {
+            payload.link_url = Some(s.clone());
+        }
+        if let Some(JSValue::String(s)) = map.get("mediaUrl")
+            && !s.is_empty()
+        {
+            payload.media_url = Some(s.clone());
+        }
+        if let Some(JSValue::String(s)) = map.get("selectionText")
+            && !s.is_empty()
+        {
+            payload.selection_text = Some(s.clone());
+        }
+        if let Some(JSValue::Boolean(editable)) = map.get("editable") {
+            payload.editable = *editable;
+        }
+    }
+    payload
+}
+
 fn normalize_proxy_uri(proxy: &str) -> String {
     let trimmed = proxy.trim();
     if trimmed.contains("://") {
@@ -1782,6 +2986,49 @@ fn default_title_for_url(url: &str) -> String {
         .and_then(|u| u.host_str().map(str::to_owned))
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| url.to_owned())
+}
+
+/// Defines `Document.prototype.all` when missing in Servo 0.9.0 so libraries that compare
+/// against `document.all` (e.g. `S !== document.all` in Google Closure / Polymer Resin) do not
+/// confuse `undefined` with `document.all`.
+#[must_use]
+fn build_compat_document_all_script() -> &'static str {
+    "(() => {\
+        try {\
+            if (typeof Document === 'undefined' || 'all' in Document.prototype) return;\
+            const cache = new WeakMap();\
+            Object.defineProperty(Document.prototype, 'all', {\
+                configurable: true,\
+                enumerable: false,\
+                get() {\
+                    let proxy = cache.get(this);\
+                    if (!proxy) {\
+                        const doc = this;\
+                        const target = function(id) {\
+                            return arguments.length ? doc.getElementById(String(id)) : null;\
+                        };\
+                        proxy = new Proxy(target, {\
+                            get(_, prop) {\
+                                const col = doc.getElementsByTagName('*');\
+                                if (prop === 'item') return (i) => col.item(i);\
+                                if (prop === 'namedItem') return (n) => col.namedItem(n);\
+                                const val = Reflect.get(col, prop, col);\
+                                return typeof val === 'function' ? val.bind(col) : val;\
+                            },\
+                            has(_, prop) {\
+                                return prop in doc.getElementsByTagName('*');\
+                            },\
+                            ownKeys() {\
+                                return Reflect.ownKeys(doc.getElementsByTagName('*'));\
+                            },\
+                        });\
+                        cache.set(this, proxy);\
+                    }\
+                    return proxy;\
+                },\
+            });\
+        } catch (_) {}\
+    })();"
 }
 
 /// Builds the nonce-authenticated EME detector `UserScript` registered once per `WebView`.
@@ -1835,14 +3082,92 @@ fn build_mute_script(muted: bool) -> String {
         "(() => {{\
             const muted = {flag};\
             window.__rustBrowserTabMuted = muted;\
-            document.querySelectorAll('audio, video').forEach((el) => {{ el.muted = muted; }});\
-            if (!window.__rustBrowserMuteHooked) {{\
+            const proto = typeof HTMLMediaElement !== 'undefined' ? HTMLMediaElement.prototype : null;\
+            if (proto && !window.__rustBrowserMuteHooked) {{\
                 window.__rustBrowserMuteHooked = true;\
-                const origPlay = HTMLMediaElement.prototype.play;\
-                HTMLMediaElement.prototype.play = function() {{\
-                    if (window.__rustBrowserTabMuted) {{ this.muted = true; }}\
+                const origMutedDesc = Object.getOwnPropertyDescriptor(proto, 'muted');\
+                const origVolDesc = Object.getOwnPropertyDescriptor(proto, 'volume');\
+                const savedVolumes = new WeakMap();\
+                const setRawMuted = (el, val) => {{\
+                    try {{\
+                        if (origMutedDesc && origMutedDesc.set) origMutedDesc.set.call(el, !!val);\
+                        else el.muted = !!val;\
+                    }} catch (_) {{}}\
+                }};\
+                const getRawMuted = (el) => {{\
+                    try {{\
+                        return origMutedDesc && origMutedDesc.get ? !!origMutedDesc.get.call(el) : !!el.muted;\
+                    }} catch (_) {{ return false; }}\
+                }};\
+                const setRawVolume = (el, val) => {{\
+                    try {{\
+                        const clamped = Math.max(0, Math.min(1, Number(val)));\
+                        if (!Number.isFinite(clamped)) return;\
+                        if (origVolDesc && origVolDesc.set) origVolDesc.set.call(el, clamped);\
+                        else el.volume = clamped;\
+                    }} catch (_) {{}}\
+                }};\
+                const getRawVolume = (el) => {{\
+                    try {{\
+                        return origVolDesc && origVolDesc.get ? Number(origVolDesc.get.call(el)) : Number(el.volume);\
+                    }} catch (_) {{ return 1; }}\
+                }};\
+                const applyToEl = (el, forceMute) => {{\
+                    if (!el) return;\
+                    if (forceMute) {{\
+                        if (!savedVolumes.has(el)) {{\
+                            const cur = getRawVolume(el);\
+                            if (Number.isFinite(cur) && cur > 0) savedVolumes.set(el, cur);\
+                        }}\
+                        setRawMuted(el, true);\
+                        setRawVolume(el, 0);\
+                    }} else {{\
+                        setRawMuted(el, false);\
+                        if (savedVolumes.has(el)) {{\
+                            setRawVolume(el, savedVolumes.get(el));\
+                            savedVolumes.delete(el);\
+                        }}\
+                    }}\
+                }};\
+                window.__rustBrowserApplyMuteAll = (forceMute) => {{\
+                    document.querySelectorAll('audio, video').forEach((el) => applyToEl(el, forceMute));\
+                }};\
+                if (origMutedDesc && origMutedDesc.configurable) {{\
+                    Object.defineProperty(proto, 'muted', {{\
+                        configurable: true,\
+                        enumerable: origMutedDesc.enumerable,\
+                        get() {{ return window.__rustBrowserTabMuted ? true : getRawMuted(this); }},\
+                        set(v) {{ setRawMuted(this, window.__rustBrowserTabMuted ? true : !!v); }},\
+                    }});\
+                }}\
+                if (origVolDesc && origVolDesc.configurable) {{\
+                    Object.defineProperty(proto, 'volume', {{\
+                        configurable: true,\
+                        enumerable: origVolDesc.enumerable,\
+                        get() {{ return window.__rustBrowserTabMuted ? 0 : getRawVolume(this); }},\
+                        set(v) {{\
+                            const num = Number(v);\
+                            if (window.__rustBrowserTabMuted) {{\
+                                if (Number.isFinite(num)) savedVolumes.set(this, Math.max(0, Math.min(1, num)));\
+                                setRawVolume(this, 0);\
+                            }} else {{\
+                                setRawVolume(this, num);\
+                            }}\
+                        }},\
+                    }});\
+                }}\
+                const origPlay = proto.play;\
+                proto.play = function() {{\
+                    if (window.__rustBrowserTabMuted) applyToEl(this, true);\
                     return origPlay.apply(this, arguments);\
                 }};\
+                for (const evt of ['play', 'playing', 'loadedmetadata', 'volumechange']) {{\
+                    document.addEventListener(evt, (e) => {{\
+                        if (window.__rustBrowserTabMuted && e && e.target instanceof HTMLMediaElement) {{\
+                            applyToEl(e.target, true);\
+                        }}\
+                    }}, true);\
+                }}\
                 if (typeof AudioContext !== 'undefined' && AudioContext.prototype) {{\
                     const origResume = AudioContext.prototype.resume;\
                     AudioContext.prototype.resume = function() {{\
@@ -1852,6 +3177,11 @@ fn build_mute_script(muted: bool) -> String {
                         return origResume.apply(this, arguments);\
                     }};\
                 }}\
+            }}\
+            if (typeof window.__rustBrowserApplyMuteAll === 'function') {{\
+                window.__rustBrowserApplyMuteAll(muted);\
+            }} else {{\
+                document.querySelectorAll('audio, video').forEach((el) => {{ el.muted = muted; if (muted) el.volume = 0; }});\
             }}\
         }})();"
     )
@@ -2028,16 +3358,26 @@ impl ServoBackend {
                     },
                 );
 
+                let backend_temp_dir = tempfile::tempdir().ok();
                 let opts = Opts {
                     multiprocess: false,
-                    temporary_storage: true,
+                    config_dir: backend_temp_dir.as_ref().map(|d| d.path().to_path_buf()),
+                    temporary_storage: false,
                     ..Default::default()
                 };
 
                 let prefs = Preferences {
+                    user_agent: compat_firefox_user_agent().to_owned(),
                     network_http_proxy_uri: String::new(),
                     network_https_proxy_uri: String::new(),
                     media_glvideo_enabled: true,
+                    dom_intersection_observer_enabled: true,
+                    dom_adoptedstylesheet_enabled: true,
+                    dom_web_animations_enabled: true,
+                    dom_visual_viewport_enabled: true,
+                    dom_fontface_enabled: true,
+                    dom_indexeddb_enabled: true,
+                    network_use_webpki_roots: true,
                     ..Default::default()
                 };
 
@@ -2203,6 +3543,7 @@ impl ServoBackend {
                 drop(webview);
                 drop(servo);
                 drop(rendering_context);
+                drop(backend_temp_dir);
             })
             .map_err(|err| EngineError::Unavailable(err.to_string()))?;
 
@@ -2368,5 +3709,159 @@ mod tests {
             normalize_proxy_uri("http://127.0.0.1:9090"),
             "http://127.0.0.1:9090"
         );
+        assert_eq!(parse_proxy_port("127.0.0.1:8123"), Some(8123));
+    }
+
+    #[test]
+    fn compat_user_agent_excludes_servo_token() {
+        let ua = compat_firefox_user_agent();
+        assert!(!ua.contains("Servo/"));
+        assert!(ua.contains("Firefox/"));
+        if cfg!(target_os = "macos") {
+            assert!(ua.contains("Macintosh"));
+        } else {
+            assert!(ua.contains("Linux"));
+        }
+    }
+
+    #[test]
+    fn download_url_detection_catches_binary_archives_and_download_params() {
+        assert_eq!(
+            detect_download_url(&Url::parse("https://example.org/files/archive.tar.gz").unwrap()),
+            Some("archive.tar.gz".to_owned())
+        );
+        assert_eq!(
+            detect_download_url(&Url::parse("https://example.org/installer.dmg").unwrap()),
+            Some("installer.dmg".to_owned())
+        );
+        assert_eq!(
+            detect_download_url(&Url::parse("https://example.org/report.pdf?download=1").unwrap()),
+            Some("report.pdf".to_owned())
+        );
+        assert_eq!(
+            detect_download_url(&Url::parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn privacy_decision_cache_evicts_at_capacity_and_respects_ttl() {
+        let mut cache = PrivacyDecisionCache::new(2);
+        let now = Instant::now();
+        let k1 = PrivacyCacheKey {
+            policy_gen: 1,
+            top_level_site: "site-a.example".to_owned(),
+            scope: "host:a.example".to_owned(),
+            kind: ResourceKind::Image,
+        };
+        let k2 = PrivacyCacheKey {
+            policy_gen: 1,
+            top_level_site: "site-a.example".to_owned(),
+            scope: "host:b.example".to_owned(),
+            kind: ResourceKind::Image,
+        };
+        let k3 = PrivacyCacheKey {
+            policy_gen: 1,
+            top_level_site: "site-a.example".to_owned(),
+            scope: "host:c.example".to_owned(),
+            kind: ResourceKind::Image,
+        };
+        cache.insert(k1.clone(), CachedPrivacyVerdict::Allow, 60, now);
+        cache.insert(k2.clone(), CachedPrivacyVerdict::Blocked, 60, now);
+        cache.insert(k3.clone(), CachedPrivacyVerdict::Allow, 60, now);
+
+        assert!(cache.get(&k1, now).is_none());
+        assert!(matches!(cache.get(&k2, now), Some(CachedPrivacyVerdict::Blocked)));
+        assert!(matches!(cache.get(&k3, now), Some(CachedPrivacyVerdict::Allow)));
+        assert!(cache.get(&k3, now + Duration::from_secs(61)).is_none());
+    }
+
+    #[test]
+    fn privacy_decision_cache_isolates_top_level_sites() {
+        let mut cache = PrivacyDecisionCache::new(8);
+        let now = Instant::now();
+        let site_a = PrivacyCacheKey {
+            policy_gen: 1,
+            top_level_site: "news.example".to_owned(),
+            scope: "host:cdn.tracker.example".to_owned(),
+            kind: ResourceKind::Image,
+        };
+        let site_b = PrivacyCacheKey {
+            policy_gen: 1,
+            top_level_site: "blog.example".to_owned(),
+            scope: "host:cdn.tracker.example".to_owned(),
+            kind: ResourceKind::Image,
+        };
+        cache.insert(site_a.clone(), CachedPrivacyVerdict::Allow, 60, now);
+
+        assert!(matches!(
+            cache.get(&site_a, now),
+            Some(CachedPrivacyVerdict::Allow)
+        ));
+        assert!(
+            cache.get(&site_b, now).is_none(),
+            "Allow verdict on one top-level site must not leak to another top-level site"
+        );
+    }
+
+    #[test]
+    fn prepare_container_storage_reuses_provided_ephemeral_dir() {
+        let provided = tempfile::tempdir().expect("tempdir");
+        let cfg = ServoHostConfig {
+            control_server: "ctrl".to_owned(),
+            surface_server: None,
+            privacy_server: None,
+            privacy_proxy: None,
+            sandbox: false,
+            headless: true,
+            container_dir: Some(provided.path().to_path_buf()),
+            ephemeral: true,
+            proxy_port: None,
+            sandbox_self_test: false,
+        };
+        let (owned_tmp, active_dir, cache_path, cache_size) =
+            prepare_container_storage(&cfg).expect("prepare_container_storage");
+        assert!(
+            owned_tmp.is_none(),
+            "ephemeral mode with pre-created container_dir must reuse it without creating a second TempDir"
+        );
+        assert_eq!(active_dir, provided.path());
+        assert!(cache_path.is_empty());
+        assert_eq!(cache_size, 0);
+
+        let fallback_cfg = ServoHostConfig {
+            container_dir: None,
+            ..cfg
+        };
+        let (fallback_tmp, fallback_dir, fallback_cache, fallback_size) =
+            prepare_container_storage(&fallback_cfg).expect("prepare_container_storage fallback");
+        assert!(fallback_tmp.is_some());
+        assert!(fallback_dir.exists());
+        assert!(fallback_cache.is_empty());
+        assert_eq!(fallback_size, 0);
+    }
+
+    #[test]
+    fn find_in_page_js_escapes_special_characters_safely() {
+        let query = FindInPageQuery {
+            text: "a\"; alert(1); //".to_owned(),
+            case_sensitive: false,
+            forward: true,
+            find_next: false,
+        };
+        let js = find_in_page_js(&query);
+        assert!(js.contains("\"a\\\"; alert(1); //\""));
+    }
+
+    #[test]
+    fn mute_script_locks_media_properties_and_capture_listeners() {
+        let script = build_mute_script(true);
+        assert!(script.contains("Object.getOwnPropertyDescriptor(proto, 'muted')"));
+        assert!(script.contains("Object.getOwnPropertyDescriptor(proto, 'volume')"));
+        assert!(script.contains("const muted = true;"));
+        assert!(script.contains("window.__rustBrowserTabMuted = muted;"));
+        for evt in ["'play'", "'playing'", "'loadedmetadata'", "'volumechange'"] {
+            assert!(script.contains(evt), "missing capture listener for {evt}");
+        }
     }
 }

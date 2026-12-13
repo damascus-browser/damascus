@@ -1,0 +1,52 @@
+{
+  "steps": [
+    { "action": "set_theme", "mode": "Dark" },
+    { "action": "wait_ms", "ms": 300 },
+    {
+      "action": "navigate",
+      "url": "data:text/html,<title>Rust Browser — Servo Daily Driver</title><style>html,body{font-family:sans-serif;background:%230f172a;color:%23e2e8f0;margin:0;padding:32px}h1{color:%2338bdf8}.box{background:%231e293b;border:1px solid %23334155;border-radius:12px;padding:20px;margin-top:16px}a{color:%237dd3fc}</style><h1>Servo Daily-Driver Workspace</h1><p>Rust Browser with SQLite History, Bookmarks, Frecency, Container Tabs, and Seatbelt SBPL.</p><div class='box'><p>Servo engine zero-copy IOSurface pipeline active.</p><a href='https://servo.org/docs/'>Servo Architecture Docs</a></div>"
+    },
+    { "action": "wait_for_frames", "min_frames": 1, "timeout_ms": 8000 },
+    { "action": "wait_ms", "ms": 400 },
+    { "action": "toggle_bookmark" },
+    { "action": "set_bookmarks_bar", "open": true },
+    { "action": "set_zoom", "zoom_factor": 1.25 },
+    {
+      "action": "open_container_tab",
+      "container": "work",
+      "url": "data:text/html,<title>Work Container — Servo</title><body style='background:%23111827;color:%23f9fafb;font-family:sans-serif;padding:24px'><h1>Work Container Tab</h1></body>"
+    },
+    { "action": "wait_for_frames", "min_frames": 1, "timeout_ms": 8000 },
+    { "action": "wait_ms", "ms": 250 },
+    {
+      "action": "open_container_tab",
+      "container": "shopping",
+      "url": "data:text/html,<title>Shopping Container</title><body style='background:%23111827;color:%23f9fafb;font-family:sans-serif;padding:24px'><h1>Shopping Container Tab</h1></body>"
+    },
+    { "action": "wait_for_frames", "min_frames": 1, "timeout_ms": 8000 },
+    { "action": "wait_ms", "ms": 250 },
+    { "action": "create_group", "title": "Daily", "color": "Teal", "tab_indices": [0, 1] },
+    { "action": "switch_tab", "index": 0 },
+    { "action": "wait_ms", "ms": 250 },
+    { "action": "toggle_find_bar", "open": true },
+    { "action": "find_in_page", "text": "Servo", "case_sensitive": false, "forward": true },
+    { "action": "wait_ms", "ms": 300 },
+    { "action": "simulate_link_hover", "url": "https://servo.org/docs/architecture" },
+    { "action": "open_downloads", "open": true },
+    { "action": "open_omnibox_dropdown", "query": "Servo" },
+    { "action": "wait_ms", "ms": 250 },
+    { "action": "capture_window", "path": "target/scenario_captures/daily_driver_dark_omnibox.png" },
+    { "action": "open_downloads", "open": false },
+    {
+      "action": "show_context_menu",
+      "x": 360,
+      "y": 260,
+      "link_url": "https://servo.org/docs/",
+      "selection_text": "Servo"
+    },
+    { "action": "wait_ms", "ms": 250 },
+    { "action": "capture_window", "path": "target/scenario_captures/daily_driver_dark_context.png" },
+    { "action": "save_session" },
+    { "action": "quit" }
+  ]
+}

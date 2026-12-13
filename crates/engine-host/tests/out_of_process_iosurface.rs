@@ -211,3 +211,140 @@ fn out_of_process_engine_host_streams_zero_copy_frames_and_shuts_down_cleanly() 
         "engine-host exited with non-zero status: {status}"
     );
 }
+
+#[test]
+fn out_of_process_engine_host_sandbox_self_test_and_sandboxed_iosurface_streaming() {
+    let bin = env!("CARGO_BIN_EXE_engine-host");
+
+    // 1. Run `--sandbox-self-test` in an isolated child process and assert all negative & positive checks pass.
+    let self_test_out = Command::new(bin)
+        .arg("--sandbox-self-test")
+        .output()
+        .expect("run engine-host --sandbox-self-test");
+    let stdout = String::from_utf8_lossy(&self_test_out.stdout);
+    let stderr = String::from_utf8_lossy(&self_test_out.stderr);
+    assert!(
+        self_test_out.status.success(),
+        "engine-host --sandbox-self-test failed ({}):\nstdout: {stdout}\nstderr: {stderr}",
+        self_test_out.status
+    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            stdout.contains("enforced=true")
+                && stdout.contains("passwd_blocked=true")
+                && stdout.contains("ssh_blocked=true")
+                && stdout.contains("direct_network_blocked=true"),
+            "unexpected sandbox self-test output: {stdout}"
+        );
+    }
+
+    // 1b. Verify `--sandbox-self-test --proxy-port 55979` compiles `(remote ip "localhost:55979")`
+    // cleanly in macOS Seatbelt while still blocking direct 1.1.1.1:443 network access.
+    let proxy_port_out = Command::new(bin)
+        .args(["--sandbox-self-test", "--proxy-port", "55979"])
+        .output()
+        .expect("run engine-host --sandbox-self-test --proxy-port 55979");
+    let pp_stdout = String::from_utf8_lossy(&proxy_port_out.stdout);
+    let pp_stderr = String::from_utf8_lossy(&proxy_port_out.stderr);
+    assert!(
+        proxy_port_out.status.success(),
+        "engine-host --sandbox-self-test --proxy-port 55979 failed ({}):\nstdout: {pp_stdout}\nstderr: {pp_stderr}",
+        proxy_port_out.status
+    );
+
+    // 2. Spawn `engine-host --sandbox --ephemeral` with Mach surface transport and verify live 32BGRA frames.
+    let control_server = EngineControlServer::bind().expect("bind control server");
+
+    #[cfg(target_os = "macos")]
+    let surface_receiver = MachSurfaceReceiver::bind().expect("bind MachSurfaceReceiver");
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("--control-server")
+        .arg(control_server.server_name())
+        .arg("--sandbox")
+        .arg("--ephemeral");
+
+    #[cfg(target_os = "macos")]
+    cmd.arg("--surface-server")
+        .arg(surface_receiver.service_name());
+
+    let mut child = cmd.spawn().expect("spawn sandboxed engine-host child");
+    let child_pid = child.id();
+    let shell = control_server.accept().expect("accept sandboxed control handshake");
+
+    match shell.rx.recv().expect("receive Ready from sandboxed engine-host") {
+        EngineToShell::Ready { engine, pid } => {
+            assert_eq!(engine, EngineKind::TestRenderer);
+            assert_eq!(pid, child_pid);
+        }
+        other => panic!("expected Ready from sandboxed engine-host, got {other:?}"),
+    }
+
+    let tab_id = TabId::new();
+    shell
+        .tx
+        .send(ShellToEngine::Init {
+            tab_id,
+            container_id: ContainerId::ephemeral(),
+            viewport: ViewportSize::new(240, 160, 2.0),
+            theme: ResolvedTheme::Dark,
+            initial_url: "https://example.org".to_owned(),
+        })
+        .expect("send Init to sandboxed engine-host");
+
+    #[cfg(target_os = "macos")]
+    {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received_frame = false;
+        while Instant::now() < deadline {
+            if let Some(frame) = surface_receiver
+                .recv_timeout(Some(Duration::from_millis(200)))
+                .expect("recv sandboxed Mach surface frame")
+            {
+                assert_eq!(frame.surface.pixel_format(), PIXEL_FORMAT_32BGRA);
+                assert_eq!(frame.meta.tab_id, tab_id);
+                assert_eq!(frame.meta.physical_width, 480);
+                assert_eq!(frame.meta.physical_height, 320);
+                assert_eq!(
+                    frame.meta.compositing_path,
+                    CompositingPath::MacOsIosurfaceZeroCopy
+                );
+                frame
+                    .surface
+                    .with_locked_pixels(|pixels, _| {
+                        assert!(!pixels.is_empty());
+                        assert_eq!(pixels[3], 0xFF);
+                    })
+                    .expect("lock IOSurface pixels from sandboxed child");
+                received_frame = true;
+                break;
+            }
+        }
+        assert!(
+            received_frame,
+            "did not receive live 32BGRA IOSurface frame from sandboxed engine-host"
+        );
+    }
+
+    shell.tx.send(ShellToEngine::Shutdown).expect("send Shutdown");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_ack = false;
+    while Instant::now() < deadline {
+        match shell.rx.try_recv() {
+            Ok(EngineToShell::ShutdownAck) => {
+                got_ack = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(ipc_channel::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    assert!(got_ack, "expected ShutdownAck from sandboxed engine-host");
+
+    let status = child.wait().expect("wait for sandboxed engine-host exit");
+    assert!(
+        status.success(),
+        "sandboxed engine-host exited with non-zero status: {status}"
+    );
+}

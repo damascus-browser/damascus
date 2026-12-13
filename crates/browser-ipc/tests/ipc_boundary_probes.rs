@@ -3,10 +3,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use browser_core::{
-    CompositingPath, ContainerId, PrivacyDecisionKind, PrivacyFilterEvent, ResourceKind,
-    RgbaColor, RenderedFrameMeta, TabId,
+    CompositingPath, ContainerId, ContextMenuActionKind, ContextMenuPayload, FindInPageQuery,
+    FindInPageResult, FramePacingMetrics, PrivacyDecisionKind, PrivacyFilterEvent,
+    RenderedFrameMeta, ResourceKind, RgbaColor, TabId,
 };
-use browser_ipc::{PrivacyBrokerClient, PrivacyControlServer, PrivacyRequest, PrivacyResponse};
+use browser_ipc::sandbox::{
+    SandboxAuditResult, SandboxConfig, apply_renderer_sandbox, run_sandbox_self_test_probes,
+};
+use browser_ipc::{
+    EngineControlChannel, EngineControlServer, EngineToShell, PrivacyBrokerClient,
+    PrivacyControlServer, PrivacyRequest, PrivacyResponse, ShellToEngine,
+};
 
 #[cfg(target_os = "macos")]
 use browser_ipc::mach_surface::{
@@ -320,4 +327,322 @@ fn frame_payload_y_flipped_tab_id_bytes_and_compositing_path_edge_roundtrip() {
             _ => assert_eq!(decoded, CompositingPath::CpuReadbackFallback),
         }
     }
+
+    assert!(!surface.is_in_use(), "fresh unpresented IOSurface should not be in use");
+}
+
+#[test]
+fn new_m0_shell_and_engine_ipc_messages_roundtrip_over_control_channel() {
+    let server = EngineControlServer::bind().expect("bind EngineControlServer");
+    let name = server.server_name().to_owned();
+    let tab_id = TabId::new();
+    let child_id = TabId::new();
+
+    let engine_thread = thread::spawn(move || {
+        let ch = EngineControlChannel::connect(&name).expect("connect EngineControlChannel");
+        let mut received_s2e = Vec::new();
+        for _ in 0..6 {
+            received_s2e.push(ch.rx.recv().expect("recv ShellToEngine"));
+        }
+
+        assert!(matches!(
+            received_s2e[0],
+            ShellToEngine::SetZoom { tab_id: tid, zoom_factor }
+            if tid == tab_id && (zoom_factor - 1.25).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            &received_s2e[1],
+            ShellToEngine::FindInPage { tab_id: tid, query }
+            if *tid == tab_id && query.text == "rust" && !query.case_sensitive && query.forward
+        ));
+        assert!(matches!(
+            received_s2e[2],
+            ShellToEngine::ClearFindInPage { tab_id: tid } if tid == tab_id
+        ));
+        assert!(matches!(
+            received_s2e[3],
+            ShellToEngine::RequestContextMenu { tab_id: tid, .. } if tid == tab_id
+        ));
+        assert!(matches!(
+            &received_s2e[4],
+            ShellToEngine::ContextMenuAction {
+                tab_id: tid,
+                action: ContextMenuActionKind::SaveLinkAs { url }
+            } if *tid == tab_id && url == "https://example.org/file.zip"
+        ));
+        assert!(matches!(
+            &received_s2e[5],
+            ShellToEngine::TriggerDownload {
+                tab_id: Some(tid),
+                url,
+                suggested_filename: Some(name)
+            } if *tid == tab_id && url == "https://example.org/file.zip" && name == "file.zip"
+        ));
+
+        ch.tx
+            .send(EngineToShell::LinkHovered {
+                tab_id,
+                url: Some("https://servo.org/".to_owned()),
+            })
+            .unwrap();
+        ch.tx
+            .send(EngineToShell::FindResult {
+                tab_id,
+                result: FindInPageResult {
+                    active_match: 2,
+                    total_matches: 5,
+                },
+            })
+            .unwrap();
+        ch.tx
+            .send(EngineToShell::ZoomChanged {
+                tab_id,
+                zoom_factor: 1.25,
+            })
+            .unwrap();
+        ch.tx
+            .send(EngineToShell::ContextMenuRequested {
+                tab_id,
+                payload: ContextMenuPayload {
+                    x: 100,
+                    y: 200,
+                    link_url: Some("https://example.org/".to_owned()),
+                    media_url: None,
+                    selection_text: Some("hello".to_owned()),
+                    editable: false,
+                    can_go_back: true,
+                    can_go_forward: false,
+                },
+            })
+            .unwrap();
+        ch.tx
+            .send(EngineToShell::OpenNewTabRequested {
+                parent_tab_id: tab_id,
+                child_tab_id: Some(child_id),
+                url: "https://example.org/new".to_owned(),
+                background: true,
+            })
+            .unwrap();
+        ch.tx
+            .send(EngineToShell::DownloadRequested {
+                tab_id,
+                url: "https://example.org/archive.tar.gz".to_owned(),
+                suggested_filename: "archive.tar.gz".to_owned(),
+            })
+            .unwrap();
+        ch.tx
+            .send(EngineToShell::FramePacingTelemetry {
+                tab_id,
+                metrics: FramePacingMetrics {
+                    dropped_busy_frames: 1,
+                    triple_buffer_rotations: 120,
+                    avg_frame_interval_us: 8_333,
+                    p95_frame_interval_us: 9_100,
+                },
+            })
+            .unwrap();
+    });
+
+    let shell = server.accept().expect("accept EngineControlServer");
+    shell
+        .tx
+        .send(ShellToEngine::SetZoom {
+            tab_id,
+            zoom_factor: 1.25,
+        })
+        .unwrap();
+    shell
+        .tx
+        .send(ShellToEngine::FindInPage {
+            tab_id,
+            query: FindInPageQuery {
+                text: "rust".to_owned(),
+                case_sensitive: false,
+                forward: true,
+                find_next: false,
+            },
+        })
+        .unwrap();
+    shell
+        .tx
+        .send(ShellToEngine::ClearFindInPage { tab_id })
+        .unwrap();
+    shell
+        .tx
+        .send(ShellToEngine::RequestContextMenu {
+            tab_id,
+            x: 10.0,
+            y: 20.0,
+        })
+        .unwrap();
+    shell
+        .tx
+        .send(ShellToEngine::ContextMenuAction {
+            tab_id,
+            action: ContextMenuActionKind::SaveLinkAs {
+                url: "https://example.org/file.zip".to_owned(),
+            },
+        })
+        .unwrap();
+    shell
+        .tx
+        .send(ShellToEngine::TriggerDownload {
+            tab_id: Some(tab_id),
+            url: "https://example.org/file.zip".to_owned(),
+            suggested_filename: Some("file.zip".to_owned()),
+        })
+        .unwrap();
+
+    let mut events = Vec::new();
+    for _ in 0..7 {
+        events.push(shell.rx.recv().expect("recv EngineToShell"));
+    }
+
+    assert!(matches!(
+        &events[0],
+        EngineToShell::LinkHovered { tab_id: tid, url: Some(u) }
+        if *tid == tab_id && u == "https://servo.org/"
+    ));
+    assert!(matches!(
+        &events[1],
+        EngineToShell::FindResult {
+            tab_id: tid,
+            result: FindInPageResult { active_match: 2, total_matches: 5 }
+        } if *tid == tab_id
+    ));
+    assert!(matches!(
+        &events[2],
+        EngineToShell::ZoomChanged { tab_id: tid, zoom_factor }
+        if *tid == tab_id && (*zoom_factor - 1.25).abs() < f32::EPSILON
+    ));
+    assert!(matches!(
+        &events[3],
+        EngineToShell::ContextMenuRequested { tab_id: tid, payload }
+        if *tid == tab_id && payload.can_go_back && payload.x == 100 && payload.y == 200
+    ));
+    assert!(matches!(
+        &events[4],
+        EngineToShell::OpenNewTabRequested {
+            parent_tab_id,
+            child_tab_id: Some(cid),
+            url,
+            background: true
+        } if *parent_tab_id == tab_id && *cid == child_id && url == "https://example.org/new"
+    ));
+    assert!(matches!(
+        &events[5],
+        EngineToShell::DownloadRequested { tab_id: tid, suggested_filename, .. }
+        if *tid == tab_id && suggested_filename == "archive.tar.gz"
+    ));
+    assert!(matches!(
+        &events[6],
+        EngineToShell::FramePacingTelemetry { tab_id: tid, metrics }
+        if *tid == tab_id && metrics.triple_buffer_rotations == 120
+    ));
+
+    engine_thread.join().expect("engine thread joined");
+}
+
+#[test]
+fn privacy_response_cache_ttl_and_sandbox_contract() {
+    if std::env::var_os("RUST_BROWSER_IPC_SANDBOX_CHILD").is_some() {
+        let cfg = SandboxConfig::default();
+        apply_renderer_sandbox(&cfg).expect("apply_renderer_sandbox in isolated child");
+        let audit = run_sandbox_self_test_probes();
+        if cfg!(target_os = "macos") {
+            assert!(
+                audit.enforced && audit.passwd_blocked && audit.ssh_blocked && audit.direct_network_blocked,
+                "expected macOS Seatbelt enforcement in child process: {audit:?}"
+            );
+        } else {
+            assert!(!audit.enforced);
+        }
+        return;
+    }
+
+    let base_event = PrivacyFilterEvent {
+        timestamp_ms: 1,
+        url: "https://cdn.example/app.js".to_owned(),
+        source_host: "example.org".to_owned(),
+        resource_kind: ResourceKind::Script,
+        decision: PrivacyDecisionKind::Allowed,
+        rule: None,
+        source_list: None,
+        latency_us: 10,
+    };
+    assert_eq!(
+        PrivacyResponse::Allow {
+            event: base_event.clone()
+        }
+        .cache_ttl_secs(),
+        60
+    );
+    assert_eq!(
+        PrivacyResponse::Blocked {
+            event: PrivacyFilterEvent {
+                decision: PrivacyDecisionKind::BlockedAdblock,
+                ..base_event.clone()
+            }
+        }
+        .cache_ttl_secs(),
+        60
+    );
+    assert_eq!(
+        PrivacyResponse::RedirectSanitized {
+            sanitized_url: "https://example.org/".to_owned(),
+            event: PrivacyFilterEvent {
+                decision: PrivacyDecisionKind::SanitizedUrl,
+                resource_kind: ResourceKind::Document,
+                ..base_event
+            }
+        }
+        .cache_ttl_secs(),
+        0
+    );
+    assert_eq!(
+        PrivacyResponse::CosmeticRules {
+            css: String::new(),
+            scriptlets: vec![],
+            generichide: false,
+        }
+        .cache_ttl_secs(),
+        0
+    );
+
+    // Verify sandbox config & audit contracts in-process without tainting the shared test runner.
+    let cfg = SandboxConfig {
+        container_dir: Some(std::path::PathBuf::from("/tmp/container")),
+        proxy_port: Some(8080),
+        extra_read_paths: vec![std::path::PathBuf::from("/nix/store")],
+    };
+    assert_eq!(cfg.proxy_port, Some(8080));
+    assert_eq!(
+        cfg.container_dir.as_deref(),
+        Some(std::path::Path::new("/tmp/container"))
+    );
+    assert_eq!(cfg.extra_read_paths.len(), 1);
+    assert_eq!(cfg.clone(), cfg);
+
+    let audit = SandboxAuditResult::default();
+    assert!(!audit.enforced);
+    assert_eq!(audit.clone(), audit);
+
+    let _sandbox_fn: fn(&SandboxConfig) -> anyhow::Result<()> = apply_renderer_sandbox;
+
+    // Verify irreversible `apply_renderer_sandbox` + negative probes in an isolated child process
+    // so sibling IPC/Mach tests in this test binary are never sandboxed.
+    let exe = std::env::current_exe().expect("current_exe");
+    let output = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("privacy_response_cache_ttl_and_sandbox_contract")
+        .env("RUST_BROWSER_IPC_SANDBOX_CHILD", "1")
+        .output()
+        .expect("spawn isolated sandbox child test");
+    assert!(
+        output.status.success(),
+        "isolated sandbox child failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

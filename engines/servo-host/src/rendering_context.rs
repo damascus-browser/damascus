@@ -1,7 +1,7 @@
 //! Zero-copy Surfman + macOS `IOSurface` [`RenderingContext`] implementation for `servo-host`.
 //!
 //! Safety & resource-lifecycle invariants:
-//! - Maintains a double-buffered pair of `surfman::SurfaceType::Generic` (`32BGRA` `IOSurface` on
+//! - Maintains a triple-buffered ring of `surfman::SurfaceType::Generic` (`32BGRA` `IOSurface` on
 //!   macOS, `SurfaceAccess::GPUOnly`) bound to a CGL GL 3.2 Core context (`ALPHA | DEPTH | STENCIL`).
 //! - Every `surfman::Surface` is explicitly destroyed via `device.destroy_surface(&mut context, &mut surface)`
 //!   in `resize()` before allocating replacements AND in `Drop` before `device.destroy_context(...)`,
@@ -9,10 +9,11 @@
 //! - `present()` never performs CPU pixel readback (`glReadPixels`): it unbinds/flushes the rendered
 //!   surface, extracts `device.native_surface(&surface).0`, wraps it zero-copy via
 //!   `SharedIosurface::from_cf_retained`, sends it atomically over Mach IPC (`MachSurfaceSender`),
-//!   and swaps the front/back surfaces.
+//!   checks `IOSurfaceIsInUse()` across the 3 buffer slots, and binds the next non-in-use surface.
 
 use browser_core::{
-    CompositingPath, CompositingStats, RenderedFrameMeta, RgbaColor, TabId, ViewportSize,
+    CompositingPath, CompositingStats, FramePacingMetrics, RenderedFrameMeta, RgbaColor, TabId,
+    ViewportSize,
 };
 use dpi::PhysicalSize;
 use euclid::{Size2D, default::Size2D as UntypedSize2D};
@@ -20,7 +21,7 @@ use gleam::gl::{self, Gl};
 use glow::NativeFramebuffer;
 use servo::{RenderingContext, RgbaImage};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -33,6 +34,23 @@ use webrender_api::units::DeviceIntRect;
 
 #[cfg(target_os = "macos")]
 use browser_ipc::mach_surface::{MachSurfaceSender, SharedIosurface};
+
+const SWAPCHAIN_SLOTS: usize = 3;
+const FRAME_INTERVAL_WINDOW: usize = 120;
+const MAX_SURFACE_DIMENSION: u32 = 16_384;
+const MAX_SURFACE_PIXELS: u64 = 8_192 * 8_192; // 67_108_864 px (256 MiB per 32BGRA surface)
+
+fn validate_surface_size(size: PhysicalSize<u32>) -> Option<PhysicalSize<u32>> {
+    let clamped = PhysicalSize::new(
+        size.width.clamp(1, MAX_SURFACE_DIMENSION),
+        size.height.clamp(1, MAX_SURFACE_DIMENSION),
+    );
+    let pixels = u64::from(clamped.width).checked_mul(u64::from(clamped.height))?;
+    if pixels > MAX_SURFACE_PIXELS {
+        return None;
+    }
+    Some(clamped)
+}
 
 #[derive(Copy, Clone, Debug, Default)]
 struct TabTelemetryAccum {
@@ -58,15 +76,49 @@ impl TabTelemetryAccum {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct TabPacingAccum {
+    metrics: FramePacingMetrics,
+    last_present_at: Option<Instant>,
+    frame_intervals_us: VecDeque<u64>,
+}
+
+impl TabPacingAccum {
+    fn record_frame(&mut self, now: Instant, rotated: bool, dropped_busy: bool) {
+        if let Some(prev) = self.last_present_at.replace(now) {
+            let interval_us = now.duration_since(prev).as_micros() as u64;
+            if self.frame_intervals_us.len() >= FRAME_INTERVAL_WINDOW {
+                self.frame_intervals_us.pop_front();
+            }
+            self.frame_intervals_us.push_back(interval_us);
+            let sum: u64 = self.frame_intervals_us.iter().sum();
+            let count = self.frame_intervals_us.len() as u64;
+            self.metrics.avg_frame_interval_us = sum / count.max(1);
+            let mut sorted: Vec<u64> = self.frame_intervals_us.iter().copied().collect();
+            sorted.sort_unstable();
+            let p95_idx = ((sorted.len() * 95) / 100).min(sorted.len().saturating_sub(1));
+            self.metrics.p95_frame_interval_us = sorted[p95_idx];
+        }
+        if rotated {
+            self.metrics.triple_buffer_rotations =
+                self.metrics.triple_buffer_rotations.saturating_add(1);
+        }
+        if dropped_busy {
+            self.metrics.dropped_busy_frames = self.metrics.dropped_busy_frames.saturating_add(1);
+        }
+    }
+}
+
 pub type HeadlessFrameCallback = Box<dyn Fn(RenderedFrameMeta)>;
 
-/// Offscreen double-buffered `surfman` [`RenderingContext`] shared across tabs in `servo-host`.
+/// Offscreen triple-buffered `surfman` [`RenderingContext`] shared across tabs in `servo-host`.
 pub struct SurfmanIosurfaceRenderingContext {
     gleam_gl: Rc<dyn Gl>,
     glow_gl: Arc<glow::Context>,
     device: RefCell<Device>,
     context: RefCell<Context>,
-    back_surface: RefCell<Option<Surface>>,
+    slot_surfaces: RefCell<[Option<Surface>; SWAPCHAIN_SLOTS]>,
+    bound_slot: Cell<usize>,
     size: Cell<PhysicalSize<u32>>,
     headless: bool,
     active_tab_id: Cell<TabId>,
@@ -74,23 +126,25 @@ pub struct SurfmanIosurfaceRenderingContext {
     active_background: Cell<RgbaColor>,
     frame_id: Cell<u64>,
     telemetry: RefCell<HashMap<TabId, TabTelemetryAccum>>,
+    pacing: RefCell<HashMap<TabId, TabPacingAccum>>,
     #[cfg(target_os = "macos")]
     surface_sender: Option<MachSurfaceSender>,
     on_headless_frame: Option<HeadlessFrameCallback>,
 }
 
 impl SurfmanIosurfaceRenderingContext {
-    /// Creates a new double-buffered `surfman` GL context and `IOSurface` pair.
+    /// Creates a new triple-buffered `surfman` GL context and `IOSurface` swapchain.
     pub fn new(
         viewport: ViewportSize,
         headless: bool,
         #[cfg(target_os = "macos")] surface_sender: Option<MachSurfaceSender>,
         on_headless_frame: Option<HeadlessFrameCallback>,
     ) -> Result<Self, Error> {
-        let physical = PhysicalSize::new(
-            viewport.physical_width().max(1),
-            viewport.physical_height().max(1),
-        );
+        let physical = validate_surface_size(PhysicalSize::new(
+            viewport.physical_width(),
+            viewport.physical_height(),
+        ))
+        .unwrap_or_else(|| PhysicalSize::new(1280, 800));
 
         let connection = Connection::new()?;
         let adapter = if headless {
@@ -148,7 +202,7 @@ impl SurfmanIosurfaceRenderingContext {
             }
         };
 
-        let s1 = match device.create_surface(
+        let mut s1 = match device.create_surface(
             &context,
             SurfaceAccess::GPUOnly,
             SurfaceType::Generic { size: surf_size },
@@ -161,10 +215,24 @@ impl SurfmanIosurfaceRenderingContext {
             }
         };
 
+        let mut s2 = match device.create_surface(
+            &context,
+            SurfaceAccess::GPUOnly,
+            SurfaceType::Generic { size: surf_size },
+        ) {
+            Ok(surface) => surface,
+            Err(err) => {
+                let _ = device.destroy_surface(&mut context, &mut s0);
+                let _ = device.destroy_surface(&mut context, &mut s1);
+                let _ = device.destroy_context(&mut context);
+                return Err(err);
+            }
+        };
+
         if let Err((err, mut leftover)) = device.bind_surface_to_context(&mut context, s0) {
             let _ = device.destroy_surface(&mut context, &mut leftover);
-            let mut s1 = s1;
             let _ = device.destroy_surface(&mut context, &mut s1);
+            let _ = device.destroy_surface(&mut context, &mut s2);
             let _ = device.destroy_context(&mut context);
             return Err(err);
         }
@@ -183,13 +251,16 @@ impl SurfmanIosurfaceRenderingContext {
                 ..TabTelemetryAccum::default()
             },
         );
+        let mut pacing = HashMap::new();
+        pacing.insert(initial_tab, TabPacingAccum::default());
 
         Ok(Self {
             gleam_gl,
             glow_gl,
             device: RefCell::new(device),
             context: RefCell::new(context),
-            back_surface: RefCell::new(Some(s1)),
+            slot_surfaces: RefCell::new([None, Some(s1), Some(s2)]),
+            bound_slot: Cell::new(0),
             size: Cell::new(physical),
             headless,
             active_tab_id: Cell::new(initial_tab),
@@ -197,6 +268,7 @@ impl SurfmanIosurfaceRenderingContext {
             active_background: Cell::new(RgbaColor::DARK_BG),
             frame_id: Cell::new(0),
             telemetry: RefCell::new(telemetry),
+            pacing: RefCell::new(pacing),
             #[cfg(target_os = "macos")]
             surface_sender,
             on_headless_frame,
@@ -264,6 +336,15 @@ impl SurfmanIosurfaceRenderingContext {
             .to_stats()
     }
 
+    /// Returns cumulative triple-buffer and frame pacing telemetry for `tab_id`.
+    #[must_use]
+    pub fn frame_pacing_metrics(&self, tab_id: TabId) -> FramePacingMetrics {
+        self.pacing
+            .borrow()
+            .get(&tab_id)
+            .map_or_else(FramePacingMetrics::default, |p| p.metrics)
+    }
+
     /// Returns the most recent [`RenderedFrameMeta`] snapshot for the active tab without presenting.
     #[must_use]
     pub fn latest_frame_meta(&self) -> RenderedFrameMeta {
@@ -301,8 +382,10 @@ impl Drop for SurfmanIosurfaceRenderingContext {
         if let Ok(Some(mut bound)) = device.unbind_surface_from_context(&mut context) {
             let _ = device.destroy_surface(&mut context, &mut bound);
         }
-        if let Some(mut back) = self.back_surface.borrow_mut().take() {
-            let _ = device.destroy_surface(&mut context, &mut back);
+        for slot in self.slot_surfaces.borrow_mut().iter_mut() {
+            if let Some(mut surface) = slot.take() {
+                let _ = device.destroy_surface(&mut context, &mut surface);
+            }
         }
         let _ = device.destroy_context(&mut context);
     }
@@ -360,7 +443,14 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
     }
 
     fn resize(&self, size: PhysicalSize<u32>) {
-        let new_size = PhysicalSize::new(size.width.max(1), size.height.max(1));
+        let Some(new_size) = validate_surface_size(size) else {
+            warn!(
+                width = size.width,
+                height = size.height,
+                "ignoring extreme resize exceeding surface bounds; preserving existing swapchain"
+            );
+            return;
+        };
         if self.size.get() == new_size {
             return;
         }
@@ -372,18 +462,8 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
             return;
         }
 
-        if let Ok(Some(mut bound)) = device.unbind_surface_from_context(&mut context)
-            && let Err(err) = device.destroy_surface(&mut context, &mut bound)
-        {
-            warn!(?err, "failed to destroy bound surface during resize");
-        }
-
-        if let Some(mut back) = self.back_surface.borrow_mut().take()
-            && let Err(err) = device.destroy_surface(&mut context, &mut back)
-        {
-            warn!(?err, "failed to destroy back surface during resize");
-        }
-
+        // Allocate all 3 replacement surfaces BEFORE destroying the active swapchain so any
+        // allocation failure leaves the existing bound surface & spare slots intact.
         let surf_size = Size2D::new(new_size.width as i32, new_size.height as i32);
         let mut s0 = match device.create_surface(
             &context,
@@ -397,7 +477,7 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
             }
         };
 
-        let s1 = match device.create_surface(
+        let mut s1 = match device.create_surface(
             &context,
             SurfaceAccess::GPUOnly,
             SurfaceType::Generic { size: surf_size },
@@ -405,20 +485,66 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
             Ok(surface) => surface,
             Err(err) => {
                 let _ = device.destroy_surface(&mut context, &mut s0);
-                error!(?err, "failed to allocate back surface during resize");
+                error!(?err, "failed to allocate second surface during resize");
+                return;
+            }
+        };
+
+        let mut s2 = match device.create_surface(
+            &context,
+            SurfaceAccess::GPUOnly,
+            SurfaceType::Generic { size: surf_size },
+        ) {
+            Ok(surface) => surface,
+            Err(err) => {
+                let _ = device.destroy_surface(&mut context, &mut s0);
+                let _ = device.destroy_surface(&mut context, &mut s1);
+                error!(?err, "failed to allocate third surface during resize");
+                return;
+            }
+        };
+
+        let old_bound = match device.unbind_surface_from_context(&mut context) {
+            Ok(bound) => bound,
+            Err(err) => {
+                let _ = device.destroy_surface(&mut context, &mut s0);
+                let _ = device.destroy_surface(&mut context, &mut s1);
+                let _ = device.destroy_surface(&mut context, &mut s2);
+                error!(?err, "failed to unbind surface during resize");
                 return;
             }
         };
 
         if let Err((err, mut leftover)) = device.bind_surface_to_context(&mut context, s0) {
             let _ = device.destroy_surface(&mut context, &mut leftover);
-            let mut s1 = s1;
             let _ = device.destroy_surface(&mut context, &mut s1);
+            let _ = device.destroy_surface(&mut context, &mut s2);
+            if let Some(prev) = old_bound
+                && let Err((rebind_err, mut prev_leftover)) =
+                    device.bind_surface_to_context(&mut context, prev)
+            {
+                error!(?rebind_err, "failed to restore previous bound surface");
+                let _ = device.destroy_surface(&mut context, &mut prev_leftover);
+            }
             error!(?err, "failed to bind resized surface to context");
             return;
         }
 
-        *self.back_surface.borrow_mut() = Some(s1);
+        if let Some(mut bound) = old_bound
+            && let Err(err) = device.destroy_surface(&mut context, &mut bound)
+        {
+            warn!(?err, "failed to destroy previous bound surface during resize");
+        }
+        for slot in self.slot_surfaces.borrow_mut().iter_mut() {
+            if let Some(mut surf) = slot.take()
+                && let Err(err) = device.destroy_surface(&mut context, &mut surf)
+            {
+                warn!(?err, "failed to destroy previous spare surface during resize");
+            }
+        }
+
+        *self.slot_surfaces.borrow_mut() = [None, Some(s1), Some(s2)];
+        self.bound_slot.set(0);
         self.size.set(new_size);
     }
 
@@ -486,23 +612,55 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
             });
         }
 
-        let next_back = self.back_surface.borrow_mut().replace(front_surface);
-        let to_bind = match next_back {
-            Some(surface) => surface,
-            None => {
-                let surf_size = Size2D::new(size.width as i32, size.height as i32);
-                match device.create_surface(
-                    &context,
-                    SurfaceAccess::GPUOnly,
-                    SurfaceType::Generic { size: surf_size },
-                ) {
-                    Ok(surface) => surface,
-                    Err(err) => {
-                        error!(?err, "failed to allocate back surface during present()");
-                        return;
+        let old_slot = self.bound_slot.get() % SWAPCHAIN_SLOTS;
+        let (chosen_idx, to_bind, rotated, dropped_busy) = {
+            let mut slots = self.slot_surfaces.borrow_mut();
+            slots[old_slot] = Some(front_surface);
+
+            let surf_size = Size2D::new(size.width as i32, size.height as i32);
+            for slot in slots.iter_mut() {
+                if slot.is_none() {
+                    match device.create_surface(
+                        &context,
+                        SurfaceAccess::GPUOnly,
+                        SurfaceType::Generic { size: surf_size },
+                    ) {
+                        Ok(surface) => *slot = Some(surface),
+                        Err(err) => {
+                            error!(?err, "failed to allocate missing swapchain surface");
+                            return;
+                        }
                     }
                 }
             }
+
+            let in_use = [
+                slots[0]
+                    .as_ref()
+                    .is_some_and(|s| is_surfman_surface_in_use(&device, s)),
+                slots[1]
+                    .as_ref()
+                    .is_some_and(|s| is_surfman_surface_in_use(&device, s)),
+                slots[2]
+                    .as_ref()
+                    .is_some_and(|s| is_surfman_surface_in_use(&device, s)),
+            ];
+
+            let (chosen_idx, rotated, dropped_busy) =
+                if let Some(idx) = select_next_slot(old_slot, in_use) {
+                    (idx, idx != old_slot, false)
+                } else {
+                    // All 3 IOSurfaces are still marked in-use by WindowServer/CALayer:
+                    // record `dropped_busy_frames` and bind the oldest slot so the GL context
+                    // always keeps a valid FBO without losing context state.
+                    ((old_slot + 1) % SWAPCHAIN_SLOTS, false, true)
+                };
+
+            let Some(surface) = slots[chosen_idx].take() else {
+                error!(chosen_idx, "selected swapchain slot unexpectedly empty");
+                return;
+            };
+            (chosen_idx, surface, rotated, dropped_busy)
         };
 
         if let Err((err, mut leftover)) = device.bind_surface_to_context(&mut context, to_bind) {
@@ -510,17 +668,26 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
             let _ = device.destroy_surface(&mut context, &mut leftover);
             return;
         }
+        self.bound_slot.set(chosen_idx);
         let _ = device.make_context_current(&context);
 
-        let elapsed_us = start.elapsed().as_micros() as u64;
-        let mut telemetry = self.telemetry.borrow_mut();
-        let entry = telemetry.entry(tab_id).or_default();
-        entry.frames_presented = entry.frames_presented.saturating_add(1);
-        if sent_zero_copy {
-            entry.zero_copy_frames = entry.zero_copy_frames.saturating_add(1);
+        let now = Instant::now();
+        let elapsed_us = now.duration_since(start).as_micros() as u64;
+        {
+            let mut telemetry = self.telemetry.borrow_mut();
+            let entry = telemetry.entry(tab_id).or_default();
+            entry.frames_presented = entry.frames_presented.saturating_add(1);
+            if sent_zero_copy {
+                entry.zero_copy_frames = entry.zero_copy_frames.saturating_add(1);
+            }
+            entry.active_path = path;
+            entry.total_present_us = entry.total_present_us.saturating_add(elapsed_us);
         }
-        entry.active_path = path;
-        entry.total_present_us = entry.total_present_us.saturating_add(elapsed_us);
+        self.pacing
+            .borrow_mut()
+            .entry(tab_id)
+            .or_default()
+            .record_frame(now, rotated, dropped_busy);
     }
 
     fn make_current(&self) -> Result<(), Error> {
@@ -566,5 +733,123 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
 
     fn adapter(&self) -> Option<Adapter> {
         Some(self.device.borrow().adapter())
+    }
+}
+
+fn is_surfman_surface_in_use(device: &Device, surface: &Surface) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let native = device.native_surface(surface);
+        SharedIosurface::from_cf_retained(native.0).is_in_use()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (device, surface);
+        false
+    }
+}
+
+const fn select_next_slot(active_slot: usize, in_use: [bool; SWAPCHAIN_SLOTS]) -> Option<usize> {
+    let candidates = [
+        (active_slot + 1) % SWAPCHAIN_SLOTS,
+        (active_slot + 2) % SWAPCHAIN_SLOTS,
+        active_slot % SWAPCHAIN_SLOTS,
+    ];
+    let mut i = 0;
+    while i < SWAPCHAIN_SLOTS {
+        let idx = candidates[i];
+        if !in_use[idx] {
+            return Some(idx);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_next_slot_skips_in_use_and_detects_full_busy() {
+        assert_eq!(select_next_slot(0, [false, false, false]), Some(1));
+        assert_eq!(select_next_slot(0, [false, true, false]), Some(2));
+        assert_eq!(select_next_slot(0, [false, true, true]), Some(0));
+        assert_eq!(select_next_slot(1, [false, true, true]), Some(0));
+        assert_eq!(select_next_slot(1, [true, false, true]), Some(1));
+        assert_eq!(select_next_slot(0, [true, true, true]), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn surfman_triple_buffer_skips_in_use_iosurface_and_preserves_zero_readbacks() {
+        let tab_id = TabId::new();
+        let ctx = SurfmanIosurfaceRenderingContext::new(
+            ViewportSize::new(64, 64, 1.0),
+            true,
+            None,
+            None,
+        )
+        .expect("create SurfmanIosurfaceRenderingContext");
+        ctx.set_active_tab_metadata(tab_id, 1.0, RgbaColor::DARK_BG);
+
+        // First present moves bound_slot from 0 -> 1.
+        ctx.prepare_for_rendering();
+        ctx.present();
+        assert_eq!(ctx.bound_slot.get(), 1);
+
+        // Mark spare slot 2 as in-use via kernel IOSurfaceIncrementUseCount.
+        let held_slot2 = {
+            let device = ctx.device.borrow();
+            let slots = ctx.slot_surfaces.borrow();
+            let s2 = slots[2].as_ref().expect("slot 2 spare surface");
+            SharedIosurface::from_cf_retained(device.native_surface(s2).0)
+        };
+        held_slot2.as_ref_cf().increment_use_count();
+        assert!(held_slot2.is_in_use());
+
+        // Second present must skip in-use slot 2 and bind slot 0 instead.
+        ctx.prepare_for_rendering();
+        ctx.present();
+        assert_ne!(
+            ctx.bound_slot.get(),
+            2,
+            "Surfman triple buffer must skip in-use IOSurface slot 2"
+        );
+        assert_eq!(ctx.bound_slot.get(), 0);
+
+        // Now mark ALL 3 surfaces in use -> dropped_busy_frames increments cleanly.
+        let (held_slot1, held_slot0) = {
+            let device = ctx.device.borrow();
+            let mut context = ctx.context.borrow_mut();
+            let bound = device
+                .unbind_surface_from_context(&mut context)
+                .expect("unbind")
+                .expect("bound surface");
+            let s0_shared = SharedIosurface::from_cf_retained(device.native_surface(&bound).0);
+            let _ = device.bind_surface_to_context(&mut context, bound);
+            let slots = ctx.slot_surfaces.borrow();
+            let s1 = slots[1].as_ref().expect("slot 1 spare surface");
+            let s1_shared = SharedIosurface::from_cf_retained(device.native_surface(s1).0);
+            (s1_shared, s0_shared)
+        };
+        held_slot1.as_ref_cf().increment_use_count();
+        held_slot0.as_ref_cf().increment_use_count();
+
+        ctx.prepare_for_rendering();
+        ctx.present();
+
+        let pacing = ctx.frame_pacing_metrics(tab_id);
+        assert_eq!(pacing.dropped_busy_frames, 1);
+        assert!(pacing.triple_buffer_rotations >= 2);
+        assert!(pacing.p95_frame_interval_us >= pacing.avg_frame_interval_us);
+
+        let stats = ctx.compositing_stats(tab_id);
+        assert_eq!(stats.cpu_readback_count, 0);
+        assert_eq!(stats.frames_presented, 3);
+
+        held_slot0.as_ref_cf().decrement_use_count();
+        held_slot1.as_ref_cf().decrement_use_count();
+        held_slot2.as_ref_cf().decrement_use_count();
     }
 }

@@ -1,7 +1,8 @@
 //! Strongly typed control messages exchanged between `browser-shell` and `engine-host` / `servo-host`.
 
 use browser_core::{
-    CompositingStats, ContainerId, DrmDetectionInfo, EngineKind, InputEvent, MediaCommand,
+    CompositingStats, ContainerId, ContextMenuActionKind, ContextMenuPayload, DrmDetectionInfo,
+    EngineKind, FindInPageQuery, FindInPageResult, FramePacingMetrics, InputEvent, MediaCommand,
     NavigationState, RenderedFrameMeta, ResolvedTheme, TabId, TabMediaState, ViewportSize,
 };
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,28 @@ pub enum ShellToEngine {
         css: String,
         scriptlets: Vec<String>,
     },
+    /// Updates the page zoom factor for the specified tab.
+    SetZoom { tab_id: TabId, zoom_factor: f32 },
+    /// Performs an in-page text search (`Cmd+F`) on the specified tab.
+    FindInPage {
+        tab_id: TabId,
+        query: FindInPageQuery,
+    },
+    /// Clears active find-in-page highlights on the specified tab.
+    ClearFindInPage { tab_id: TabId },
+    /// Requests hit-test context menu metadata at viewport coordinates `(x, y)`.
+    RequestContextMenu { tab_id: TabId, x: f32, y: f32 },
+    /// Executes a context menu action on the specified tab.
+    ContextMenuAction {
+        tab_id: TabId,
+        action: ContextMenuActionKind,
+    },
+    /// Triggers a file download from the shell or context menu.
+    TriggerDownload {
+        tab_id: Option<TabId>,
+        url: String,
+        suggested_filename: Option<String>,
+    },
     /// Requests graceful shutdown of the renderer process.
     Shutdown,
 }
@@ -98,6 +121,38 @@ pub enum EngineToShell {
     CompositingTelemetry {
         tab_id: TabId,
         stats: CompositingStats,
+    },
+    /// Hovering over a hyperlink updated the status URL (`None` when pointer leaves links).
+    LinkHovered { tab_id: TabId, url: Option<String> },
+    /// Match-count update returned in response to [`ShellToEngine::FindInPage`].
+    FindResult {
+        tab_id: TabId,
+        result: FindInPageResult,
+    },
+    /// Effective page zoom changed for a tab.
+    ZoomChanged { tab_id: TabId, zoom_factor: f32 },
+    /// Hit-test payload returned in response to [`ShellToEngine::RequestContextMenu`].
+    ContextMenuRequested {
+        tab_id: TabId,
+        payload: ContextMenuPayload,
+    },
+    /// Renderer requests opening a URL (or auxiliary `WebView`) in a new shell tab.
+    OpenNewTabRequested {
+        parent_tab_id: TabId,
+        child_tab_id: Option<TabId>,
+        url: String,
+        background: bool,
+    },
+    /// Renderer intercepted a non-renderable download URL and hands it off to shell download manager.
+    DownloadRequested {
+        tab_id: TabId,
+        url: String,
+        suggested_filename: String,
+    },
+    /// Triple-buffered swapchain and frame pacing telemetry for a tab.
+    FramePacingTelemetry {
+        tab_id: TabId,
+        metrics: FramePacingMetrics,
     },
     /// Non-Mach fallback notification (used when running headless/Linux/tests without Mach frames).
     FrameReady { frame: RenderedFrameMeta },

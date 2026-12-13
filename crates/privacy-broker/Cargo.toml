@@ -20,7 +20,8 @@ base64 = "0.23"
 critical-section = { version = "1.2", features = ["std"] }
 fst = "0.4.7"
 hickory-resolver = "0.26.4"
-http = "1"
+http.workspace = true
 httparse = "1"
 lol_html = "3.0.3"
+rusqlite.workspace = true
 sha2 = "0.11"

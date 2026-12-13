@@ -210,6 +210,12 @@ impl SharedIosurface {
         self.inner.seed()
     }
 
+    /// Returns `true` when WindowServer or another process currently holds this `IOSurface` in use.
+    #[must_use]
+    pub fn is_in_use(&self) -> bool {
+        self.inner.is_in_use()
+    }
+
     /// Locks the `IOSurface` for exclusive CPU writes and invokes `f(pixels, bytes_per_row)`.
     /// Holds an in-process write lock and always unlocks on return or panic via an RAII guard.
     pub fn with_locked_pixels_mut<R>(

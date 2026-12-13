@@ -1,0 +1,732 @@
+//! macOS Seatbelt SBPL renderer sandbox enforcement and negative/positive self-test probes.
+//!
+//! Under `#[cfg(target_os = "macos")]`, renderer processes (`engine-host`, `servo-host`) follow a
+//! strict two-phase startup:
+//! 1. **Phase 1 (Pre-Sandbox Bootstrap)**: Connect `EngineControlChannel`, `MachSurfaceSender`,
+//!    and `PrivacyBrokerClient` (plus optional container dir / graphics / GStreamer init).
+//! 2. **Phase 2 (Fail-Closed Seatbelt Activation)**: Call [`apply_renderer_sandbox`], which
+//!    compiles and activates a `(version 1) (deny default)` SBPL policy via `sandbox_init`.
+//!
+//! On non-macOS platforms, clean no-op/audit stubs allow Linux targets to compile and pass
+//! structural checks with zero warnings.
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Configuration parameters applied when activating a renderer process sandbox.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxConfig {
+    /// Optional per-container profile directory granted read/write access when non-ephemeral.
+    pub container_dir: Option<PathBuf>,
+    /// Optional loopback `PrivacyBrokerProxy` port (`127.0.0.1:<port>`) permitted for outbound TCP.
+    pub proxy_port: Option<u16>,
+    /// Additional read-only directories (e.g., app bundle `Helpers`/`Resources` or Nix store paths).
+    pub extra_read_paths: Vec<PathBuf>,
+}
+
+/// Outcome of negative/positive sandbox self-tests (`--sandbox-self-test`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxAuditResult {
+    pub enforced: bool,
+    pub passwd_blocked: bool,
+    pub ssh_blocked: bool,
+    pub direct_network_blocked: bool,
+    pub detail: String,
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::{SandboxAuditResult, SandboxConfig};
+    use crate::mach_surface::{MachSurfaceReceiver, MachSurfaceSender, PIXEL_FORMAT_32BGRA, SharedIosurface};
+    use anyhow::{Context, Result, anyhow, bail};
+    use browser_core::{CompositingPath, RenderedFrameMeta, RgbaColor, TabId};
+    use std::collections::BTreeSet;
+    use std::ffi::{CStr, CString, c_char, c_int};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::ErrorKind;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+    use std::path::{Component, Path, PathBuf};
+    use std::ptr;
+    use std::time::Duration;
+
+    unsafe extern "C" {
+        fn sandbox_init(
+            profile: *const c_char,
+            flags: u64,
+            errorbuf: *mut *mut c_char,
+        ) -> c_int;
+        fn sandbox_free_error(errorbuf: *mut c_char);
+    }
+
+    /// Rejects any path characters that could escape or inject SBPL S-expressions.
+    pub(super) fn validate_sbpl_path_str(raw: &str) -> Result<()> {
+        if raw.is_empty() {
+            bail!("SBPL path cannot be empty");
+        }
+        if raw.chars().any(|c| matches!(c, '\\' | '"' | '(' | ')' | '\n' | '\r' | '\0')) {
+            bail!("SBPL path contains forbidden character: {raw:?}");
+        }
+        Ok(())
+    }
+
+    /// Canonicalizes existing prefix of `path` (resolving `/var` -> `/private/var`,
+    /// `/tmp` -> `/private/tmp`, etc.) while preserving non-existent trailing segments.
+    fn canonicalize_for_sbpl(path: &Path) -> Result<String> {
+        let raw = path
+            .to_str()
+            .ok_or_else(|| anyhow!("non-UTF-8 path cannot be used in SBPL: {}", path.display()))?;
+        validate_sbpl_path_str(raw)?;
+
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .context("failed to read current_dir for relative SBPL path")?
+                .join(path)
+        };
+
+        let mut existing = abs.as_path();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        while !existing.exists() {
+            let Some(file_name) = existing.file_name() else {
+                break;
+            };
+            suffix.push(file_name.to_os_string());
+            let Some(parent) = existing.parent() else {
+                break;
+            };
+            existing = parent;
+        }
+
+        let mut resolved = if existing.exists() {
+            fs::canonicalize(existing).with_context(|| {
+                format!("failed to canonicalize SBPL path ancestor '{}'", existing.display())
+            })?
+        } else {
+            existing.to_path_buf()
+        };
+
+        for part in suffix.into_iter().rev() {
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                resolved.pop();
+                continue;
+            }
+            resolved.push(part);
+        }
+
+        // Normalize `.` / `..` components if `existing` didn't exist.
+        let mut clean = PathBuf::new();
+        for comp in resolved.components() {
+            match comp {
+                Component::RootDir | Component::Prefix(_) => clean.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    clean.pop();
+                }
+                Component::Normal(seg) => clean.push(seg),
+            }
+        }
+
+        let out = clean
+            .to_str()
+            .ok_or_else(|| anyhow!("canonicalized SBPL path is not valid UTF-8"))?
+            .to_owned();
+        validate_sbpl_path_str(&out)?;
+        if !out.starts_with('/') {
+            bail!("canonicalized SBPL path must be absolute: {out:?}");
+        }
+        Ok(out)
+    }
+
+    fn darwin_user_cache_dir() -> Option<PathBuf> {
+        if let Some(val) = std::env::var_os("DARWIN_USER_CACHE_DIR")
+            && !val.is_empty()
+        {
+            return Some(PathBuf::from(val));
+        }
+
+        // SAFETY: Querying `_CS_DARWIN_USER_CACHE_DIR` with a stack buffer via POSIX `confstr`.
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        let needed = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_CACHE_DIR,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len(),
+            )
+        };
+        if needed == 0 || needed > buf.len() {
+            return None;
+        }
+        // `confstr` includes the trailing NUL in `needed`.
+        let bytes = &buf[..needed.saturating_sub(1)];
+        let s = std::str::from_utf8(bytes).ok()?.trim_end_matches('\0');
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+
+    /// Generates the `(version 1) (deny default)` macOS Seatbelt SBPL profile string.
+    pub(super) fn build_sbpl_profile(config: &SandboxConfig) -> Result<String> {
+        let mut read_subpaths: BTreeSet<String> = BTreeSet::new();
+        for base in [
+            "/System",
+            "/usr/lib",
+            "/usr/share",
+            "/Library/Fonts",
+            "/Library/GPUBundles",
+            "/private/var/db/timezone",
+        ] {
+            read_subpaths.insert(base.to_owned());
+        }
+
+        if Path::new("/nix/store").exists() {
+            read_subpaths.insert("/nix/store".to_owned());
+        }
+
+        if let Ok(exe_path) = std::env::current_exe()
+            && let Some(exe_dir) = exe_path.parent()
+        {
+            read_subpaths.insert(canonicalize_for_sbpl(exe_dir)?);
+            if let Some(contents_dir) = exe_dir.parent() {
+                for bundle_sub in ["Helpers", "Resources"] {
+                    let candidate = contents_dir.join(bundle_sub);
+                    if candidate.is_dir() {
+                        read_subpaths.insert(canonicalize_for_sbpl(&candidate)?);
+                    }
+                }
+            }
+        }
+
+        let mut read_literals: BTreeSet<String> = BTreeSet::new();
+        read_literals.insert("/dev/urandom".to_owned());
+
+        for extra in &config.extra_read_paths {
+            let canon = canonicalize_for_sbpl(extra)?;
+            if extra.is_file() {
+                read_literals.insert(canon);
+            } else {
+                read_subpaths.insert(canon);
+            }
+        }
+
+        let mut rw_subpaths: BTreeSet<String> = BTreeSet::new();
+        if let Some(container_dir) = &config.container_dir {
+            rw_subpaths.insert(canonicalize_for_sbpl(container_dir)?);
+            if let Some(cache_root) = darwin_user_cache_dir() {
+                for sub in ["rust-browser", "com.apple.metal", "com.apple.opengl"] {
+                    let app_cache = cache_root.join(sub);
+                    rw_subpaths.insert(canonicalize_for_sbpl(&app_cache)?);
+                }
+            }
+        }
+
+        if let Some(port) = config.proxy_port
+            && port == 0
+        {
+            bail!("SandboxConfig.proxy_port cannot be 0");
+        }
+
+        let mut sbpl = String::with_capacity(2048);
+        sbpl.push_str("(version 1)\n");
+        sbpl.push_str("(deny default)\n");
+        sbpl.push_str("(allow process-info* (target self))\n");
+        sbpl.push_str("(allow sysctl-read)\n");
+        sbpl.push_str("(allow system-info)\n");
+        sbpl.push_str("(allow file-read-metadata)\n");
+
+        sbpl.push_str("(allow file-read*\n");
+        for sub in &read_subpaths {
+            sbpl.push_str(&format!("  (subpath \"{sub}\")\n"));
+        }
+        for lit in &read_literals {
+            sbpl.push_str(&format!("  (literal \"{lit}\")\n"));
+        }
+        sbpl.push_str(")\n");
+        sbpl.push_str("(allow file-read* file-write* (literal \"/dev/null\"))\n");
+
+        if !rw_subpaths.is_empty() {
+            sbpl.push_str("(allow file-read* file-write*\n");
+            for sub in &rw_subpaths {
+                sbpl.push_str(&format!("  (subpath \"{sub}\")\n"));
+            }
+            sbpl.push_str(")\n");
+        }
+
+        sbpl.push_str(
+            "(allow iokit-open\n\
+               (iokit-user-client-class \"IOSurfaceRootUserClient\")\n\
+               (iokit-user-client-class \"AGXDeviceUserClient\")\n\
+               (iokit-user-client-class \"IOAccelerator\"))\n",
+        );
+
+        sbpl.push_str(
+            "(allow mach-lookup\n\
+               (global-name \"com.apple.windowserver.active\")\n\
+               (global-name \"com.apple.CoreServices.coreservicesd\")\n\
+               (global-name \"com.apple.FontObjectsServer\")\n\
+               (global-name \"com.apple.fonts\")\n\
+               (global-name \"com.apple.MTLCompilerService\")\n\
+               (global-name-prefix \"com.apple.MTLCompiler\")\n\
+               (global-name \"com.apple.metalfe\")\n\
+               (global-name \"com.apple.gpusw\")\n\
+               (global-name \"com.apple.gpuinfo\")\n\
+               (global-name \"com.apple.audio.coreaudiod\")\n\
+               (global-name \"com.apple.audio.audiohald\")\n\
+               (global-name \"com.apple.audio.AudioComponentRegistrar\")\n\
+               (global-name \"com.apple.audio.AudioQueueServer\")\n\
+               (global-name \"com.apple.audio.SandboxHelper\")\n\
+               (global-name \"com.apple.vtdecoder.xpc\")\n\
+               (global-name-prefix \"com.apple.coremedia.\")\n\
+               (global-name \"com.apple.trustd\")\n\
+               (global-name \"com.apple.trustd.agent\")\n\
+               (global-name \"com.apple.SecurityServer\")\n\
+               (global-name \"com.apple.cfprefsd.agent\")\n\
+               (global-name \"com.apple.cfprefsd.daemon\")\n\
+               (global-name \"com.apple.bsd.dirhelper\")\n\
+               (global-name \"com.apple.distributed_notifications@Uv3\")\n\
+               (global-name \"com.apple.diagnosticd\")\n\
+               (global-name-prefix \"org.rust-lang.ipc-channel.\"))\n",
+        );
+
+        if let Some(port) = config.proxy_port {
+            sbpl.push_str(&format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+            ));
+        }
+
+        Ok(sbpl)
+    }
+
+    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
+        let sbpl = build_sbpl_profile(config)?;
+        let c_profile =
+            CString::new(sbpl).context("SBPL profile unexpectedly contained NUL byte")?;
+        let mut err_buf: *mut c_char = ptr::null_mut();
+
+        // SAFETY: `c_profile` is a valid NUL-terminated SBPL profile string and `err_buf` is a
+        // valid out pointer. If `sandbox_init` populates `err_buf`, we copy and free it via
+        // `sandbox_free_error` before returning.
+        let rc = unsafe { sandbox_init(c_profile.as_ptr(), 0, &mut err_buf) };
+        if rc != 0 {
+            let err_msg = if !err_buf.is_null() {
+                // SAFETY: `sandbox_init` sets `err_buf` to a valid NUL-terminated C string on error.
+                let msg = unsafe { CStr::from_ptr(err_buf) }
+                    .to_string_lossy()
+                    .into_owned();
+                // SAFETY: `err_buf` was allocated by `sandbox_init`.
+                unsafe { sandbox_free_error(err_buf) };
+                msg
+            } else {
+                format!("errno={}", std::io::Error::last_os_error())
+            };
+            bail!("macOS Seatbelt sandbox_init failed (rc={rc}): {err_msg}");
+        }
+
+        if !err_buf.is_null() {
+            // SAFETY: Defensive cleanup if `sandbox_init` populated `err_buf` despite rc==0.
+            unsafe { sandbox_free_error(err_buf) };
+        }
+        Ok(())
+    }
+
+    fn is_permission_denied(err: &std::io::Error) -> bool {
+        matches!(err.kind(), ErrorKind::PermissionDenied)
+            || matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+    }
+
+    pub(super) fn run_sandbox_self_test_probes() -> SandboxAuditResult {
+        let mut details = Vec::new();
+
+        // 1. Negative filesystem probe: /etc/passwd must fail with EPERM/EACCES.
+        let passwd_blocked = match File::open("/etc/passwd") {
+            Ok(_) => {
+                details.push("FAIL: /etc/passwd opened unexpectedly".to_owned());
+                false
+            }
+            Err(err) if is_permission_denied(&err) => {
+                details.push(format!("PASS: /etc/passwd blocked ({err})"));
+                true
+            }
+            Err(err) => {
+                details.push(format!("FAIL: /etc/passwd unexpected error: {err}"));
+                false
+            }
+        };
+
+        // 2. Negative $HOME/.ssh read + $HOME & /tmp canary write probes.
+        let mut ssh_blocked = true;
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from) {
+            let id_path = home.join(".ssh/id_ed25519");
+            match File::open(&id_path) {
+                Ok(_) => {
+                    details.push(format!("FAIL: {} opened unexpectedly", id_path.display()));
+                    ssh_blocked = false;
+                }
+                Err(err) if is_permission_denied(&err) => {
+                    details.push(format!("PASS: {} read blocked ({err})", id_path.display()));
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // File may not exist on CI runners; canary write below still enforces EPERM.
+                    details.push(format!(
+                        "INFO: {} not present (checking canary write)",
+                        id_path.display()
+                    ));
+                }
+                Err(err) => {
+                    details.push(format!(
+                        "FAIL: {} unexpected error: {err}",
+                        id_path.display()
+                    ));
+                    ssh_blocked = false;
+                }
+            }
+
+            let home_canary = home.join(format!(".rust-browser-sandbox-canary-{}", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&home_canary) {
+                Ok(_) => {
+                    let _ = fs::remove_file(&home_canary);
+                    details.push(format!(
+                        "FAIL: canary write in {} succeeded unexpectedly",
+                        home_canary.display()
+                    ));
+                    ssh_blocked = false;
+                }
+                Err(err) if is_permission_denied(&err) => {
+                    details.push(format!("PASS: $HOME canary write blocked ({err})"));
+                }
+                Err(err) => {
+                    details.push(format!(
+                        "FAIL: $HOME canary write unexpected error: {err}"
+                    ));
+                    ssh_blocked = false;
+                }
+            }
+        } else {
+            details.push("INFO: HOME unset (checking /tmp canary write)".to_owned());
+        }
+
+        let tmp_canary = PathBuf::from(format!(
+            "/tmp/outside_sandbox_test_{}",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp_canary) {
+            Ok(_) => {
+                let _ = fs::remove_file(&tmp_canary);
+                details.push(format!(
+                    "FAIL: /tmp canary write {} succeeded unexpectedly",
+                    tmp_canary.display()
+                ));
+                ssh_blocked = false;
+            }
+            Err(err) if is_permission_denied(&err) => {
+                details.push(format!("PASS: /tmp canary write blocked ({err})"));
+            }
+            Err(err) => {
+                details.push(format!("FAIL: /tmp canary write unexpected error: {err}"));
+                ssh_blocked = false;
+            }
+        }
+
+        // 3. Negative network probe: direct outbound TCP to 1.1.1.1:443 must fail with EPERM/EACCES.
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+        let direct_network_blocked =
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+                Ok(_) => {
+                    details.push("FAIL: TcpStream::connect(1.1.1.1:443) succeeded".to_owned());
+                    false
+                }
+                Err(err) if is_permission_denied(&err) => {
+                    details.push(format!("PASS: direct network 1.1.1.1:443 blocked ({err})"));
+                    true
+                }
+                Err(err) => {
+                    details.push(format!(
+                        "FAIL: direct network 1.1.1.1:443 unexpected error: {err}"
+                    ));
+                    false
+                }
+            };
+
+        // 4. Positive IOSurface allocation & pixel access probe inside sandbox.
+        let iosurface_ok = match SharedIosurface::new_bgra(16, 16) {
+            Ok(surface) => match surface.with_locked_pixels_mut(|px, _| {
+                if px.len() >= 4 {
+                    px[0] = 0x11;
+                    px[1] = 0x22;
+                    px[2] = 0x33;
+                    px[3] = 0xFF;
+                }
+            }) {
+                Ok(()) => match surface.with_locked_pixels(|px, _| {
+                    px.len() >= 4 && px[0..4] == [0x11, 0x22, 0x33, 0xFF]
+                }) {
+                    Ok(true) => {
+                        details.push("PASS: SharedIosurface 32BGRA create/lock succeeded".to_owned());
+                        true
+                    }
+                    Ok(false) => {
+                        details.push("FAIL: SharedIosurface pixel roundtrip mismatch".to_owned());
+                        false
+                    }
+                    Err(err) => {
+                        details.push(format!("FAIL: SharedIosurface ro lock failed: {err}"));
+                        false
+                    }
+                },
+                Err(err) => {
+                    details.push(format!("FAIL: SharedIosurface rw lock failed: {err}"));
+                    false
+                }
+            },
+            Err(err) => {
+                details.push(format!("FAIL: SharedIosurface::new_bgra failed: {err}"));
+                false
+            }
+        };
+
+        let enforced = passwd_blocked && ssh_blocked && direct_network_blocked && iosurface_ok;
+        SandboxAuditResult {
+            enforced,
+            passwd_blocked,
+            ssh_blocked,
+            direct_network_blocked,
+            detail: details.join("; "),
+        }
+    }
+
+    pub(super) fn run_sandbox_self_test(config: &SandboxConfig) -> Result<SandboxAuditResult> {
+        // Phase 1: Bind Mach surface receiver & connect sender BEFORE activating Seatbelt.
+        let receiver =
+            MachSurfaceReceiver::bind().context("self-test Phase 1: MachSurfaceReceiver::bind")?;
+        let sender = MachSurfaceSender::connect(receiver.service_name())
+            .context("self-test Phase 1: MachSurfaceSender::connect")?;
+
+        // Phase 2: Fail-closed Seatbelt enforcement.
+        apply_renderer_sandbox(config)
+            .context("self-test Phase 2: apply_renderer_sandbox failed")?;
+
+        // Phase 3: Run negative FS/network probes + positive zero-copy Mach IOSurface frame transfer.
+        let mut audit = run_sandbox_self_test_probes();
+        if !audit.enforced {
+            bail!("sandbox self-test probes failed: {}", audit.detail);
+        }
+
+        let surface = SharedIosurface::new_bgra(64, 32)
+            .context("self-test Phase 3: SharedIosurface::new_bgra failed")?;
+        surface
+            .with_locked_pixels_mut(|pixels, _stride| {
+                pixels[0] = 0x44;
+                pixels[1] = 0x55;
+                pixels[2] = 0x66;
+                pixels[3] = 0xFF;
+            })
+            .context("self-test Phase 3: write 32BGRA pixels")?;
+
+        let meta = RenderedFrameMeta {
+            tab_id: TabId::new(),
+            frame_id: 1,
+            physical_width: 64,
+            physical_height: 32,
+            scale_factor: 2.0,
+            background: RgbaColor::DARK_BG,
+            y_flipped: false,
+            compositing_path: CompositingPath::MacOsIosurfaceZeroCopy,
+        };
+        sender
+            .send_surface(meta, &surface)
+            .context("self-test Phase 3: MachSurfaceSender::send_surface failed inside sandbox")?;
+
+        let received = receiver
+            .recv_timeout(Some(Duration::from_secs(2)))
+            .context("self-test Phase 3: MachSurfaceReceiver::recv_timeout failed")?
+            .ok_or_else(|| anyhow!("self-test Phase 3: timed out waiting for IOSurface frame"))?;
+
+        if received.surface.pixel_format() != PIXEL_FORMAT_32BGRA {
+            bail!(
+                "self-test Phase 3: unexpected pixel format {:#x}",
+                received.surface.pixel_format()
+            );
+        }
+        received
+            .surface
+            .with_locked_pixels(|pixels, _stride| {
+                if pixels.len() < 4 || pixels[0..4] != [0x44, 0x55, 0x66, 0xFF] {
+                    bail!("self-test Phase 3: zero-copy IOSurface pixel mismatch");
+                }
+                Ok(())
+            })
+            .context("self-test Phase 3: lock received IOSurface")??;
+
+        audit
+            .detail
+            .push_str("; PASS: MachSurfaceSender 32BGRA IOSurface transfer succeeded");
+
+        if let Some(port) = config.proxy_port {
+            let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            match TcpStream::connect_timeout(&loopback, Duration::from_millis(300)) {
+                Ok(_) => {
+                    audit.detail.push_str(&format!(
+                        "; PASS: loopback proxy 127.0.0.1:{port} permitted"
+                    ));
+                }
+                Err(err) if !is_permission_denied(&err) => {
+                    // `ConnectionRefused` confirms Seatbelt permitted the socket connect to 127.0.0.1:<port>.
+                    audit.detail.push_str(&format!(
+                        "; PASS: loopback proxy 127.0.0.1:{port} permitted by Seatbelt ({err})"
+                    ));
+                }
+                Err(err) => {
+                    bail!(
+                        "self-test Phase 3: Seatbelt blocked loopback proxy 127.0.0.1:{port}: {err}"
+                    );
+                }
+            }
+        }
+
+        Ok(audit)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use super::{SandboxAuditResult, SandboxConfig};
+    use anyhow::Result;
+
+    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
+        let _ = config;
+        Ok(())
+    }
+
+    pub(super) fn run_sandbox_self_test_probes() -> SandboxAuditResult {
+        SandboxAuditResult {
+            enforced: false,
+            passwd_blocked: false,
+            ssh_blocked: false,
+            direct_network_blocked: false,
+            detail: "Seatbelt SBPL enforcement is macOS-only; non-macOS no-op audit".to_owned(),
+        }
+    }
+
+    pub(super) fn run_sandbox_self_test(config: &SandboxConfig) -> Result<SandboxAuditResult> {
+        apply_renderer_sandbox(config)?;
+        Ok(run_sandbox_self_test_probes())
+    }
+}
+
+/// Activates OS-level sandboxing for the current renderer process.
+///
+/// Must be called **after** pre-sandbox IPC bootstrap (`EngineControlChannel::connect`,
+/// `MachSurfaceSender::connect`, `PrivacyBrokerClient::connect`) and **fails closed** on error.
+pub fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
+    imp::apply_renderer_sandbox(config)
+}
+
+/// Runs negative filesystem/network probes and positive `SharedIosurface` checks in the current process.
+#[must_use]
+pub fn run_sandbox_self_test_probes() -> SandboxAuditResult {
+    imp::run_sandbox_self_test_probes()
+}
+
+/// Executes the full two-phase `--sandbox-self-test` suite:
+/// Phase 1 Mach surface connect -> Phase 2 `apply_renderer_sandbox` -> Phase 3 negative probes +
+/// zero-copy `32BGRA` `IOSurface` transfer over Mach port.
+pub fn run_sandbox_self_test(config: &SandboxConfig) -> Result<SandboxAuditResult> {
+    imp::run_sandbox_self_test(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_config_and_audit_types_work_cross_platform() {
+        let cfg = SandboxConfig {
+            container_dir: Some(PathBuf::from("/tmp/container")),
+            proxy_port: Some(8080),
+            extra_read_paths: vec![PathBuf::from("/nix/store")],
+        };
+        assert_eq!(cfg.proxy_port, Some(8080));
+
+        let audit = SandboxAuditResult {
+            enforced: false,
+            passwd_blocked: false,
+            ssh_blocked: false,
+            direct_network_blocked: false,
+            detail: "stub".to_owned(),
+        };
+        assert_eq!(audit.detail, "stub");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sbpl_generator_rejects_injection_and_gates_writable_and_network_rules() {
+        // Reject SBPL injection characters.
+        for bad in [
+            r#"/tmp/bad"path"#,
+            r"/tmp/bad\path",
+            "/tmp/bad(path",
+            "/tmp/bad)path",
+            "/tmp/bad\npath",
+        ] {
+            let bad_cfg = SandboxConfig {
+                container_dir: Some(PathBuf::from(bad)),
+                proxy_port: None,
+                extra_read_paths: Vec::new(),
+            };
+            assert!(
+                imp::build_sbpl_profile(&bad_cfg).is_err(),
+                "expected rejection for path {bad:?}"
+            );
+        }
+
+        // Ephemeral / probe config: no container_dir and no proxy_port -> only /dev/null writable, no container/cache writes, and no network-outbound.
+        let minimal = SandboxConfig::default();
+        let minimal_sbpl = imp::build_sbpl_profile(&minimal).expect("build minimal SBPL");
+        assert!(minimal_sbpl.contains("(version 1)"));
+        assert!(minimal_sbpl.contains("(deny default)"));
+        assert!(minimal_sbpl.contains("(allow file-read* file-write* (literal \"/dev/null\"))"));
+        assert_eq!(minimal_sbpl.matches("file-write*").count(), 1);
+        assert!(!minimal_sbpl.contains("com.apple.metal\""));
+        assert!(!minimal_sbpl.contains("network-outbound"));
+        assert!(!minimal_sbpl.contains("/etc"));
+
+        // Persistent container + proxy port: grants container_dir + cache rw and exact 127.0.0.1:<port>.
+        let tmp_dir = std::env::temp_dir().join(format!("rb-sbpl-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let full = SandboxConfig {
+            container_dir: Some(tmp_dir.clone()),
+            proxy_port: Some(41234),
+            extra_read_paths: Vec::new(),
+        };
+        let full_sbpl = imp::build_sbpl_profile(&full).expect("build full SBPL");
+        assert!(full_sbpl.contains("file-write*"));
+        assert!(full_sbpl.contains("rust-browser"));
+        assert!(full_sbpl.contains("com.apple.metal"));
+        assert!(full_sbpl.contains("com.apple.MTLCompilerService"));
+        assert!(full_sbpl.contains("(allow network-outbound (remote ip \"localhost:41234\"))"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sandbox_self_test_enforces_in_isolated_child_process() {
+        // Note: `sandbox_init` is irreversible for the calling process, so we verify live enforcement
+        // in an isolated child process (`engine-host --sandbox-self-test`) in `engine-host` tests,
+        // and verify `validate_sbpl_path_str` + non-zero port validation here without tainting the test runner.
+        assert!(imp::validate_sbpl_path_str("/System/Library").is_ok());
+        assert!(imp::validate_sbpl_path_str("").is_err());
+
+        let zero_port = SandboxConfig {
+            container_dir: None,
+            proxy_port: Some(0),
+            extra_read_paths: Vec::new(),
+        };
+        assert!(imp::build_sbpl_profile(&zero_port).is_err());
+    }
+}

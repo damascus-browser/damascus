@@ -8,15 +8,16 @@
 #[cfg(target_os = "macos")]
 use browser_core::CompositingPath;
 use browser_core::{
-    ContainerId, DrmHandoffTarget, DrmTrigger, EngineKind, MediaCommand, MediaPlaybackState,
-    PrivacyDecisionKind, PrivacyFilterEvent, ResolvedTheme, TabId, ViewportSize,
+    ContainerId, ContextMenuActionKind, DrmHandoffTarget, DrmTrigger, EngineKind, FindInPageQuery,
+    InputEvent, MediaCommand, MediaPlaybackState, Modifiers, MouseButton, PrivacyDecisionKind,
+    PrivacyFilterEvent, ResolvedTheme, TabId, ViewportSize,
 };
 use browser_ipc::privacy_channel::{PrivacyControlServer, PrivacyRequest, PrivacyResponse};
 use browser_ipc::{EngineControlServer, EngineToShell, ShellToEngine};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -331,6 +332,13 @@ fn spawn_servo_host(with_surface: bool, privacy_server_name: Option<&str>) -> Sp
         cmd.arg("--privacy-server").arg(priv_name);
     }
 
+    // Keep automated tests silent on developer speakers.
+    // `servo-media-gstreamer` uses `autoaudiosink` directly and ignores `GST_AUDIO_SINK`;
+    // ranking `osxaudiosink` to `NONE` and `fakesink` to `MAX` forces silent sink selection.
+    cmd.env("GST_PLUGIN_FEATURE_RANK", "osxaudiosink:NONE,fakesink:MAX")
+        .env("GST_AUDIO_SINK", "fakesink")
+        .env("RUST_BROWSER_MUTE_AUDIO", "1");
+
     // Ensure `libgstcoreelements` (`queue`, etc.) from `gstreamer.out` is on `GST_PLUGIN_SYSTEM_PATH_1_0`
     // even if Nix devShell's `makeSearchPath` picked `gstreamer-bin` instead of `gstreamer.out`.
     if let Ok(out) = Command::new("pkg-config")
@@ -560,6 +568,7 @@ fn test_1_live_render_zero_copy_iosurface_and_telemetry() {
         .expect("send Shutdown");
 
     let mut saw_zero_copy_telemetry = false;
+    let mut saw_frame_pacing_telemetry = false;
     let mut saw_ack = false;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -573,6 +582,9 @@ fn test_1_live_render_zero_copy_iosurface_and_telemetry() {
                 }
                 saw_zero_copy_telemetry = true;
             }
+            Ok(EngineToShell::FramePacingTelemetry { tab_id, .. }) if tab_id == tab1 => {
+                saw_frame_pacing_telemetry = true;
+            }
             Ok(EngineToShell::ShutdownAck) => {
                 saw_ack = true;
                 break;
@@ -583,6 +595,10 @@ fn test_1_live_render_zero_copy_iosurface_and_telemetry() {
         }
     }
     assert!(saw_zero_copy_telemetry, "expected CompositingTelemetry");
+    assert!(
+        saw_frame_pacing_telemetry,
+        "expected FramePacingTelemetry"
+    );
     assert!(saw_ack, "expected ShutdownAck");
 
     let mut host = host;
@@ -959,7 +975,7 @@ fn test_4_html5_audio_playback_mute_and_pause() {
             <html>
               <head><title>Media Test</title></head>
               <body>
-                <audio id="player" src="/tone.wav" loop autoplay></audio>
+                <audio id="player" src="/tone.wav" loop autoplay muted></audio>
                 <script>
                   const player = document.getElementById('player');
                   player.addEventListener('canplay', () => {
@@ -992,12 +1008,32 @@ fn test_4_html5_audio_playback_mute_and_pause() {
         matches!(
             m,
             EngineToShell::MediaStateChanged { tab_id, media }
-                if *tab_id == tab1 && media.playback == MediaPlaybackState::Playing
+                if *tab_id == tab1 && media.playback == MediaPlaybackState::Playing && media.muted
         )
     });
     assert!(
         playing.is_some(),
-        "expected EngineToShell::MediaStateChanged with MediaPlaybackState::Playing"
+        "expected EngineToShell::MediaStateChanged with MediaPlaybackState::Playing and muted == true"
+    );
+
+    host.shell
+        .tx
+        .send(ShellToEngine::SetMuted {
+            tab_id: tab1,
+            muted: false,
+        })
+        .expect("send SetMuted(false)");
+
+    let unmuted_ev = wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+        matches!(
+            m,
+            EngineToShell::MediaStateChanged { tab_id, media }
+                if *tab_id == tab1 && !media.muted
+        )
+    });
+    assert!(
+        unmuted_ev.is_some(),
+        "expected MediaStateChanged with muted == false"
     );
 
     host.shell
@@ -1337,4 +1373,587 @@ fn test_7_eme_hook_resists_console_debug_wrapper_and_url_forgery() {
     );
 
     shutdown_and_assert_clean(host);
+}
+
+#[test]
+fn test_8_zoom_find_in_page_link_hover_context_menu_and_downloads() {
+    let download_hits = Arc::new(AtomicUsize::new(0));
+    let dl_hits_clone = download_hits.clone();
+
+    let server = TestHttpServer::start(move |path, _| match path {
+        "/page" => HttpResponseSpec::html(
+            r#"<!DOCTYPE html>
+            <html>
+              <head><title>Interactive Page</title></head>
+              <body style="margin:0;">
+                <a id="lnk" href="/target" style="position:fixed;left:10px;top:10px;width:180px;height:40px;display:block;background:rgb(30,90,200);">Visit Link</a>
+                <img id="pic" src="/img.png" style="position:fixed;left:10px;top:60px;width:40px;height:40px;">
+                <input id="box" type="text" value="hello" style="position:fixed;left:10px;top:110px;width:160px;height:30px;">
+                <a id="dllnk" href="/dl/clicked.zip" style="position:fixed;left:200px;top:10px;width:100px;height:40px;display:block;background:rgb(200,90,30);">Download</a>
+                <p style="margin-top:160px;">Alpha needle beta needle gamma</p>
+              </body>
+            </html>"#,
+        ),
+        "/target" => HttpResponseSpec::html(
+            "<!DOCTYPE html><html><head><title>Target OK</title></head><body>ok</body></html>",
+        ),
+        "/img.png" => HttpResponseSpec::png_1x1(),
+        "/dl/installer.dmg" => {
+            dl_hits_clone.fetch_add(1, Ordering::Relaxed);
+            HttpResponseSpec::html("binary")
+        }
+        _ => HttpResponseSpec::not_found(),
+    });
+
+    let host = spawn_servo_host(true, None);
+    let tab1 = TabId::new();
+
+    host.shell
+        .tx
+        .send(ShellToEngine::Init {
+            tab_id: tab1,
+            container_id: ContainerId::default_container(),
+            viewport: ViewportSize::new(320, 240, 1.0),
+            theme: ResolvedTheme::Light,
+            initial_url: server.url("/page"),
+        })
+        .expect("Init /page");
+
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(15), |m| {
+            matches!(
+                m,
+                EngineToShell::NavigationChanged { tab_id, nav }
+                    if *tab_id == tab1 && nav.title == "Interactive Page" && !nav.is_loading
+            )
+        })
+        .is_some(),
+        "expected /page load to complete"
+    );
+
+    // 1. SetZoom -> ZoomChanged
+    host.shell
+        .tx
+        .send(ShellToEngine::SetZoom {
+            tab_id: tab1,
+            zoom_factor: 1.5,
+        })
+        .expect("SetZoom");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::ZoomChanged { tab_id, zoom_factor }
+                    if *tab_id == tab1 && (*zoom_factor - 1.5).abs() < 0.01
+            )
+        })
+        .is_some(),
+        "expected ZoomChanged(1.5)"
+    );
+
+    // Reset zoom to 1.0 so coordinates match layout 1:1.
+    host.shell
+        .tx
+        .send(ShellToEngine::SetZoom {
+            tab_id: tab1,
+            zoom_factor: 1.0,
+        })
+        .expect("reset SetZoom");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::ZoomChanged { tab_id, zoom_factor }
+                    if *tab_id == tab1 && (*zoom_factor - 1.0).abs() < 0.01
+            )
+        })
+        .is_some()
+    );
+
+    // 2. FindInPage + ClearFindInPage
+    host.shell
+        .tx
+        .send(ShellToEngine::FindInPage {
+            tab_id: tab1,
+            query: FindInPageQuery {
+                text: "needle".to_owned(),
+                case_sensitive: false,
+                forward: true,
+                find_next: false,
+            },
+        })
+        .expect("FindInPage #1");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::FindResult { tab_id, result }
+                    if *tab_id == tab1 && result.active_match == 1 && result.total_matches == 2
+            )
+        })
+        .is_some(),
+        "expected FindResult 1/2"
+    );
+
+    host.shell
+        .tx
+        .send(ShellToEngine::FindInPage {
+            tab_id: tab1,
+            query: FindInPageQuery {
+                text: "needle".to_owned(),
+                case_sensitive: false,
+                forward: true,
+                find_next: true,
+            },
+        })
+        .expect("FindInPage next");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::FindResult { tab_id, result }
+                    if *tab_id == tab1 && result.active_match == 2 && result.total_matches == 2
+            )
+        })
+        .is_some(),
+        "expected FindResult 2/2"
+    );
+
+    host.shell
+        .tx
+        .send(ShellToEngine::ClearFindInPage { tab_id: tab1 })
+        .expect("ClearFindInPage");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::FindResult { tab_id, result }
+                    if *tab_id == tab1 && result.active_match == 0 && result.total_matches == 0
+            )
+        })
+        .is_some(),
+        "expected FindResult 0/0 after clear"
+    );
+
+    // 3. LinkHovered on PointerMove over <a href="/target">
+    host.shell
+        .tx
+        .send(ShellToEngine::Input {
+            tab_id: tab1,
+            event: InputEvent::PointerMove { x: 50.0, y: 25.0 },
+        })
+        .expect("PointerMove over link");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::LinkHovered { tab_id, url: Some(u) }
+                    if *tab_id == tab1 && u.ends_with("/target")
+            )
+        })
+        .is_some(),
+        "expected LinkHovered with /target URL"
+    );
+
+    // 4. RequestContextMenu hit-tests (link, image, editable)
+    host.shell
+        .tx
+        .send(ShellToEngine::RequestContextMenu {
+            tab_id: tab1,
+            x: 50.0,
+            y: 25.0,
+        })
+        .expect("RequestContextMenu link");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::ContextMenuRequested { tab_id, payload }
+                    if *tab_id == tab1
+                        && payload.link_url.as_deref().is_some_and(|u| u.ends_with("/target"))
+            )
+        })
+        .is_some(),
+        "expected ContextMenuRequested with link_url"
+    );
+
+    host.shell
+        .tx
+        .send(ShellToEngine::RequestContextMenu {
+            tab_id: tab1,
+            x: 25.0,
+            y: 75.0,
+        })
+        .expect("RequestContextMenu image");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::ContextMenuRequested { tab_id, payload }
+                    if *tab_id == tab1
+                        && payload.media_url.as_deref().is_some_and(|u| u.ends_with("/img.png"))
+            )
+        })
+        .is_some(),
+        "expected ContextMenuRequested with media_url"
+    );
+
+    host.shell
+        .tx
+        .send(ShellToEngine::RequestContextMenu {
+            tab_id: tab1,
+            x: 50.0,
+            y: 120.0,
+        })
+        .expect("RequestContextMenu editable");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::ContextMenuRequested { tab_id, payload }
+                    if *tab_id == tab1 && payload.editable
+            )
+        })
+        .is_some(),
+        "expected ContextMenuRequested with editable=true"
+    );
+
+    // 5. ContextMenuAction (SaveLinkAs + OpenLinkInNewTab)
+    host.shell
+        .tx
+        .send(ShellToEngine::ContextMenuAction {
+            tab_id: tab1,
+            action: ContextMenuActionKind::SaveLinkAs {
+                url: server.url("/dl/archive.zip"),
+            },
+        })
+        .expect("SaveLinkAs");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::DownloadRequested { tab_id, suggested_filename, .. }
+                    if *tab_id == tab1 && suggested_filename == "archive.zip"
+            )
+        })
+        .is_some(),
+        "expected DownloadRequested for SaveLinkAs"
+    );
+
+    host.shell
+        .tx
+        .send(ShellToEngine::ContextMenuAction {
+            tab_id: tab1,
+            action: ContextMenuActionKind::OpenLinkInNewTab {
+                url: server.url("/target"),
+            },
+        })
+        .expect("OpenLinkInNewTab");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::OpenNewTabRequested { parent_tab_id, url, .. }
+                    if *parent_tab_id == tab1 && url.ends_with("/target")
+            )
+        })
+        .is_some(),
+        "expected OpenNewTabRequested for OpenLinkInNewTab"
+    );
+
+    // 6. Non-renderable download URLs intercepted on both Navigate and link click (request_navigation)
+    host.shell
+        .tx
+        .send(ShellToEngine::Navigate {
+            tab_id: tab1,
+            url: server.url("/dl/installer.dmg"),
+        })
+        .expect("Navigate download URL");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::DownloadRequested { tab_id, suggested_filename, .. }
+                    if *tab_id == tab1 && suggested_filename == "installer.dmg"
+            )
+        })
+        .is_some(),
+        "expected DownloadRequested for /dl/installer.dmg"
+    );
+
+    for down in [true, false] {
+        let ev = if down {
+            InputEvent::PointerDown {
+                x: 240.0,
+                y: 25.0,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            }
+        } else {
+            InputEvent::PointerUp {
+                x: 240.0,
+                y: 25.0,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            }
+        };
+        host.shell
+            .tx
+            .send(ShellToEngine::Input {
+                tab_id: tab1,
+                event: ev,
+            })
+            .expect("click #dllnk");
+    }
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(5), |m| {
+            matches!(
+                m,
+                EngineToShell::DownloadRequested { tab_id, suggested_filename, .. }
+                    if *tab_id == tab1 && suggested_filename == "clicked.zip"
+            )
+        })
+        .is_some(),
+        "expected DownloadRequested for clicked /dl/clicked.zip via request_navigation"
+    );
+    assert_eq!(
+        download_hits.load(Ordering::Relaxed),
+        0,
+        "download navigation must be cancelled before fetching body in Servo"
+    );
+
+    shutdown_and_assert_clean(host);
+}
+
+#[test]
+fn test_9_window_open_request_create_new_and_privacy_decision_cache() {
+    let server = TestHttpServer::start(|path, _| match path {
+        "/opener" => HttpResponseSpec::html(
+            r#"<!DOCTYPE html>
+            <html>
+              <head><title>Opener</title></head>
+              <body style="margin:0;">
+                <button id="btn" style="position:fixed;left:0;top:0;width:240px;height:160px;"
+                  onclick="window.open('/popup', '_blank')">Open</button>
+                <img src="/cached-pixel.png" width="1" height="1">
+              </body>
+            </html>"#,
+        ),
+        "/popup" => HttpResponseSpec::html(
+            "<!DOCTYPE html><html><head><title>Popup OK</title></head><body>popup</body></html>",
+        ),
+        "/cached-pixel.png" => HttpResponseSpec::png_1x1(),
+        _ => HttpResponseSpec::not_found(),
+    });
+
+    let pixel_eval_count = Arc::new(AtomicUsize::new(0));
+    let pixel_eval_clone = pixel_eval_count.clone();
+
+    let privacy_server = PrivacyControlServer::bind().expect("bind PrivacyControlServer");
+    let privacy_name = privacy_server.server_name().to_owned();
+
+    let privacy_thread = thread::spawn(move || {
+        let rx = privacy_server.accept().expect("accept privacy client");
+        while let Ok(req) = rx.recv() {
+            match req {
+                PrivacyRequest::EvaluateOnly {
+                    url,
+                    resource_kind,
+                    reply_tx,
+                    ..
+                } => {
+                    if url.contains("/cached-pixel.png") {
+                        pixel_eval_clone.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let event = PrivacyFilterEvent {
+                        timestamp_ms: 0,
+                        url,
+                        source_host: "127.0.0.1".to_owned(),
+                        resource_kind,
+                        decision: PrivacyDecisionKind::Allowed,
+                        rule: None,
+                        source_list: None,
+                        latency_us: 5,
+                    };
+                    let _ = reply_tx.send(PrivacyResponse::Allow { event });
+                }
+                PrivacyRequest::CosmeticForUrl { reply_tx, .. } => {
+                    let _ = reply_tx.send(PrivacyResponse::CosmeticRules {
+                        css: String::new(),
+                        scriptlets: Vec::new(),
+                        generichide: false,
+                    });
+                }
+                PrivacyRequest::FilterHtml {
+                    html_bytes,
+                    reply_tx,
+                    ..
+                } => {
+                    let _ = reply_tx.send(PrivacyResponse::FilteredHtml {
+                        html_bytes,
+                        stripped_count: 0,
+                    });
+                }
+                PrivacyRequest::Shutdown => break,
+            }
+        }
+    });
+
+    let host = spawn_servo_host(true, Some(&privacy_name));
+    let tab1 = TabId::new();
+
+    host.shell
+        .tx
+        .send(ShellToEngine::Init {
+            tab_id: tab1,
+            container_id: ContainerId::default_container(),
+            viewport: ViewportSize::new(240, 160, 1.0),
+            theme: ResolvedTheme::Dark,
+            initial_url: server.url("/opener"),
+        })
+        .expect("Init /opener");
+
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(15), |m| {
+            matches!(
+                m,
+                EngineToShell::NavigationChanged { tab_id, nav }
+                    if *tab_id == tab1 && nav.title == "Opener" && !nav.is_loading
+            )
+        })
+        .is_some(),
+        "expected /opener load to complete"
+    );
+
+    assert_eq!(
+        pixel_eval_count.load(Ordering::Relaxed),
+        1,
+        "first load of /cached-pixel.png should query privacy broker once"
+    );
+
+    // Reload /opener -> /cached-pixel.png must hit the local privacy decision cache without IPC.
+    host.shell
+        .tx
+        .send(ShellToEngine::Reload { tab_id: tab1 })
+        .expect("Reload /opener");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(15), |m| {
+            matches!(
+                m,
+                EngineToShell::NavigationChanged { tab_id, nav }
+                    if *tab_id == tab1 && nav.title == "Opener" && !nav.is_loading
+            )
+        })
+        .is_some()
+    );
+    assert_eq!(
+        pixel_eval_count.load(Ordering::Relaxed),
+        1,
+        "repeated /cached-pixel.png load should use local privacy cache"
+    );
+
+    // UpdateCosmeticRules bumps policy_gen and invalidates cache.
+    host.shell
+        .tx
+        .send(ShellToEngine::UpdateCosmeticRules {
+            tab_id: tab1,
+            css: String::new(),
+            scriptlets: Vec::new(),
+        })
+        .expect("UpdateCosmeticRules");
+    host.shell
+        .tx
+        .send(ShellToEngine::Reload { tab_id: tab1 })
+        .expect("Reload after policy gen bump");
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(15), |m| {
+            matches!(
+                m,
+                EngineToShell::NavigationChanged { tab_id, nav }
+                    if *tab_id == tab1 && nav.title == "Opener" && !nav.is_loading
+            )
+        })
+        .is_some()
+    );
+    assert_eq!(
+        pixel_eval_count.load(Ordering::Relaxed),
+        2,
+        "UpdateCosmeticRules must invalidate local privacy cache"
+    );
+
+    // Click #btn to trigger window.open('/popup', '_blank') -> request_create_new -> OpenNewTabRequested.
+    for down in [true, false] {
+        let ev = if down {
+            InputEvent::PointerDown {
+                x: 60.0,
+                y: 40.0,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            }
+        } else {
+            InputEvent::PointerUp {
+                x: 60.0,
+                y: 40.0,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            }
+        };
+        host.shell
+            .tx
+            .send(ShellToEngine::Input {
+                tab_id: tab1,
+                event: ev,
+            })
+            .expect("click #btn");
+    }
+
+    assert!(
+        wait_for_event(&host.shell, Duration::from_secs(10), |m| {
+            matches!(
+                m,
+                EngineToShell::OpenNewTabRequested {
+                    parent_tab_id,
+                    child_tab_id: Some(_),
+                    url,
+                    ..
+                } if *parent_tab_id == tab1 && url.ends_with("/popup")
+            )
+        })
+        .is_some(),
+        "expected OpenNewTabRequested with child_tab_id for window.open('/popup')"
+    );
+
+    shutdown_and_assert_clean(host);
+    let _ = privacy_thread.join();
+}
+
+#[test]
+fn test_10_sandbox_self_test_succeeds_out_of_process() {
+    let bin = env!("CARGO_BIN_EXE_servo-host");
+    let output = Command::new(bin)
+        .args(["--sandbox-self-test", "--proxy-port", "55979"])
+        .output()
+        .expect("run servo-host --sandbox-self-test");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "servo-host --sandbox-self-test failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("servo-host sandbox-self-test PASS"),
+        "expected PASS line in stdout, got:\n{stdout}"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        assert!(stdout.contains("enforced=true"), "stdout:\n{stdout}");
+        assert!(stdout.contains("passwd_blocked=true"), "stdout:\n{stdout}");
+        assert!(stdout.contains("ssh_blocked=true"), "stdout:\n{stdout}");
+        assert!(
+            stdout.contains("direct_network_blocked=true"),
+            "stdout:\n{stdout}"
+        );
+    }
 }

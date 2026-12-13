@@ -55,3 +55,12 @@ pub struct CompositingStats {
     pub avg_present_us: u64,
     pub active_path: CompositingPath,
 }
+
+/// Triple-buffered swapchain and display-link frame pacing metrics emitted per tab/engine.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FramePacingMetrics {
+    pub dropped_busy_frames: u64,
+    pub triple_buffer_rotations: u64,
+    pub avg_frame_interval_us: u64,
+    pub p95_frame_interval_us: u64,
+}

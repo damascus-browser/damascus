@@ -1,15 +1,18 @@
 //! Layer-0 DNS Resolver & Bounded Post-CNAME Uncloaking (`hickory-resolver`).
 //!
 //! Chases `CNAME` chains returned in `CNAME` / `A` / `AAAA` DNS lookups up to
-//! [`MAX_CNAME_DEPTH`] (8 hops) with visited-set cycle detection and a bounded TTL cache.
+//! [`MAX_CNAME_DEPTH`] (8 hops) with visited-set cycle detection, a bounded TTL cache,
+//! and optional persistent SQLite backing via [`DnsCacheStore`].
 //! Includes a deterministic [`MockDnsLookup`] for offline testing.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use hickory_resolver::TokioResolver;
@@ -17,6 +20,8 @@ use hickory_resolver::config::ResolverConfig;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::rdata::CNAME;
 use hickory_resolver::proto::rr::{RData, RecordType};
+use rusqlite::{Connection, params};
+use tracing::warn;
 
 use crate::policy::normalize_host;
 
@@ -24,7 +29,11 @@ use crate::policy::normalize_host;
 pub const MAX_CNAME_DEPTH: usize = 8;
 
 const DEFAULT_CACHE_TTL_SECS: u32 = 60;
+const MIN_CACHE_TTL_SECS: u32 = 60;
+const MAX_CACHE_TTL_SECS: u32 = 3600;
 const MAX_CACHE_ENTRIES: usize = 16_384;
+const FLUSH_DEBOUNCE_DELAY: Duration = Duration::from_millis(200);
+const FLUSH_IMMEDIATE_BATCH: usize = 128;
 
 /// Result of a single-hop DNS lookup for `host`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -238,11 +247,313 @@ struct CachedResolution {
     expires_at: Instant,
 }
 
-/// Bounded CNAME-chasing uncloaker with cycle detection and TTL caching.
+#[derive(Debug, Clone)]
+struct PersistedEntry {
+    host: String,
+    chain: Vec<String>,
+    ips: Vec<IpAddr>,
+    cycle_detected: bool,
+    expires_at_epoch_s: i64,
+    updated_at_epoch_s: i64,
+}
+
+/// Persistent SQLite DNS/CNAME resolution cache (`<profile_root>/dns_cache.sqlite3`).
+pub struct DnsCacheStore {
+    conn: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for DnsCacheStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsCacheStore").finish()
+    }
+}
+
+impl DnsCacheStore {
+    /// Opens or creates the SQLite DNS cache at `path`, enabling WAL mode.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create DNS cache directory '{}'", parent.display())
+            })?;
+        }
+
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open DNS cache '{}'", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             CREATE TABLE IF NOT EXISTS dns_cache (
+                 host TEXT PRIMARY KEY NOT NULL,
+                 chain_json TEXT NOT NULL,
+                 ips_json TEXT NOT NULL,
+                 cycle_detected INTEGER NOT NULL,
+                 expires_at_epoch_s INTEGER NOT NULL,
+                 updated_at_epoch_s INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_dns_cache_expires ON dns_cache(expires_at_epoch_s);",
+        )
+        .context("failed to initialize dns_cache schema")?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn load_non_expired(&self, now_epoch_s: i64) -> Result<HashMap<String, CachedResolution>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = conn.execute(
+            "DELETE FROM dns_cache WHERE expires_at_epoch_s <= ?1",
+            params![now_epoch_s],
+        );
+
+        let mut stmt = conn.prepare(
+            "SELECT host, chain_json, ips_json, cycle_detected, expires_at_epoch_s
+             FROM dns_cache
+             WHERE expires_at_epoch_s > ?1
+             ORDER BY updated_at_epoch_s DESC
+             LIMIT ?2",
+        )?;
+
+        let mut rows = stmt.query(params![now_epoch_s, MAX_CACHE_ENTRIES as i64])?;
+        let now_instant = Instant::now();
+        let mut hydrated = HashMap::new();
+
+        while let Some(row) = rows.next()? {
+            let host: String = row.get(0)?;
+            let chain_json: String = row.get(1)?;
+            let ips_json: String = row.get(2)?;
+            let cycle_int: i64 = row.get(3)?;
+            let expires_at_epoch_s: i64 = row.get(4)?;
+
+            let Ok(chain) = serde_json::from_str::<Vec<String>>(&chain_json) else {
+                continue;
+            };
+            let Ok(ips) = serde_json::from_str::<Vec<IpAddr>>(&ips_json) else {
+                continue;
+            };
+            let remaining_secs = (expires_at_epoch_s - now_epoch_s).clamp(1, i64::from(MAX_CACHE_TTL_SECS));
+            hydrated.insert(
+                host,
+                CachedResolution {
+                    chain,
+                    ips,
+                    cycle_detected: cycle_int != 0,
+                    expires_at: now_instant + Duration::from_secs(remaining_secs as u64),
+                },
+            );
+        }
+
+        Ok(hydrated)
+    }
+
+    fn write_batch(&self, batch: &[PersistedEntry]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO dns_cache (host, chain_json, ips_json, cycle_detected, expires_at_epoch_s, updated_at_epoch_s)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(host) DO UPDATE SET
+                     chain_json = excluded.chain_json,
+                     ips_json = excluded.ips_json,
+                     cycle_detected = excluded.cycle_detected,
+                     expires_at_epoch_s = excluded.expires_at_epoch_s,
+                     updated_at_epoch_s = excluded.updated_at_epoch_s",
+            )?;
+
+            for entry in batch {
+                let chain_json = serde_json::to_string(&entry.chain)?;
+                let ips_json = serde_json::to_string(&entry.ips)?;
+                stmt.execute(params![
+                    entry.host,
+                    chain_json,
+                    ips_json,
+                    i64::from(entry.cycle_detected),
+                    entry.expires_at_epoch_s,
+                    entry.updated_at_epoch_s,
+                ])?;
+            }
+        }
+
+        // Enforce bounded disk capacity (`MAX_CACHE_ENTRIES`).
+        tx.execute(
+            "DELETE FROM dns_cache WHERE host IN (
+                 SELECT host FROM dns_cache
+                 ORDER BY updated_at_epoch_s DESC
+                 LIMIT -1 OFFSET ?1
+             )",
+            params![MAX_CACHE_ENTRIES as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn clear_all(&self) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute("DELETE FROM dns_cache", [])?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FlushQueue {
+    pending: HashMap<String, PersistedEntry>,
+    shutdown: bool,
+}
+
+struct FlushState {
+    queue: Mutex<FlushQueue>,
+    cvar: Condvar,
+}
+
+struct DnsCachePersistence {
+    store: Arc<DnsCacheStore>,
+    state: Arc<FlushState>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DnsCachePersistence {
+    fn open_and_hydrate(path: &Path) -> Result<(Arc<Self>, HashMap<String, CachedResolution>)> {
+        let store = Arc::new(DnsCacheStore::open(path)?);
+        let hydrated = store.load_non_expired(now_epoch_secs())?;
+        let state = Arc::new(FlushState {
+            queue: Mutex::new(FlushQueue::default()),
+            cvar: Condvar::new(),
+        });
+
+        let worker_store = Arc::clone(&store);
+        let worker_state = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("dns-cache-flusher".to_owned())
+            .spawn(move || Self::worker_loop(worker_store, worker_state))
+            .context("failed to spawn dns-cache-flusher thread")?;
+
+        let persistence = Arc::new(Self {
+            store,
+            state,
+            worker: Mutex::new(Some(handle)),
+        });
+
+        Ok((persistence, hydrated))
+    }
+
+    fn enqueue(&self, entry: PersistedEntry) {
+        let mut guard = self
+            .state
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.shutdown {
+            return;
+        }
+        guard.pending.insert(entry.host.clone(), entry);
+        self.state.cvar.notify_one();
+    }
+
+    fn flush_now(&self) -> Result<()> {
+        let batch: Vec<PersistedEntry> = {
+            let mut guard = self
+                .state
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.pending.drain().map(|(_, v)| v).collect()
+        };
+        self.store.write_batch(&batch)
+    }
+
+    fn clear(&self) -> Result<()> {
+        {
+            let mut guard = self
+                .state
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.pending.clear();
+        }
+        self.store.clear_all()
+    }
+
+    fn worker_loop(store: Arc<DnsCacheStore>, state: Arc<FlushState>) {
+        loop {
+            let batch: Vec<PersistedEntry> = {
+                let mut guard = state
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while guard.pending.is_empty() && !guard.shutdown {
+                    guard = state
+                        .cvar
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                if guard.pending.is_empty() && guard.shutdown {
+                    break;
+                }
+                if !guard.shutdown && guard.pending.len() < FLUSH_IMMEDIATE_BATCH {
+                    let (new_guard, _) = state
+                        .cvar
+                        .wait_timeout(guard, FLUSH_DEBOUNCE_DELAY)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = new_guard;
+                }
+                guard.pending.drain().map(|(_, v)| v).collect()
+            };
+
+            if !batch.is_empty()
+                && let Err(err) = store.write_batch(&batch)
+            {
+                warn!(?err, count = batch.len(), "failed to flush DNS cache batch");
+            }
+        }
+    }
+}
+
+impl Drop for DnsCachePersistence {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .state
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.shutdown = true;
+            self.state.cvar.notify_all();
+        }
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Bounded CNAME-chasing uncloaker with cycle detection, in-memory TTL cache, and optional
+/// persistent SQLite disk backing.
 #[derive(Clone)]
 pub struct DnsUncloaker {
     lookup: Arc<dyn DnsLookup>,
     cache: Arc<RwLock<HashMap<String, CachedResolution>>>,
+    ephemeral_cache: Arc<RwLock<HashMap<String, CachedResolution>>>,
+    persistence: Option<Arc<DnsCachePersistence>>,
 }
 
 impl std::fmt::Debug for DnsUncloaker {
@@ -254,6 +565,7 @@ impl std::fmt::Debug for DnsUncloaker {
             .len();
         f.debug_struct("DnsUncloaker")
             .field("cached_hosts", &cache_len)
+            .field("persistent", &self.persistence.is_some())
             .finish()
     }
 }
@@ -265,7 +577,37 @@ impl DnsUncloaker {
         Self {
             lookup,
             cache: Arc::new(RwLock::new(HashMap::new())),
+            ephemeral_cache: Arc::new(RwLock::new(HashMap::new())),
+            persistence: None,
         }
+    }
+
+    /// Creates an uncloaker backed by the live system [`HickoryDnsLookup`] and optional
+    /// persistent SQLite cache at `cache_path` (e.g. `<profile_root>/dns_cache.sqlite3`).
+    pub fn with_cache_path(cache_path: Option<PathBuf>) -> Result<Self> {
+        let lookup: Arc<dyn DnsLookup> = match HickoryDnsLookup::system() {
+            Ok(hickory) => Arc::new(hickory),
+            Err(_) => Arc::new(MockDnsLookup::new()),
+        };
+        Self::new_with_cache(lookup, cache_path)
+    }
+
+    /// Creates an uncloaker backed by `lookup` and optional persistent SQLite cache at `cache_path`,
+    /// hydrating up to `16_384` non-expired entries into memory on startup.
+    pub fn new_with_cache(lookup: Arc<dyn DnsLookup>, cache_path: Option<PathBuf>) -> Result<Self> {
+        let (persistence, hydrated) = match cache_path {
+            Some(path) => {
+                let (p, map) = DnsCachePersistence::open_and_hydrate(&path)?;
+                (Some(p), map)
+            }
+            None => (None, HashMap::new()),
+        };
+        Ok(Self {
+            lookup,
+            cache: Arc::new(RwLock::new(hydrated)),
+            ephemeral_cache: Arc::new(RwLock::new(HashMap::new())),
+            persistence,
+        })
     }
 
     /// Creates an uncloaker backed by the live system [`HickoryDnsLookup`].
@@ -280,14 +622,46 @@ impl DnsUncloaker {
         Self::new(Arc::new(mock))
     }
 
+    /// Creates an uncloaker backed by an offline [`MockDnsLookup`] and persistent SQLite cache.
+    pub fn with_mock_and_cache(mock: MockDnsLookup, cache_path: Option<PathBuf>) -> Result<Self> {
+        Self::new_with_cache(Arc::new(mock), cache_path)
+    }
+
+    /// Flushes any debounced persistent DNS cache entries to disk synchronously.
+    pub fn flush(&self) -> Result<()> {
+        if let Some(persistence) = &self.persistence {
+            persistence.flush_now()?;
+        }
+        Ok(())
+    }
+
     /// Non-blocking cache check returning a previously resolved CNAME chain if valid.
     #[must_use]
     pub fn cached_chain(&self, host: &str) -> Option<Vec<String>> {
+        self.cached_chain_for_container(host, false)
+    }
+
+    /// Non-blocking cache check returning a previously resolved CNAME chain for either
+    /// persistent or ephemeral container contexts (never persisting ephemeral data to disk).
+    #[must_use]
+    pub fn cached_chain_for_container(&self, host: &str, ephemeral: bool) -> Option<Vec<String>> {
         let normalized = normalize_host(host);
         if normalized.is_empty() {
             return None;
         }
         let now = Instant::now();
+        if ephemeral {
+            let eph_guard = self
+                .ephemeral_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = eph_guard
+                .get(&normalized)
+                .filter(|entry| entry.expires_at > now)
+            {
+                return Some(entry.chain.clone());
+            }
+        }
         let guard = self
             .cache
             .read()
@@ -304,7 +678,8 @@ impl DnsUncloaker {
         if normalized.is_empty() {
             return;
         }
-        self.insert_cache(
+        Self::insert_map(
+            &self.cache,
             normalized,
             CachedResolution {
                 chain,
@@ -315,17 +690,32 @@ impl DnsUncloaker {
         );
     }
 
-    /// Clears all cached DNS/CNAME entries.
+    /// Clears all cached DNS/CNAME entries (both in-memory and persistent disk cache).
     pub fn clear_cache(&self) {
         self.cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        self.ephemeral_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        if let Some(persistence) = &self.persistence
+            && let Err(err) = persistence.clear()
+        {
+            warn!(?err, "failed to clear persistent DNS cache");
+        }
     }
 
     /// Resolves `host` and iteratively chases `CNAME` records up to [`MAX_CNAME_DEPTH`] (8) hops
     /// with visited-set cycle detection.
     pub async fn resolve_chain(&self, host: &str) -> DnsResolution {
+        self.resolve_for_container(host, false).await
+    }
+
+    /// Resolves `host` for a container context. When `ephemeral == true`, results are NEVER
+    /// persisted to [`DnsCacheStore`] and never populate the shared persistent cache.
+    pub async fn resolve_for_container(&self, host: &str, ephemeral: bool) -> DnsResolution {
         let normalized = normalize_host(host);
         if normalized.is_empty() {
             return DnsResolution {
@@ -347,8 +737,12 @@ impl DnsUncloaker {
 
         let now = Instant::now();
         {
-            let guard = self
-                .cache
+            let target_map = if ephemeral {
+                &self.ephemeral_cache
+            } else {
+                &self.cache
+            };
+            let guard = target_map
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = guard.get(&normalized)
@@ -401,16 +795,34 @@ impl DnsUncloaker {
             current = next_target;
         }
 
-        let ttl = min_ttl.unwrap_or(DEFAULT_CACHE_TTL_SECS).clamp(1, 3600);
-        self.insert_cache(
-            normalized,
-            CachedResolution {
-                chain: chain.clone(),
-                ips: ips.clone(),
-                cycle_detected,
-                expires_at: Instant::now() + Duration::from_secs(u64::from(ttl)),
-            },
-        );
+        let ttl = min_ttl
+            .unwrap_or(DEFAULT_CACHE_TTL_SECS)
+            .clamp(MIN_CACHE_TTL_SECS, MAX_CACHE_TTL_SECS);
+        let entry = CachedResolution {
+            chain: chain.clone(),
+            ips: ips.clone(),
+            cycle_detected,
+            expires_at: Instant::now() + Duration::from_secs(u64::from(ttl)),
+        };
+
+        if ephemeral {
+            Self::insert_map(&self.ephemeral_cache, normalized, entry);
+        } else {
+            Self::insert_map(&self.cache, normalized.clone(), entry);
+            if let Some(persistence) = &self.persistence
+                && (!ips.is_empty() || chain.len() > 1)
+            {
+                let now_s = now_epoch_secs();
+                persistence.enqueue(PersistedEntry {
+                    host: normalized,
+                    chain: chain.clone(),
+                    ips: ips.clone(),
+                    cycle_detected,
+                    expires_at_epoch_s: now_s.saturating_add(i64::from(ttl)),
+                    updated_at_epoch_s: now_s,
+                });
+            }
+        }
 
         DnsResolution {
             chain,
@@ -420,9 +832,12 @@ impl DnsUncloaker {
         }
     }
 
-    fn insert_cache(&self, key: String, val: CachedResolution) {
-        let mut guard = self
-            .cache
+    fn insert_map(
+        cache: &RwLock<HashMap<String, CachedResolution>>,
+        key: String,
+        val: CachedResolution,
+    ) {
+        let mut guard = cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(&key) {
@@ -434,6 +849,12 @@ impl DnsUncloaker {
         }
         guard.insert(key, val);
     }
+}
+
+fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 #[cfg(test)]
@@ -476,5 +897,137 @@ mod tests {
         let res = uncloaker.resolve_chain("a.example").await;
         assert!(res.cycle_detected);
         assert_eq!(res.chain, vec!["a.example", "b.example", "c.example"]);
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_dns_cache_hydrates_across_restarts_and_excludes_ephemeral() {
+        let dir = TempDirGuard::new("dns-cache-test");
+        let db_path = dir.0.join("dns_cache.sqlite3");
+
+        // 1. First instance resolves persistent & ephemeral hosts, then drops (flushing to SQLite).
+        {
+            let mock = MockDnsLookup::new();
+            mock.add_cname("cdn.site.example", "edge.cdn.example", 120);
+            mock.add_ip(
+                "edge.cdn.example",
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                120,
+            );
+            mock.add_ip(
+                "secret.ephemeral.example",
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+                120,
+            );
+
+            let uncloaker = DnsUncloaker::with_mock_and_cache(mock, Some(db_path.clone()))
+                .expect("open persistent dns cache");
+
+            let normal = uncloaker.resolve_for_container("cdn.site.example", false).await;
+            assert!(!normal.from_cache);
+            assert_eq!(normal.chain, vec!["cdn.site.example", "edge.cdn.example"]);
+            assert_eq!(
+                normal.ips,
+                vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+            );
+
+            // Ephemeral query succeeds in-memory for the ephemeral container...
+            let eph = uncloaker
+                .resolve_for_container("secret.ephemeral.example", true)
+                .await;
+            assert!(!eph.from_cache);
+            let eph_cached = uncloaker
+                .resolve_for_container("secret.ephemeral.example", true)
+                .await;
+            assert!(eph_cached.from_cache);
+
+            // Drop triggers background flusher drain before joining.
+        }
+
+        // 2. Second instance with an EMPTY MockDnsLookup hydrates persistent host from disk in <1ms
+        //    and has ZERO trace of the ephemeral host.
+        let empty_mock = MockDnsLookup::new();
+        let restarted = DnsUncloaker::with_mock_and_cache(empty_mock, Some(db_path))
+            .expect("hydrate persistent dns cache");
+
+        let t0 = Instant::now();
+        let warm = restarted.resolve_chain("cdn.site.example").await;
+        let warm_elapsed = t0.elapsed();
+        assert!(warm.from_cache, "expected hydrated cache hit after restart");
+        assert_eq!(warm.chain, vec!["cdn.site.example", "edge.cdn.example"]);
+        assert_eq!(
+            warm.ips,
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+        );
+        assert!(
+            warm_elapsed < Duration::from_millis(1),
+            "warm DNS lookup took {:?}, expected <1ms",
+            warm_elapsed
+        );
+
+        let eph_after_restart = restarted.resolve_chain("secret.ephemeral.example").await;
+        assert!(!eph_after_restart.from_cache);
+        assert!(
+            eph_after_restart.ips.is_empty(),
+            "ephemeral DNS entry must NEVER persist to disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_dns_cache_skips_expired_rows_and_clamps_ttl() {
+        let dir = TempDirGuard::new("dns-cache-ttl");
+        let db_path = dir.0.join("dns_cache.sqlite3");
+
+        // Seed an expired row and a valid row directly in SQLite.
+        let store = DnsCacheStore::open(&db_path).expect("open store");
+        let now_s = now_epoch_secs();
+        store
+            .write_batch(&[
+                PersistedEntry {
+                    host: "expired.example".to_owned(),
+                    chain: vec!["expired.example".to_owned()],
+                    ips: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
+                    cycle_detected: false,
+                    expires_at_epoch_s: now_s - 5,
+                    updated_at_epoch_s: now_s - 65,
+                },
+                PersistedEntry {
+                    host: "fresh.example".to_owned(),
+                    chain: vec!["fresh.example".to_owned()],
+                    ips: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))],
+                    cycle_detected: false,
+                    expires_at_epoch_s: now_s + 180,
+                    updated_at_epoch_s: now_s,
+                },
+            ])
+            .expect("seed store");
+        drop(store);
+
+        let uncloaker =
+            DnsUncloaker::with_mock_and_cache(MockDnsLookup::new(), Some(db_path)).expect("hydrate");
+        let expired = uncloaker.resolve_chain("expired.example").await;
+        assert!(!expired.from_cache);
+        assert!(expired.ips.is_empty());
+
+        let fresh = uncloaker.resolve_chain("fresh.example").await;
+        assert!(fresh.from_cache);
+        assert_eq!(fresh.ips, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))]);
     }
 }

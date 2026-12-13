@@ -43,6 +43,7 @@ servo = { version = "0.9.0", default-features = false, features = [
     "harfrust",
 ] }
 surfman = "0.14.0"
+tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"

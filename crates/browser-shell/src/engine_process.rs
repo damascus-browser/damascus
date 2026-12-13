@@ -4,7 +4,8 @@
 
 use anyhow::{Context, Result};
 use browser_core::{
-    ContainerId, EngineKind, InputEvent, MediaCommand, ResolvedTheme, TabId, ViewportSize,
+    ContainerId, ContextMenuActionKind, EngineKind, FindInPageQuery, InputEvent, MediaCommand,
+    ResolvedTheme, TabId, ViewportSize,
 };
 use browser_ipc::{
     EngineControlServer, EngineToShell, PrivacyControlServer, ShellControlChannel, ShellToEngine,
@@ -69,6 +70,7 @@ impl EngineSelection {
 /// Shared privacy supervision services (`PrivacyBroker` + loopback `PrivacyBrokerProxy`).
 pub struct PrivacyRuntime {
     pub broker: Arc<RwLock<PrivacyBroker>>,
+    pub proxy: PrivacyBrokerProxy,
     pub proxy_addr: SocketAddr,
     proxy_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     proxy_thread: Option<JoinHandle<()>>,
@@ -76,15 +78,41 @@ pub struct PrivacyRuntime {
 
 impl PrivacyRuntime {
     /// Initializes `PrivacyBroker::with_default_bundled_lists()` and starts the loopback
-    /// HTTP/CONNECT proxy on a background Tokio runtime thread.
+    /// HTTP/CONNECT proxy on a background Tokio runtime thread (in-memory DNS cache only).
+    #[allow(dead_code)]
     pub fn start_default() -> Result<Self> {
-        let broker = Arc::new(RwLock::new(PrivacyBroker::with_default_bundled_lists()));
-        Self::start_with_broker(broker)
+        Self::start_with_profile(None)
+    }
+
+    /// Initializes `PrivacyBroker::with_default_bundled_lists()`, enables persistent
+    /// `<profile_dir>/dns_cache.sqlite3` when `profile_dir` is `Some`, and starts the loopback
+    /// HTTP/CONNECT proxy.
+    pub fn start_with_profile(profile_dir: Option<&Path>) -> Result<Self> {
+        let mut broker = PrivacyBroker::with_default_bundled_lists();
+        if let Some(dir) = profile_dir {
+            if let Err(err) = std::fs::create_dir_all(dir) {
+                warn!(
+                    ?err,
+                    dir = %dir.display(),
+                    "failed to create profile directory for persistent DNS cache"
+                );
+            } else {
+                let dns_cache_path = dir.join("dns_cache.sqlite3");
+                if let Err(err) = broker.enable_dns_cache(dns_cache_path.clone()) {
+                    warn!(
+                        ?err,
+                        path = %dns_cache_path.display(),
+                        "failed to enable persistent DNS cache"
+                    );
+                }
+            }
+        }
+        Self::start_with_broker(Arc::new(RwLock::new(broker)))
     }
 
     /// Starts the loopback proxy backed by a caller-supplied `Arc<RwLock<PrivacyBroker>>`.
     pub fn start_with_broker(broker: Arc<RwLock<PrivacyBroker>>) -> Result<Self> {
-        let (addr_tx, addr_rx) = mpsc::channel::<Result<SocketAddr>>();
+        let (addr_tx, addr_rx) = mpsc::channel::<Result<(PrivacyBrokerProxy, SocketAddr)>>();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let broker_for_proxy = Arc::clone(&broker);
 
@@ -104,9 +132,9 @@ impl PrivacyRuntime {
                 };
 
                 rt.block_on(async move {
-                    match PrivacyBrokerProxy::start_with_shutdown(broker_for_proxy).await {
-                        Ok((addr, inner_shutdown)) => {
-                            let _ = addr_tx.send(Ok(addr));
+                    match PrivacyBrokerProxy::start_handle(broker_for_proxy).await {
+                        Ok((proxy, addr, inner_shutdown)) => {
+                            let _ = addr_tx.send(Ok((proxy, addr)));
                             let _ = (&mut stop_rx).await;
                             let _ = inner_shutdown.send(());
                         }
@@ -118,7 +146,7 @@ impl PrivacyRuntime {
             })
             .context("failed to spawn privacy-broker-proxy thread")?;
 
-        let proxy_addr = addr_rx
+        let (proxy, proxy_addr) = addr_rx
             .recv()
             .context("privacy-broker-proxy thread exited before binding")??;
 
@@ -126,15 +154,25 @@ impl PrivacyRuntime {
 
         Ok(Self {
             broker,
+            proxy,
             proxy_addr,
             proxy_shutdown_tx: Some(stop_tx),
             proxy_thread: Some(proxy_thread),
         })
     }
+
+    /// Binds (or returns the existing) isolated loopback proxy address dedicated to `container_id`.
+    pub fn bind_container_proxy_addr(&self, container_id: ContainerId) -> Result<SocketAddr> {
+        let port = self.proxy.bind_container_port_blocking(container_id)?;
+        Ok(SocketAddr::from(([127, 0, 0, 1], port)))
+    }
 }
 
 impl Drop for PrivacyRuntime {
     fn drop(&mut self) {
+        if let Ok(guard) = self.broker.read() {
+            let _ = guard.flush_dns_cache();
+        }
         if let Some(tx) = self.proxy_shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -142,6 +180,44 @@ impl Drop for PrivacyRuntime {
             let _ = handle.join();
         }
     }
+}
+
+/// Async wake sender signaled immediately by `engine-control-rx` and `engine-surface-rx`.
+#[derive(Clone, Debug)]
+pub struct WakeTx(tokio::sync::mpsc::UnboundedSender<()>);
+
+impl WakeTx {
+    /// Signals the shell event loop that new IPC events or zero-copy frames are ready.
+    pub fn notify(&self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Async wake receiver awaited by `browser-shell`'s display-link presentation loop.
+#[derive(Debug)]
+#[allow(dead_code)] // M0 frozen interface for M3
+pub struct WakeRx(tokio::sync::mpsc::UnboundedReceiver<()>);
+
+#[allow(dead_code)] // M0 frozen interface for M3
+impl WakeRx {
+    /// Waits asynchronously until at least one engine IPC event or surface frame arrives.
+    pub async fn recv(&mut self) -> Option<()> {
+        self.0.recv().await
+    }
+
+    /// Drains any coalesced extra wakeups without blocking.
+    pub fn try_recv(
+        &mut self,
+    ) -> std::result::Result<(), tokio::sync::mpsc::error::TryRecvError> {
+        self.0.try_recv()
+    }
+}
+
+/// Allocates a paired [`WakeTx`] and [`WakeRx`] for event-driven shell wakeup.
+#[must_use]
+pub fn wake_channel() -> (WakeTx, WakeRx) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    (WakeTx(tx), WakeRx(rx))
 }
 
 /// Parameters for spawning an out-of-process renderer daemon.
@@ -154,6 +230,7 @@ pub struct EngineSpawnConfig {
     pub initial_url: String,
     pub privacy_broker: Option<Arc<RwLock<PrivacyBroker>>>,
     pub privacy_proxy_addr: Option<SocketAddr>,
+    pub wake_tx: Option<WakeTx>,
 }
 
 /// Handle to a single live out-of-process renderer daemon (`servo-host` or `engine-host`).
@@ -168,12 +245,93 @@ pub struct EngineProcess {
     #[cfg(target_os = "macos")]
     surface_thread: Option<JoinHandle<()>>,
     privacy_thread: Option<JoinHandle<()>>,
+    _ephemeral_dir: Option<tempfile::TempDir>,
+}
+
+fn should_enable_sandbox() -> bool {
+    if let Ok(val) = std::env::var("RUST_BROWSER_NO_SANDBOX")
+        && (val == "1" || val.eq_ignore_ascii_case("true"))
+    {
+        return false;
+    }
+    !std::env::args().any(|arg| arg == "--no-sandbox")
+}
+
+fn should_mute_audio(explicit_mute: bool) -> bool {
+    if explicit_mute {
+        return true;
+    }
+    if let Ok(val) = std::env::var("RUST_BROWSER_MUTE_AUDIO") {
+        if val == "0" || val.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if val == "1" || val.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    if cfg!(test) {
+        return true;
+    }
+    std::env::args().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--mute-audio" | "--smoke-test" | "--capture-scenario" | "--bench-json"
+        )
+    })
+}
+
+fn default_app_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(home).join("Library/Application Support/rust-browser");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("rust-browser");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(home).join(".local/share/rust-browser");
+        }
+    }
+    std::env::temp_dir().join("rust-browser-data")
+}
+
+fn sanitize_container_dir_name(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "default".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn container_profile_dir(app_data_dir: &Path, container_id: &ContainerId) -> PathBuf {
+    app_data_dir
+        .join("containers")
+        .join(sanitize_container_dir_name(container_id.as_str()))
 }
 
 impl EngineProcess {
     /// Binds IPC servers, spawns `servo-host` (or `engine-host`), completes the control
     /// handshake, starts per-process privacy IPC supervision, and sends `ShellToEngine::Init`.
+    #[allow(dead_code)]
     pub fn spawn(cfg: EngineSpawnConfig) -> Result<Self> {
+        Self::spawn_with_audio_mute(cfg, false)
+    }
+
+    pub(crate) fn spawn_with_audio_mute(cfg: EngineSpawnConfig, mute_audio: bool) -> Result<Self> {
         let EngineSpawnConfig {
             selection,
             container_id,
@@ -183,6 +341,7 @@ impl EngineProcess {
             initial_url,
             privacy_broker,
             privacy_proxy_addr,
+            wake_tx,
         } = cfg;
         let control_server = EngineControlServer::bind()?;
 
@@ -197,6 +356,34 @@ impl EngineProcess {
         #[cfg(target_os = "macos")]
         cmd.arg("--surface-server")
             .arg(surface_receiver.service_name());
+
+        let sandbox_enabled = should_enable_sandbox();
+        if sandbox_enabled {
+            cmd.arg("--sandbox");
+        }
+
+        if should_mute_audio(mute_audio) {
+            cmd.env("GST_AUDIO_SINK", "fakesink");
+            cmd.env("GST_PLUGIN_FEATURE_RANK", "osxaudiosink:NONE,fakesink:MAX");
+            cmd.env("RUST_BROWSER_MUTE_AUDIO", "1");
+        }
+
+        let ephemeral_dir = if container_id.is_ephemeral() {
+            let temp_dir = tempfile::Builder::new()
+                .prefix("rust-browser-ephemeral-")
+                .tempdir()
+                .context("failed to create ephemeral container temp dir")?;
+            cmd.arg("--ephemeral");
+            cmd.arg("--container-dir").arg(temp_dir.path());
+            Some(temp_dir)
+        } else {
+            let dir = container_profile_dir(&default_app_data_dir(), &container_id);
+            std::fs::create_dir_all(&dir).with_context(|| {
+                format!("failed to create container directory '{}'", dir.display())
+            })?;
+            cmd.arg("--container-dir").arg(&dir);
+            None
+        };
 
         // Propagate GStreamer plugin & dynamic library paths for `servo-host` media playback.
         if selection == EngineSelection::Servo {
@@ -233,32 +420,35 @@ impl EngineProcess {
         }
 
         let mut privacy_thread = None;
-        if selection == EngineSelection::Servo {
-            if let Some(broker) = privacy_broker {
-                let privacy_server = PrivacyControlServer::bind()?;
-                cmd.arg("--privacy-server")
-                    .arg(privacy_server.server_name());
-                let stop_flag = Arc::new(AtomicBool::new(false));
-                let _stop_clone = Arc::clone(&stop_flag);
-                let handle = thread::Builder::new()
-                    .name(format!("privacy-ipc-{}", container_id.as_str()))
-                    .spawn(move || {
-                        let Ok(rx) = privacy_server.accept() else {
-                            return;
-                        };
-                        while let Ok(req) = rx.recv() {
-                            let mut guard = broker
-                                .write()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if !guard.handle_ipc_request(req) {
-                                break;
-                            }
+        if selection == EngineSelection::Servo
+            && let Some(broker) = privacy_broker
+        {
+            let privacy_server = PrivacyControlServer::bind()?;
+            cmd.arg("--privacy-server")
+                .arg(privacy_server.server_name());
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let _stop_clone = Arc::clone(&stop_flag);
+            let handle = thread::Builder::new()
+                .name(format!("privacy-ipc-{}", container_id.as_str()))
+                .spawn(move || {
+                    let Ok(rx) = privacy_server.accept() else {
+                        return;
+                    };
+                    while let Ok(req) = rx.recv() {
+                        let mut guard = broker
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !guard.handle_ipc_request(req) {
+                            break;
                         }
-                    })
-                    .context("failed to spawn privacy IPC thread")?;
-                privacy_thread = Some(handle);
-            }
-            if let Some(addr) = privacy_proxy_addr {
+                    }
+                })
+                .context("failed to spawn privacy IPC thread")?;
+            privacy_thread = Some(handle);
+        }
+        if let Some(addr) = privacy_proxy_addr {
+            cmd.arg("--proxy-port").arg(addr.port().to_string());
+            if selection == EngineSelection::Servo {
                 cmd.arg("--privacy-proxy").arg(addr.to_string());
             }
         }
@@ -294,12 +484,17 @@ impl EngineProcess {
 
         let stop = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = mpsc::channel();
+        let control_wake_tx = wake_tx.clone();
         let event_thread = thread::Builder::new()
             .name("engine-control-rx".into())
             .spawn(move || {
                 while let Ok(msg) = control_rx.recv() {
                     let is_shutdown = matches!(msg, EngineToShell::ShutdownAck);
-                    if event_tx.send(msg).is_err() || is_shutdown {
+                    let send_err = event_tx.send(msg).is_err();
+                    if let Some(ref wake) = control_wake_tx {
+                        wake.notify();
+                    }
+                    if send_err || is_shutdown {
                         break;
                     }
                 }
@@ -311,13 +506,19 @@ impl EngineProcess {
         #[cfg(target_os = "macos")]
         let surface_stop = Arc::clone(&stop);
         #[cfg(target_os = "macos")]
+        let surface_wake_tx = wake_tx;
+        #[cfg(target_os = "macos")]
         let surface_thread = thread::Builder::new()
             .name("engine-surface-rx".into())
             .spawn(move || {
                 while !surface_stop.load(Ordering::Acquire) {
                     match surface_receiver.recv_timeout(Some(Duration::from_millis(100))) {
                         Ok(Some(frame)) => {
-                            if surface_tx.send(frame).is_err() {
+                            let send_err = surface_tx.send(frame).is_err();
+                            if let Some(ref wake) = surface_wake_tx {
+                                wake.notify();
+                            }
+                            if send_err {
                                 break;
                             }
                         }
@@ -346,6 +547,7 @@ impl EngineProcess {
             #[cfg(target_os = "macos")]
             surface_thread: Some(surface_thread),
             privacy_thread,
+            _ephemeral_dir: ephemeral_dir,
         })
     }
 
@@ -390,20 +592,26 @@ pub struct EngineSupervisor {
     selection: EngineSelection,
     privacy: PrivacyRuntime,
     processes: HashMap<ContainerId, EngineProcess>,
+    container_proxy_ports: HashMap<ContainerId, u16>,
     tab_containers: HashMap<TabId, ContainerId>,
     active_tab_id: TabId,
     viewport: ViewportSize,
     theme: ResolvedTheme,
+    mute_audio: bool,
     event_tx: Sender<EngineToShell>,
     pub event_rx: Receiver<EngineToShell>,
     #[cfg(target_os = "macos")]
     surface_tx: Sender<ReceivedSurfaceFrame>,
     #[cfg(target_os = "macos")]
     pub surface_rx: Receiver<ReceivedSurfaceFrame>,
+    wake_tx: WakeTx,
+    #[allow(dead_code)] // M0 frozen interface for M3
+    wake_rx: Option<WakeRx>,
 }
 
 impl EngineSupervisor {
-    /// Starts the shared [`PrivacyRuntime`] and spawns the initial renderer process.
+    /// Starts the shared [`PrivacyRuntime`] (with default profile DNS cache) and spawns the initial renderer process.
+    #[allow(dead_code)]
     pub fn start(
         selection: EngineSelection,
         initial_tab: TabId,
@@ -412,29 +620,110 @@ impl EngineSupervisor {
         theme: ResolvedTheme,
         initial_url: String,
     ) -> Result<Self> {
-        let privacy = PrivacyRuntime::start_default()?;
+        let default_profile = default_app_data_dir().join("profile");
+        Self::start_with_profile(
+            selection,
+            initial_tab,
+            initial_container,
+            viewport,
+            theme,
+            initial_url,
+            Some(&default_profile),
+            false,
+        )
+    }
+
+    /// Starts [`PrivacyRuntime`] with an explicit profile directory (enabling `<profile_dir>/dns_cache.sqlite3`
+    /// when `Some`), optional headless audio muting (`GST_AUDIO_SINK=fakesink`), and spawns the initial renderer process.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_profile(
+        selection: EngineSelection,
+        initial_tab: TabId,
+        initial_container: ContainerId,
+        viewport: ViewportSize,
+        theme: ResolvedTheme,
+        initial_url: String,
+        profile_dir: Option<&Path>,
+        mute_audio: bool,
+    ) -> Result<Self> {
+        let privacy = PrivacyRuntime::start_with_profile(profile_dir)?;
         let (event_tx, event_rx) = mpsc::channel();
         #[cfg(target_os = "macos")]
         let (surface_tx, surface_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = wake_channel();
 
         let mut supervisor = Self {
             selection,
             privacy,
             processes: HashMap::new(),
+            container_proxy_ports: HashMap::new(),
             tab_containers: HashMap::new(),
             active_tab_id: initial_tab,
             viewport,
             theme,
+            mute_audio: should_mute_audio(mute_audio),
             event_tx,
             event_rx,
             #[cfg(target_os = "macos")]
             surface_tx,
             #[cfg(target_os = "macos")]
             surface_rx,
+            wake_tx,
+            wake_rx: Some(wake_rx),
         };
 
         supervisor.spawn_tab(initial_tab, initial_container, theme, initial_url)?;
         Ok(supervisor)
+    }
+
+    /// Returns the loopback proxy port bound for `container_id`, binding one on demand if needed.
+    #[must_use]
+    pub fn container_proxy_port(&self, container_id: &ContainerId) -> Option<u16> {
+        if let Some(&port) = self.container_proxy_ports.get(container_id) {
+            return Some(port);
+        }
+        self.privacy
+            .bind_container_proxy_addr(container_id.clone())
+            .ok()
+            .map(|addr| addr.port())
+            .or(Some(self.privacy.proxy_addr.port()))
+    }
+
+    /// Associates an auxiliary `WebView` (`child_tab_id`) created inside `parent_tab_id`'s renderer
+    /// process with the parent's [`ContainerId`] so subsequent commands route to it cleanly.
+    pub fn register_auxiliary_tab(&mut self, parent_tab_id: TabId, child_tab_id: TabId) {
+        if let Some(cid) = self.tab_containers.get(&parent_tab_id).cloned() {
+            self.tab_containers.insert(child_tab_id, cid);
+        } else {
+            warn!(
+                %parent_tab_id,
+                %child_tab_id,
+                "register_auxiliary_tab called with unknown parent_tab_id"
+            );
+        }
+    }
+
+    /// Controls whether spawned renderer processes silence audio via `GST_AUDIO_SINK=fakesink`
+    /// and `RUST_BROWSER_MUTE_AUDIO=1` (and updates active tabs).
+    pub fn set_mute_audio(&mut self, mute: bool) {
+        self.mute_audio = mute;
+        let tab_ids: Vec<TabId> = self.tab_containers.keys().copied().collect();
+        for tab_id in tab_ids {
+            self.set_muted(tab_id, mute);
+        }
+    }
+
+    /// Takes ownership of the [`WakeRx`] signaled whenever an engine control event or frame arrives.
+    #[allow(dead_code)] // M0 frozen interface for M3
+    pub fn take_wake_rx(&mut self) -> Option<WakeRx> {
+        self.wake_rx.take()
+    }
+
+    /// Returns a clone of the [`WakeTx`] notifier wired to all supervised child processes.
+    #[must_use]
+    #[allow(dead_code)] // M0 frozen interface for M3
+    pub fn wake_tx(&self) -> WakeTx {
+        self.wake_tx.clone()
     }
 
     #[must_use]
@@ -475,16 +764,36 @@ impl EngineSupervisor {
                 initial_url,
             });
         } else {
-            let proc = EngineProcess::spawn(EngineSpawnConfig {
-                selection: self.selection,
-                container_id: container_id.clone(),
-                tab_id,
-                viewport: self.viewport,
-                theme,
-                initial_url,
-                privacy_broker: Some(Arc::clone(&self.privacy.broker)),
-                privacy_proxy_addr: Some(self.privacy.proxy_addr),
-            })?;
+            let container_proxy_addr = match self
+                .privacy
+                .bind_container_proxy_addr(container_id.clone())
+            {
+                Ok(addr) => addr,
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        container = container_id.as_str(),
+                        "failed to bind per-container proxy port; falling back to shared proxy port"
+                    );
+                    self.privacy.proxy_addr
+                }
+            };
+            self.container_proxy_ports
+                .insert(container_id.clone(), container_proxy_addr.port());
+            let proc = EngineProcess::spawn_with_audio_mute(
+                EngineSpawnConfig {
+                    selection: self.selection,
+                    container_id: container_id.clone(),
+                    tab_id,
+                    viewport: self.viewport,
+                    theme,
+                    initial_url,
+                    privacy_broker: Some(Arc::clone(&self.privacy.broker)),
+                    privacy_proxy_addr: Some(container_proxy_addr),
+                    wake_tx: Some(self.wake_tx.clone()),
+                },
+                self.mute_audio,
+            )?;
             self.processes.insert(container_id.clone(), proc);
         }
         self.tab_containers.insert(tab_id, container_id);
@@ -595,6 +904,64 @@ impl EngineSupervisor {
         }
     }
 
+    #[allow(dead_code)] // M0 frozen interface for M3
+    pub fn set_zoom(&self, tab_id: TabId, zoom_factor: f32) {
+        if let Some(proc) = self.process_for_tab(tab_id) {
+            proc.send(ShellToEngine::SetZoom {
+                tab_id,
+                zoom_factor,
+            });
+        }
+    }
+
+    #[allow(dead_code)] // M0 frozen interface for M3
+    pub fn find_in_page(&self, tab_id: TabId, query: FindInPageQuery) {
+        if let Some(proc) = self.process_for_tab(tab_id) {
+            proc.send(ShellToEngine::FindInPage { tab_id, query });
+        }
+    }
+
+    #[allow(dead_code)] // M0 frozen interface for M3
+    pub fn clear_find_in_page(&self, tab_id: TabId) {
+        if let Some(proc) = self.process_for_tab(tab_id) {
+            proc.send(ShellToEngine::ClearFindInPage { tab_id });
+        }
+    }
+
+    #[allow(dead_code)] // M0 frozen interface for M3
+    pub fn request_context_menu(&self, tab_id: TabId, x: f32, y: f32) {
+        if let Some(proc) = self.process_for_tab(tab_id) {
+            proc.send(ShellToEngine::RequestContextMenu { tab_id, x, y });
+        }
+    }
+
+    #[allow(dead_code)] // M0 frozen interface for M3
+    pub fn context_menu_action(&self, tab_id: TabId, action: ContextMenuActionKind) {
+        if let Some(proc) = self.process_for_tab(tab_id) {
+            proc.send(ShellToEngine::ContextMenuAction { tab_id, action });
+        }
+    }
+
+    #[allow(dead_code)] // M0 frozen interface for M3
+    pub fn trigger_download(
+        &self,
+        tab_id: Option<TabId>,
+        url: impl Into<String>,
+        suggested_filename: Option<String>,
+    ) {
+        let target_proc = tab_id
+            .and_then(|id| self.process_for_tab(id))
+            .or_else(|| self.process_for_tab(self.active_tab_id))
+            .or_else(|| self.processes.values().next());
+        if let Some(proc) = target_proc {
+            proc.send(ShellToEngine::TriggerDownload {
+                tab_id,
+                url: url.into(),
+                suggested_filename,
+            });
+        }
+    }
+
     /// Drains IPC events and zero-copy surface frames from all container processes into the
     /// supervisor's unified channels, filtering stale background frames.
     pub fn drain_processes(&self) {
@@ -626,10 +993,11 @@ impl EngineSupervisor {
 /// Resolves the renderer executable path (`servo-host` by default; `engine-host` when selected).
 ///
 /// Checks:
-/// 1. Sibling next to `current_exe()`
-/// 2. Workspace sibling `engines/servo-host/target/{debug,release}/servo-host` or
+/// 1. macOS `.app` bundle helper `<exe_dir>/../Helpers/<bin>`
+/// 2. Sibling next to `current_exe()` (`<exe_dir>/<bin>`)
+/// 3. Workspace sibling `engines/servo-host/target/{debug,release}/servo-host` or
 ///    `target/{debug,release}/engine-host`
-/// 3. Fallback to binary name on `PATH`
+/// 4. Fallback to binary name on `PATH`
 #[must_use]
 pub fn resolve_engine_binary(selection: EngineSelection) -> PathBuf {
     let exe_dir = std::env::current_exe()
@@ -651,6 +1019,12 @@ fn resolve_engine_binary_with_roots(
     };
 
     if let Some(dir) = exe_dir {
+        if let Some(contents_dir) = dir.parent() {
+            let bundle_helper = contents_dir.join("Helpers").join(bin_name);
+            if bundle_helper.is_file() {
+                return bundle_helper;
+            }
+        }
         let sibling = dir.join(bin_name);
         if sibling.is_file() {
             return sibling;
@@ -777,7 +1151,76 @@ mod tests {
         let runtime = PrivacyRuntime::start_default().expect("start PrivacyRuntime");
         assert_eq!(runtime.proxy_addr.ip().to_string(), "127.0.0.1");
         assert_ne!(runtime.proxy_addr.port(), 0);
+        let work_addr = runtime
+            .bind_container_proxy_addr(ContainerId::work())
+            .expect("bind per-container proxy port");
+        assert_eq!(work_addr.ip().to_string(), "127.0.0.1");
+        assert_ne!(work_addr.port(), 0);
+        assert_ne!(work_addr.port(), runtime.proxy_addr.port());
         let stats = runtime.broker.read().unwrap().stats();
         assert_eq!(stats.total_requests, 0);
+    }
+
+    #[test]
+    fn privacy_runtime_start_with_profile_enables_persistent_dns_cache() {
+        let tmp = std::env::temp_dir().join(format!("rust-browser-dnscache-{}", Uuid::new_v4()));
+        let runtime = PrivacyRuntime::start_with_profile(Some(&tmp))
+            .expect("start PrivacyRuntime with profile");
+        assert!(
+            tmp.join("dns_cache.sqlite3").exists(),
+            "expected persistent dns_cache.sqlite3 to be created in profile dir"
+        );
+        drop(runtime);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_engine_binary_prioritizes_app_bundle_helpers_dir() {
+        let tmp = std::env::temp_dir().join(format!("rust-browser-bundle-{}", Uuid::new_v4()));
+        let crate_dir = tmp.join("crates/browser-shell");
+        let macos_dir = tmp.join("RustBrowser.app/Contents/MacOS");
+        let helpers_dir = tmp.join("RustBrowser.app/Contents/Helpers");
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::create_dir_all(&macos_dir).unwrap();
+        fs::create_dir_all(&helpers_dir).unwrap();
+
+        let servo_bin_name = if cfg!(windows) {
+            "servo-host.exe"
+        } else {
+            "servo-host"
+        };
+        let sibling_bin = macos_dir.join(servo_bin_name);
+        let helper_bin = helpers_dir.join(servo_bin_name);
+        fs::write(&sibling_bin, b"sibling").unwrap();
+        fs::write(&helper_bin, b"helper").unwrap();
+
+        let resolved = resolve_engine_binary_with_roots(
+            EngineSelection::Servo,
+            Some(&macos_dir),
+            &crate_dir,
+        );
+        assert_eq!(resolved, helper_bin);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn container_dir_sanitization_blocks_traversal() {
+        let base = Path::new("/tmp/app-data");
+        let dir = container_profile_dir(base, &ContainerId::new("../../etc/passwd"));
+        assert_eq!(dir, Path::new("/tmp/app-data/containers/______etc_passwd"));
+        let default_dir = container_profile_dir(base, &ContainerId::new(""));
+        assert_eq!(default_dir, Path::new("/tmp/app-data/containers/default"));
+    }
+
+    #[test]
+    fn wake_channel_signals_and_drains_cleanly() {
+        let (tx, mut rx) = wake_channel();
+        assert!(rx.try_recv().is_err());
+        tx.notify();
+        tx.notify();
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
     }
 }

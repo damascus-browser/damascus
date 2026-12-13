@@ -1,0 +1,25 @@
+{
+  "steps": [
+    { "action": "mute_tab", "muted": true },
+    { "action": "wait_ms", "ms": 300 },
+    {
+      "action": "navigate",
+      "url": "data:text/html,<title>Local Bench</title><style>body{font-family:sans-serif;background:%230f172a;color:%23e2e8f0;padding:24px}.card{height:110px;background:%231e293b;margin:10px 0;padding:12px;border-radius:8px}</style><h1>Rust Browser Local Benchmark</h1><div id='c'></div><script>const c=document.getElementById('c');for(let i=0;i<60;i++){const d=document.createElement('div');d.className='card';d.textContent='Card '+i;c.appendChild(d);}</script>"
+    },
+    { "action": "wait_for_frames", "min_frames": 1, "timeout_ms": 8000 },
+    { "action": "wait_ms", "ms": 300 },
+    { "action": "scroll", "delta_x": 0.0, "delta_y": -180.0 },
+    { "action": "wait_ms", "ms": 16 },
+    { "action": "scroll", "delta_x": 0.0, "delta_y": -180.0 },
+    { "action": "wait_ms", "ms": 16 },
+    { "action": "scroll", "delta_x": 0.0, "delta_y": -180.0 },
+    { "action": "wait_ms", "ms": 16 },
+    { "action": "scroll", "delta_x": 0.0, "delta_y": -180.0 },
+    { "action": "wait_ms", "ms": 16 },
+    { "action": "scroll", "delta_x": 0.0, "delta_y": -180.0 },
+    { "action": "wait_ms", "ms": 16 },
+    { "action": "scroll", "delta_x": 0.0, "delta_y": -180.0 },
+    { "action": "wait_ms", "ms": 200 },
+    { "action": "quit" }
+  ]
+}
