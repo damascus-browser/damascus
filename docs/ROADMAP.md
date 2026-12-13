@@ -6,89 +6,69 @@ Target horizon for a 1–2 engineer team: incremental, benchmark-gated passes bu
 
 ## Completed: Milestone 0 (macOS Spikes 1 & 3) & Pass 1 — Daily-Driver Essentials, YouTube Fix, Benchmarks & Seatbelt Sandbox
 
-**Status:** **Completed & Verified** (`git` baseline `6c4b091` + Pass 1 milestone `bd6565e`; `scripts/check_licenses.py` passing `AGPL-3.0-only` across 7 first-party crates and 1,200 third-party crate versions).
+**Status:** **Completed & Verified** (`6c4b091` baseline, `bd6565e` Pass 1, `bb74bc9` doc sync).
+
+- Out-of-process zero-copy `32BGRA` `IOSurface` → `CALayer` inside `gpui::NativeView` (`readbacks=0`), `WindowBackgroundAppearance::Blurred`, native `NSMenu`, `Cmd+Shift+P` Command Palette.
+- macOS Seatbelt SBPL renderer sandboxing (`crates/browser-ipc/src/sandbox.rs`) with automated boundary probes.
+- Bookmarks bar, Zoom, Container Tabs, Tab Groups, Find-in-Page, Link-hover pill, Downloads popover, Omnibox frecency dropdown, Context Menu, live Dark/Light OS theme, crash-safe SQLite storage, live YouTube UX fix, and `PrivacyBrokerProxy` (IPv4/IPv6 fallback, DNS sinkhole + CNAME uncloaking, ClearURLs).
+
+---
+
+## Completed: Pass 2 — Full MCP Control/Inspection, KeePassXC Passkeys, Split-Plane DevTools & 4-Browser Harness
+
+**Status:** **Completed & Verified** (`275d39b`; **216/216 tests passing**, **0 Clippy warnings**, `scripts/check_licenses.py` PASS across 8 first-party `AGPL-3.0-only` crates and 1,254 third-party crate versions).
 
 ### What Shipped
-- **Out-of-Process Zero-Copy macOS Compositing (`browser-shell` + `browser-ipc` + `engines/servo-host`):**
-  - Official `gpui 0.3.0` + `gpui_platform 0.3.0` (`runtime_shaders`) + isolated `engines/servo-host` (`servo 0.9.0`) pinned on Rust `1.100.1` via `flake.nix`.
-  - Lossless `32BGRA` `IOSurface` Mach-port handoff → `CALayer.setContents` inside `gpui::NativeView` (`readbacks=0`), `CVDisplayLink` + `WakeRx` pacing, triple-buffered `IOSurfaceIsInUse()` backpressure, and `WindowBackgroundAppearance::Blurred` chrome + native `NSMenu` + `Cmd+Shift+P` Command Palette above the live viewport.
-- **macOS Seatbelt SBPL Sandboxing (`crates/browser-ipc/src/sandbox.rs`):**
-  - Out-of-process renderer confined via macOS Seatbelt SBPL (`sandbox_init`) with automated boundary probes (`gate2_probes`).
-- **Daily-Driver Essentials & Live YouTube UX:**
-  - Bookmarks bar, page Zoom (`125%`+), Container Tabs, Tab Groups, Find-in-Page, Link-hover pill, Downloads manager/popover (`downloads.rs`), Omnibox frecency dropdown, Context Menu, Dark & Light live OS theming, and crash-safe SQLite Session/History/Bookmarks persistence (`storage.rs`).
-  - Fixed live YouTube rendering/navigation workflows verified by 31-step muted scenario suites (`scripts/scenarios/youtube_ux*.json` and `daily_driver_*.json`).
-- **Uniform Network & Privacy Broker (`crates/privacy-broker`):**
-  - `PrivacyBrokerProxy` with IPv4/IPv6 fallback, DNS sinkhole + post-CNAME uncloaking, HTTP response caching, 3-tier `PrivacyPolicy` (`Balanced` / `Strict` / `Paranoid`), and ClearURLs query sanitization.
-
-### Verified Pass 1 Benchmark Baseline (macOS arm64, `--release`, 5 Measured Runs — [docs/BENCHMARKS.md](BENCHMARKS.md))
-
-| Metric | `rust-browser` (Median / p95) | Firefox 153.9.0esr (Median / p95) | Pass 1 Status |
-| :--- | :---: | :---: | :--- |
-| **Startup to First Frame** | **127.0 ms / 132.4 ms** | 1413.2 ms / 1532.2 ms | **~11.1× faster** than Firefox |
-| **Cold Page Load (`/bench.html`)** | **32.0 ms / 40.0 ms** | 77.0 ms / 86.8 ms | **~2.4× faster** than Firefox |
-| **Warm Cached Load (`/bench.html`)** | **3.0 ms / 6.4 ms** | 10.0 ms / 20.4 ms | **90.6% cache speedup** (`0` origin reqs) |
-| **Animation + Scroll Avg FPS** | **102.0 fps / 102.9 fps** | 120.0 fps / 120.1 fps | Zero CPU readbacks (`0`); **Pass 2 target: ≥120 fps** |
-| **Frame Interval p95 (active)** | **33.35 ms / 33.35 ms** | 9.12 ms / 9.26 ms | **Pass 2 priority:** eliminate 3-buf busy-drop stalls (`227` busy drops/run) |
+- **Full MCP Controllability, Inspectability & WebDriver BiDi (`crates/agent-control`, `rust-browser-mcp`, `rust-browser-ctl`):**
+  - Local `0600` Unix-socket Rust Instrumentation Bus + short-lived capability-scoped auth tokens.
+  - Native MCP in **Standard Mode** (~12–18 typed tools) and **Compact/Pi Mode** (2–3 meta-tools), plus WebDriver BiDi bridge.
+  - Full lifecycle, tab/group/container, navigation, pointer/keyboard/scroll input, semantic DOM/AXTree snapshots & diffs with stable `[eN]` refs (`dom_bridge.rs`), zero-copy screenshots/Set-of-Mark overlays, deterministic `wait_settled`, Network/Console/Storage/Privacy ring buffers, ephemeral agent tabs + human takeover banner (`agent_ui.rs`), and session taint + capability sink HITL (`safety.rs`).
+- **Direct KeePassXC Vault & Native Cross-Platform Passkeys (`crates/credential-keepassxc`, `autofill_ui.rs`, `form_detector.rs`):**
+  - Live KeePassXC Desktop Unix-socket + NaCl `crypto_box` client (`get-logins`, `get-totp`, `set-login`, `passkeys-register`, `passkeys-get`), native GPUI unspoofable autofill popover, trusted credential fill for agents, and `WebAuthnRouter` (`webauthn.rs`) supporting software Passkeys (`passkey-rs`) and hardware FIDO2 USB keys (`authenticator-rs`).
+- **Split-Plane DevTools (`devtools_ui.rs`, `devtools_rdp.rs`, `devtools_bridge.rs`):**
+  - Unified GPUI operational panels (Network Waterfall correlated with Privacy Broker verdicts, Console/Exceptions, Storage/Containers, AXTree, Agent Flight-Recorder) + Firefox RDP DevTools bridge.
+- **4-Browser Benchmark Harness & Pass 2 Speed Wins (`scripts/bench_4browser.py`, [docs/BENCHMARKS.md](BENCHMARKS.md)):**
+  - Quad-buffered `IOSurface` swapchain (`dropped_frames = 0`, `dropped_busy_frames = 0`, `cpu_readback_count = 0`), lock-free `PrivacyBroker` read path + expanded `UpstreamPool`, decoupled `CALayer` viewport present, idle tab auto-parking, and 120Hz input fast-path.
+  - **Measured 4-Browser Wins (macOS arm64 `--release`, vs. Safari / Firefox / Chrome):**
+    - **Memory RSS:** **47.6%–87.4% lower** across Idle (`179.9 MiB`), 1 tab (`197.7 MiB`), 10 tabs (`309.6 MiB`), and 25 tabs (`402.4 MiB` vs. `2.13 GiB` Safari, `2.45 GiB` Firefox, `3.15 GiB` Chrome).
+    - **Cold Load / FCP / LCP:** **+18.9% to +86.5% faster** than all 3 browsers.
+    - **Input Latency p95:** **+48.3% to +81.7% lower** (`2.38 ms` vs. `4.6–13.0 ms`).
+    - **120Hz Pacing:** **124.9 fps** / `9.47 ms` p95 / `0` drops (vs. Safari `60.0 fps` / `36` drops; `+4.0–4.1%` vs. Firefox/Chrome).
+  - **WPT Smoke Harness:** `scripts/wpt_runner.py` passed **17/17** offline smoke checks *(harness smoke check only — full standards completeness audit moves to Pass 3)*.
 
 ---
 
-## Pass 2 (Immediate Next Milestone) — Full MCP Control & Inspection + 4-Browser (Safari/Firefox/Chrome) ≥5% Performance & WPT Compliance Harness
+## Pass 3 (Immediate Next Milestone) — Standards Completeness Audit, Performance Gap Closure, Plugin Forge & Layered System-1 ML
 
-**Goal:** Make `rust-browser` natively controllable & inspectable by coding/browser agents (**Claude Code, Antigravity, Pi Agent Harness, GPT**) AND establish an automated **4-browser (Safari / Firefox / Chrome)** benchmark + WPT compliance gate driving ≥5% leads across Memory, Load Time, Latency, and Speed/Rendering.
+**Goal:** Quantify Servo's real web-standards completeness gap honestly against Safari, Firefox, and Chrome; close the remaining Pass 2 benchmark gaps; and ship the differentiating **Ephemeral Wasmtime/QuickJS Plugin Forge** and **Layered System-1 ML** subsystems.
 
-### Track A — Full MCP Controllability & Inspectability (`crates/agent-control`)
-- **Secure Local Transport:** Unix domain socket (`0600`) + short-lived capability-scoped auth tokens (zero unauthenticated TCP bindings by default).
-- **Dual Native MCP Modes (+ BiDi / WebMCP):**
-  - **Standard Mode** (~12–18 granular typed tools) and **Compact/Pi Mode** (2–3 meta-tools costing ~250 context tokens).
-  - WebDriver BiDi and W3C WebMCP alignment over the same Rust Instrumentation Bus.
-- **Complete Control Surface:** Window/tab/tab-group/container lifecycle, navigation/reload/back/forward, zoom/mute, pointer/keyboard/IME/scroll input, element actions by stable `[eN]` ref, deterministic **`wait_settled`** hydration waits, and isolated ephemeral agent tabs with a live human-takeover banner.
-- **Complete Inspection Surface:** Compact **DOM + semantic AXTree snapshots & incremental diffs** with stable `[eN]` refs, zero-copy screenshots + compositor-native **Set-of-Mark** overlays, and structured ring buffers for **Network** (with Privacy Broker verdicts), **Console/Exceptions**, **Storage/Cookies**, and **Performance/FPS** telemetry.
-- **Safety Gates:** Session-level prompt-injection taint tracking and **capability sink HITL** confirmation sheets for sensitive operations.
+### Track A — Real Web Standards Completeness Gap Audit (`scripts/compat_audit.py` → `docs/COMPATIBILITY_GAP.md`)
+- Replace Pass 2's 17-test WPT smoke check with a comprehensive, repeatable **120–200 probe 4-browser conformance matrix** across 14 real-world web-platform categories (HTML5 Popovers/Dialogs, Shadow DOM & Custom Elements, Modern CSS Grid/Subgrid/`@container`/`:has()`/Nesting/`@layer`, Fetch/Streams/WebCrypto/Intl, Storage/IndexedDB/Cache/Service Workers/OPFS, Workers/`SharedArrayBuffer`/OffscreenCanvas, Media/MSE/WebAudio/WebCodecs/EME, Canvas2D/WebGL1/2/WebGPU/SVG, WebSockets/SSE/WebRTC/WebTransport, CSP/COOP-COEP/Permissions/WebAuthn, Pointer/Clipboard/Fullscreen/ARIA, and WASM/SIMD/Threads/WasmGC).
+- Run the exact same local muted harness against **`rust-browser`, Safari, Firefox, and Chrome** and publish per-category pass rates, exact APIs missing/failing in `rust-browser` that mainstream browsers pass, severity classifications (*Daily-Driver Blocker* vs. *Nice-to-Have* vs. *Niche*), and an evidence-backed engine roadmap recommendation.
 
-### Track B — 4-Browser ≥5% Performance & WPT Compliance Harness
-- **4-Browser Automated Suite:** Expand `scripts/bench_vs_firefox.py` to compare `rust-browser` side-by-side against **Safari**, **Firefox**, and **Chrome** across all four North Star axes:
-  1. **Memory:** Process-tree RSS / physical footprint at idle, 1 tab, 10 tabs, and 25 tabs.
-  2. **Load Time:** Cold & warm FCP, LCP, DOMContentLoaded, and `load` across deterministic local fixtures + real-world sites.
-  3. **Latency:** Keystroke, click, scroll, omnibox dropdown, and tab-switch input-to-paint p50/p95/p99.
-  4. **Speed / Rendering:** Close Pass 1's animation/scroll pacing gap (`102 fps` / `33.35 ms` p95 / `227` busy drops → sustained **120fps / <8.5 ms p95**) and track Speedometer / BrowserBench scores.
-- **Targeted WPT Compliance Gate:** Run automated Web Platform Tests subsets (Layout, DOM, Fetch/CORS, Storage, Media, Events) in CI/harness runs to verify optimizations never break standards compliance.
-- **Key Pass 2 Performance Engineering Levers:** Eliminate `IOSurface` 3-buffer busy-drop stalls, tighten proxy/IPC zero-copy paths, add persistent HTTP/DNS disk cache + omnibox frecency preconnect, and add idle Tab Parking/Suspension (OneTab equivalent).
+### Track B — Performance Improvements (Closing Remaining Pass 2 Gaps)
+- **Warm Load (`11.7 ms` → `<2.8 ms`):** Add a hot in-memory HTTP/subresource cache & Servo reload fast-path to beat Safari (`3.0 ms`), Chrome (`5.9 ms`), and Firefox (`11.0 ms`) by ≥5%.
+- **Cold Startup (`572.2 ms` → `<450 ms`):** Defer non-critical post-first-paint initialization (background history/SQLite warmers, non-visible UI state, lazy proxy/filter warming) to beat Chrome (`498.6 ms`) and Safari (`568.0 ms`) by ≥5%.
+- **Unbiased Speedometer Fixture & Rendering Hot Paths:** Increase local Speedometer fixture workload iterations so Safari and Firefox no longer clamp at the `240,000.0` coarse-timer ceiling, tighten `p95_frame_ms` (`9.47 ms` → `<8.6 ms`), and profile MotionMark (`29.6k` vs. Chrome `77.4k`).
 
-**Exit Criteria:** Coding agents can fully drive and inspect live tabs over the `0600` Unix-socket MCP server (both Standard & Compact/Pi modes); automated 4-browser harness + WPT compliance suite runs reproducibly and tracks progress toward ≥5% ahead of Safari, Firefox, and Chrome across all 4 axes.
+### Track C — Ephemeral Wasmtime/QuickJS LLM Plugin Forge (`crates/plugin-forge`)
+- **Zero-Recompile Runtime (`<50 ms` reload, zero memory leak):** Declarative `plugin.toml` manifest + **Wasmtime Component Model (WIT)** hosting a single **`wizer`-snapshotted QuickJS** Wasm component + embedded Rust `oxc` TypeScript transpiler & AST linter (plus optional compiled Rust `.wasm` components against the same `.wit` ABI). Instantiate event-driven and drop the Wasmtime `Store` on idle.
+- **Native Tampermonkey-Compatible Userscripts:** `==UserScript==`, `@match`, `@run-at`, `GM_*` bridged over IPC with strict `@connect` gates on the same isolated-world/Wasm substrate.
+- **3 Equal-Citizen ToS-Safe LLM Backends:** ACP local CLI delegation (`gemini`, `copilot`, `codex`, `claude`, `pi`), BYOK API keys / OpenRouter, and offline local models (Ollama / MLX).
+- **Hard Security Gates:** Strict browsing-tab vs. Forge isolation, **CaMeL 2-Pass Quarantined OSS Repo Reader**, default `network_allowlist = []`, engine-enforced ban on `<input type="password">` / `document.cookie` reads, red-banner capability diff approval, `oxc` AST lint + `Laya Guard` pre-activation audit + Wasmtime dry-run, git-versioned snapshots + 3-trap circuit breaker + 1-click Rollback + `--safe-mode`.
 
----
-
-## Pass 3 (Milestone 3) — KeePassXC Vault, Native Passkeys, Full Privacy Broker & Split-Plane DevTools
-
-**Goal:** Complete security, privacy, and web-developer daily-driver ergonomics—retiring 1Password and traditional Firefox privacy extensions.
-
-- **Direct Open-Source Credentials & Passkeys (`crates/credential-keepassxc`):**
-  - Wire live **KeePassXC Desktop** Unix socket (`org.keepassxc.KeePassXC.BrowserServer`) + NaCl `crypto_box` (`get-logins`, `get-totp`, `set-login`, `passkeys-register`, `passkeys-get`) + unspoofable native GPUI autofill popover.
-  - Wire **Trusted Credential Fill** into `agent-control` (agent requests fill by site/label; raw secrets never enter LLM context).
-  - Ship built-in cross-platform **`WebAuthnRouter`**: pure-Rust **`passkey-rs`** gated by macOS `LAContext` Touch ID / Linux Polkit + Mozilla **`authenticator-rs`** for USB FIDO2 hardware keys (YubiKey).
-  - Companion offline backend: **Direct pure-Rust KDBX4** (`keepass`/`kdbx-core` + `KPEX_PASSKEY_*`) and optional Unix `pass`/`passage`.
-- **Full 3-Tier Privacy Stack Completion (`crates/privacy-broker`):**
-  - Complete `adblock-rust` (EasyList, EasyPrivacy, uBO filters, Annoyances, trusted scriptlets) + `lol-html` streaming HTML filtering + **LocalCDN** (100+ SRI-verified libs) + EFF pre-trained seed/yellowlist & click-to-activate embed placeholders + memory-mapped HaGeZi FST (`<20 ms` cold start) + custom list subscriptions.
-- **Split-Plane DevTools & v1 DRM Handoff:**
-  - Unified GPUI operational panels (Network Waterfall, Console, Storage/Containers, AXTree, Agent Flight-Recorder) + docked **Firefox DevTools over RDP**.
-  - Polished EME detector + DRM domain handoff to Safari Web App (macOS 4K FairPlay) / system Firefox or Chromium `--app` (Linux).
+### Track D — Layered Real-Time System-1 ML Cascade (`crates/ml-filter`)
+- **Tier 1 Always-On (`<5 ms` CPU, `<50 MB` RAM):** `AdFlush`/`WebGraph` GBDT + frozen `model2vec-rs` (`potion-base-8M/32M`) / compact static embeddings or frozen `Ettin-17M/32M` (`ort` INT8) + pure-Rust **`<5 ms` online FTRL/k-NN head** trained live from user Block/Allow/Phishing clicks (zero backprop in `ort`).
+- **Tier 2 Lazy-Loaded / Idle-Evicted (`Laya` + `Laya Guard`):** Pluggable adapter supporting `laya-rust` (`candle` Metal/CUDA) and quantized INT8 `ort` without bloating offline builds; strictly async for browsing escalations (`0.35 < p < 0.75`, zero-day phishing) and synchronous-with-progress for AI Agent sink gates & Plugin Forge audits.
+- **Privacy & Power Modes:** Encrypted local SQLite replay buffer (zero data leaves device, inspectable & one-click wipeable) + **Eco / Balanced / Max** power modes.
 
 ---
 
-## Pass 4 (Milestone 4) — Ephemeral Plugin Forge & Layered System-1 ML
+## Pass 4 — Full Privacy Broker Polish, Secondary Vaults & v1 DRM Handoff
 
-**Goal:** Ship the differentiating malleable-browser and on-device trainable ML subsystems, plus Bitwarden/Vaultwarden sync.
-
-- **Ephemeral Wasmtime/QuickJS Plugin Forge (`crates/plugin-forge`):**
-  - `plugin.toml` manifest + **Wasmtime Component Model (WIT)** + single **`wizer`-snapshotted QuickJS** component + embedded `oxc` TypeScript transpiler (`<50 ms` reload, drop `Store` on idle to avoid Wasm linear-memory leaks).
-  - Native Tampermonkey-compatible userscript runner (`==UserScript==`, `@match`, `@run-at`, `GM_*` with strict `@connect` gates).
-  - 3 equal-citizen LLM backends: **ACP Local CLI delegation** (`gemini`, `copilot`, `codex`, `claude`, `pi`), **BYOK API keys / OpenRouter**, and **local Ollama/MLX**.
-  - **Hard Security Gates:** Strict browsing-tab vs Forge isolation, **CaMeL 2-Pass Quarantined OSS Repo Reader**, default `network_allowlist = []`, hard-blocked password/cookie reads, `oxc` AST lint + `Laya Guard` audit + Wasmtime dry-run + git-versioned rollback + 3-trap circuit breaker + `--safe-mode`.
-- **Layered Real-Time System-1 ML Cascade (`crates/ml-filter`):**
-  - **Tier 1 Always-On (`<5 ms` CPU, ~25–60 MB):** `AdFlush`/`WebGraph` GBDT + frozen `model2vec-rs` (`potion-base-8M/32M`) or frozen `Ettin-17M/32M` (`ort` INT8) + pure-Rust online FTRL/k-NN head (`<5 ms` live updates, zero backprop).
-  - **Tier 2 Lazy-Loaded / Idle-Evicted:** **Laya** + **`Laya Guard`** (`laya-rust` Metal/CUDA on macOS/NVIDIA; `ort` INT8 / `laya.cpp` on Linux CPU) with Eco / Balanced / Max power modes and encrypted local replay store.
-  - *Research Bonus:* Distill "Mini-Laya" onto `Ettin-32M/68M` (~35–70 MB INT8, `4–10 ms` Linux CPU).
-- **Secondary Vault Backend:** Native **Bitwarden / Vaultwarden** `CredentialProvider` (`/api/sync` + `fido2Credentials`).
+- Complete `adblock-rust` (EasyList, EasyPrivacy, uBO filters, Annoyances, trusted scriptlets) + `lol-html` streaming HTML filtering + **LocalCDN** (100+ SRI-verified libs) + EFF pre-trained seed/yellowlist & click-to-activate embed placeholders + memory-mapped HaGeZi FST (`<20 ms` cold start) + custom list subscriptions.
+- Secondary open-source `CredentialProvider` backends: **Direct pure-Rust KDBX4** (`keepass`/`kdbx-core` + `KPEX_PASSKEY_*`), **Bitwarden / Vaultwarden** (`/api/sync` + `fido2Credentials`), and Unix **`pass`/`passage`**.
+- Polished v1 **DRM Handoff** (EME detector + domain rules → Safari Web App on macOS 4K FairPlay / system Firefox or Chromium `--app` on Linux).
 
 ---
 
@@ -96,8 +76,7 @@ Target horizon for a 1–2 engineer team: incremental, benchmark-gated passes bu
 
 - **Linux Wayland Zero-Copy Compositing & Sandboxing (Milestone 0 Spike 2 & Linux Spike 3):**
   - Export `DMA-BUF` FD + DRM format modifiers + `sync_file` fence over `SCM_RIGHTS` into GPUI's `wgpu` renderer via `wgpu-hal` Vulkan (`VK_KHR_external_memory_fd` + `VK_EXT_image_drm_format_modifier`, Path A) with `wl_subsurface` + `xdg_popup` fallback (Path B), verified at 1.25x/1.5x fractional HiDPI.
-  - Linux renderer confinement via unprivileged namespaces (`CLONE_NEWUSER`/`CLONE_NEWNET`/`CLONE_NEWPID`) + **Landlock LSM (ABI v4–v6)** + **seccomp-bpf** (`seccompiler`).
-  - Native distro packages (`.deb`, `.rpm`, Arch) + Nix flake as primary channels.
+  - Linux renderer confinement via unprivileged namespaces (`CLONE_NEWUSER`/`CLONE_NEWNET`/`CLONE_NEWPID`) + **Landlock LSM (ABI v4–v6)** + **seccomp-bpf** (`seccompiler`), packaged primarily as native distro packages and a Nix flake.
 - **Optional v2 Linux In-Tab DRM Upgrade:** Upstream Servo MSE + W3C EME + `seccomp-bpf`-sandboxed minimal C++ Widevine L3 CDM ABI shim (`libwidevinecdm.so`, best-effort bonus keeping v1 handoff as guaranteed fallback).
 - **Deferred — Web3 Wallets (Solflare / EVM):** See [ADR 0007](adr/0007-deferred-web3-wallets.md). Zero Web3 code or `window.*` globals in Passes 1–4.
 - **Deferred — Windows Support:** GPUI (DirectX) and Servo both support Windows, leaving a clean future port once macOS and Linux hit v1 stability.
