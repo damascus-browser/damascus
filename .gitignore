@@ -8,3 +8,5 @@ engines/servo-host/target/
 *.swp
 *.swo
 *~
+__pycache__/
+*.py[cod]

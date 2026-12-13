@@ -1,7 +1,7 @@
 //! Out-of-process Servo `v0.9+` renderer daemon (`servo-host`).
 //!
 //! CLI contract:
-//! `servo-host --control-server <ipc-name> [--surface-server <mach-name>] [--privacy-server <ipc-name>] [--privacy-proxy <host:port>] [--container-dir <path>] [--ephemeral] [--proxy-port <u16>] [--sandbox] [--headless]`
+//! `servo-host --control-server <ipc-name> [--surface-server <mach-name>] [--privacy-server <ipc-name>] [--privacy-proxy <host:port>] [--container-dir <path>] [--ephemeral] [--proxy-port <u16>] [--sandbox] [--headless] [--mute-audio]`
 //! or `servo-host --sandbox-self-test`.
 
 use anyhow::{Context, Result, bail};
@@ -29,6 +29,7 @@ where
     let mut container_dir = None;
     let mut ephemeral = false;
     let mut proxy_port = None;
+    let mut mute_audio = false;
     let mut sandbox_self_test = false;
 
     while let Some(arg) = iter.next() {
@@ -79,6 +80,7 @@ where
             "--sandbox" => sandbox = true,
             "--sandbox-self-test" => sandbox_self_test = true,
             "--headless" => headless = true,
+            "--mute-audio" => mute_audio = true,
             other => bail!("unknown servo-host flag: {other}"),
         }
     }
@@ -87,6 +89,7 @@ where
         return Ok(ParsedCli::SelfTest(SandboxConfig {
             container_dir: if ephemeral { None } else { container_dir },
             proxy_port,
+            devtools_port: None,
             extra_read_paths: Vec::new(),
         }));
     }
@@ -104,6 +107,7 @@ where
         container_dir,
         ephemeral,
         proxy_port,
+        mute_audio,
         sandbox_self_test: false,
     }))
 }
@@ -112,6 +116,7 @@ fn main() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -156,6 +161,7 @@ mod tests {
             "9000".to_owned(),
             "--sandbox".to_owned(),
             "--headless".to_owned(),
+            "--mute-audio".to_owned(),
         ])
         .expect("parse full CLI")
         {
@@ -169,6 +175,7 @@ mod tests {
                 assert_eq!(cfg.proxy_port, Some(9000));
                 assert!(cfg.sandbox);
                 assert!(cfg.headless);
+                assert!(cfg.mute_audio);
             }
             ParsedCli::SelfTest(_) => panic!("expected Run config"),
         }

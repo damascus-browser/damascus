@@ -1,7 +1,7 @@
 //! Zero-copy Surfman + macOS `IOSurface` [`RenderingContext`] implementation for `servo-host`.
 //!
 //! Safety & resource-lifecycle invariants:
-//! - Maintains a triple-buffered ring of `surfman::SurfaceType::Generic` (`32BGRA` `IOSurface` on
+//! - Maintains a 6-slot ring of `surfman::SurfaceType::Generic` (`32BGRA` `IOSurface` on
 //!   macOS, `SurfaceAccess::GPUOnly`) bound to a CGL GL 3.2 Core context (`ALPHA | DEPTH | STENCIL`).
 //! - Every `surfman::Surface` is explicitly destroyed via `device.destroy_surface(&mut context, &mut surface)`
 //!   in `resize()` before allocating replacements AND in `Drop` before `device.destroy_context(...)`,
@@ -9,7 +9,7 @@
 //! - `present()` never performs CPU pixel readback (`glReadPixels`): it unbinds/flushes the rendered
 //!   surface, extracts `device.native_surface(&surface).0`, wraps it zero-copy via
 //!   `SharedIosurface::from_cf_retained`, sends it atomically over Mach IPC (`MachSurfaceSender`),
-//!   checks `IOSurfaceIsInUse()` across the 3 buffer slots, and binds the next non-in-use surface.
+//!   checks `IOSurfaceIsInUse()` across the 6 buffer slots, and binds the oldest non-in-use surface.
 
 use browser_core::{
     CompositingPath, CompositingStats, FramePacingMetrics, RenderedFrameMeta, RgbaColor, TabId,
@@ -19,12 +19,12 @@ use dpi::PhysicalSize;
 use euclid::{Size2D, default::Size2D as UntypedSize2D};
 use gleam::gl::{self, Gl};
 use glow::NativeFramebuffer;
-use servo::{RenderingContext, RgbaImage};
+use servo::{RefreshDriver, RenderingContext, RgbaImage};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use surfman::{
     Adapter, Connection, Context, ContextAttributeFlags, ContextAttributes, Device, Error, GLApi,
     GLVersion, Surface, SurfaceAccess, SurfaceInfo, SurfaceTexture, SurfaceType,
@@ -35,7 +35,8 @@ use webrender_api::units::DeviceIntRect;
 #[cfg(target_os = "macos")]
 use browser_ipc::mach_surface::{MachSurfaceSender, SharedIosurface};
 
-const SWAPCHAIN_SLOTS: usize = 3;
+const SWAPCHAIN_SLOTS: usize = 6;
+const REFRESH_INTERVAL_120HZ: Duration = Duration::from_micros(8_000);
 const FRAME_INTERVAL_WINDOW: usize = 120;
 const MAX_SURFACE_DIMENSION: u32 = 16_384;
 const MAX_SURFACE_PIXELS: u64 = 8_192 * 8_192; // 67_108_864 px (256 MiB per 32BGRA surface)
@@ -111,7 +112,162 @@ impl TabPacingAccum {
 
 pub type HeadlessFrameCallback = Box<dyn Fn(RenderedFrameMeta)>;
 
-/// Offscreen triple-buffered `surfman` [`RenderingContext`] shared across tabs in `servo-host`.
+type FrameCallback = Box<dyn Fn() + Send + 'static>;
+
+struct PacedDriverState {
+    callbacks: Vec<FrameCallback>,
+    next_vsync: Option<Instant>,
+    quit: bool,
+}
+
+struct PacedRefreshDriverInner {
+    state: Mutex<PacedDriverState>,
+    cvar: Condvar,
+}
+
+/// Phase-locked 120.0 Hz [`RefreshDriver`] that anchors frame callbacks onto a steady `8_333 us`
+/// grid instead of sleeping a full frame duration after each paint completes.
+struct PacedRefreshDriver {
+    inner: Arc<PacedRefreshDriverInner>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PacedRefreshDriver {
+    fn new() -> Self {
+        let inner = Arc::new(PacedRefreshDriverInner {
+            state: Mutex::new(PacedDriverState {
+                callbacks: Vec::new(),
+                next_vsync: None,
+                quit: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let thread_inner = inner.clone();
+        let join_handle = std::thread::Builder::new()
+            .name("servo-paced-refresh-120hz".to_owned())
+            .spawn(move || {
+                let mut state = thread_inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if state.quit {
+                        break;
+                    }
+                    if state.callbacks.is_empty() {
+                        state = thread_inner
+                            .cvar
+                            .wait(state)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    }
+
+                    let deadline = state
+                        .next_vsync
+                        .unwrap_or_else(|| Instant::now() + REFRESH_INTERVAL_120HZ);
+                    let now = Instant::now();
+                    if now < deadline {
+                        let remaining = deadline.saturating_duration_since(now);
+                        if remaining > Duration::from_micros(600) {
+                            let sleep_dur = remaining - Duration::from_micros(450);
+                            let (next_state, _) = thread_inner
+                                .cvar
+                                .wait_timeout(state, sleep_dur)
+                                .unwrap_or_else(PoisonError::into_inner);
+                            state = next_state;
+                            continue;
+                        }
+
+                        drop(state);
+                        while Instant::now() < deadline {
+                            std::hint::spin_loop();
+                        }
+                        state = thread_inner
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if state.quit {
+                            break;
+                        }
+                        if state.callbacks.is_empty() {
+                            continue;
+                        }
+                    }
+
+                    let fire_now = Instant::now();
+                    let mut next = deadline + REFRESH_INTERVAL_120HZ;
+                    if fire_now.saturating_duration_since(deadline) > REFRESH_INTERVAL_120HZ * 8 {
+                        next = fire_now + REFRESH_INTERVAL_120HZ;
+                    } else {
+                        while next <= fire_now {
+                            next += REFRESH_INTERVAL_120HZ;
+                        }
+                    }
+                    state.next_vsync = Some(next);
+                    let callbacks = std::mem::take(&mut state.callbacks);
+                    drop(state);
+
+                    for cb in callbacks {
+                        cb();
+                    }
+
+                    state = thread_inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            })
+            .expect("spawn servo-paced-refresh-120hz thread");
+
+        Self {
+            inner,
+            join_handle: Some(join_handle),
+        }
+    }
+}
+
+impl RefreshDriver for PacedRefreshDriver {
+    fn observe_next_frame(&self, start_frame_callback: Box<dyn Fn() + Send + 'static>) {
+        let now = Instant::now();
+        let mut state = self.inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let was_empty = state.callbacks.is_empty();
+        state.callbacks.push(start_frame_callback);
+        let target = match state.next_vsync {
+            Some(prev) if prev > now => prev,
+            Some(prev) => {
+                if now.saturating_duration_since(prev) > REFRESH_INTERVAL_120HZ * 8 {
+                    now + REFRESH_INTERVAL_120HZ
+                } else {
+                    let mut next = prev + REFRESH_INTERVAL_120HZ;
+                    while next <= now {
+                        next += REFRESH_INTERVAL_120HZ;
+                    }
+                    next
+                }
+            }
+            None => now + REFRESH_INTERVAL_120HZ,
+        };
+        state.next_vsync = Some(target);
+        if was_empty {
+            self.inner.cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for PacedRefreshDriver {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.quit = true;
+            state.callbacks.clear();
+            self.inner.cvar.notify_all();
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Offscreen 6-slot `surfman` [`RenderingContext`] shared across tabs in `servo-host`.
 pub struct SurfmanIosurfaceRenderingContext {
     gleam_gl: Rc<dyn Gl>,
     glow_gl: Arc<glow::Context>,
@@ -127,13 +283,14 @@ pub struct SurfmanIosurfaceRenderingContext {
     frame_id: Cell<u64>,
     telemetry: RefCell<HashMap<TabId, TabTelemetryAccum>>,
     pacing: RefCell<HashMap<TabId, TabPacingAccum>>,
+    refresh_driver: Rc<PacedRefreshDriver>,
     #[cfg(target_os = "macos")]
     surface_sender: Option<MachSurfaceSender>,
     on_headless_frame: Option<HeadlessFrameCallback>,
 }
 
 impl SurfmanIosurfaceRenderingContext {
-    /// Creates a new triple-buffered `surfman` GL context and `IOSurface` swapchain.
+    /// Creates a new quad-buffered `surfman` GL context and `IOSurface` swapchain.
     pub fn new(
         viewport: ViewportSize,
         headless: bool,
@@ -190,49 +347,22 @@ impl SurfmanIosurfaceRenderingContext {
         });
 
         let surf_size = Size2D::new(physical.width as i32, physical.height as i32);
-        let mut s0 = match device.create_surface(
-            &context,
-            SurfaceAccess::GPUOnly,
-            SurfaceType::Generic { size: surf_size },
-        ) {
-            Ok(surface) => surface,
+        let mut surfaces = match allocate_swapchain_surfaces(&device, &mut context, surf_size) {
+            Ok(surfaces) => surfaces.map(Some),
             Err(err) => {
                 let _ = device.destroy_context(&mut context);
                 return Err(err);
             }
         };
 
-        let mut s1 = match device.create_surface(
-            &context,
-            SurfaceAccess::GPUOnly,
-            SurfaceType::Generic { size: surf_size },
-        ) {
-            Ok(surface) => surface,
-            Err(err) => {
-                let _ = device.destroy_surface(&mut context, &mut s0);
-                let _ = device.destroy_context(&mut context);
-                return Err(err);
-            }
-        };
-
-        let mut s2 = match device.create_surface(
-            &context,
-            SurfaceAccess::GPUOnly,
-            SurfaceType::Generic { size: surf_size },
-        ) {
-            Ok(surface) => surface,
-            Err(err) => {
-                let _ = device.destroy_surface(&mut context, &mut s0);
-                let _ = device.destroy_surface(&mut context, &mut s1);
-                let _ = device.destroy_context(&mut context);
-                return Err(err);
-            }
-        };
-
+        let s0 = surfaces[0].take().expect("slot 0 initialized");
         if let Err((err, mut leftover)) = device.bind_surface_to_context(&mut context, s0) {
             let _ = device.destroy_surface(&mut context, &mut leftover);
-            let _ = device.destroy_surface(&mut context, &mut s1);
-            let _ = device.destroy_surface(&mut context, &mut s2);
+            for slot in &mut surfaces {
+                if let Some(mut spare) = slot.take() {
+                    let _ = device.destroy_surface(&mut context, &mut spare);
+                }
+            }
             let _ = device.destroy_context(&mut context);
             return Err(err);
         }
@@ -259,7 +389,7 @@ impl SurfmanIosurfaceRenderingContext {
             glow_gl,
             device: RefCell::new(device),
             context: RefCell::new(context),
-            slot_surfaces: RefCell::new([None, Some(s1), Some(s2)]),
+            slot_surfaces: RefCell::new(surfaces),
             bound_slot: Cell::new(0),
             size: Cell::new(physical),
             headless,
@@ -269,6 +399,7 @@ impl SurfmanIosurfaceRenderingContext {
             frame_id: Cell::new(0),
             telemetry: RefCell::new(telemetry),
             pacing: RefCell::new(pacing),
+            refresh_driver: Rc::new(PacedRefreshDriver::new()),
             #[cfg(target_os = "macos")]
             surface_sender,
             on_headless_frame,
@@ -462,44 +593,13 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
             return;
         }
 
-        // Allocate all 3 replacement surfaces BEFORE destroying the active swapchain so any
+        // Allocate all replacement surfaces BEFORE destroying the active swapchain so any
         // allocation failure leaves the existing bound surface & spare slots intact.
         let surf_size = Size2D::new(new_size.width as i32, new_size.height as i32);
-        let mut s0 = match device.create_surface(
-            &context,
-            SurfaceAccess::GPUOnly,
-            SurfaceType::Generic { size: surf_size },
-        ) {
-            Ok(surface) => surface,
+        let mut surfaces = match allocate_swapchain_surfaces(&device, &mut context, surf_size) {
+            Ok(surfaces) => surfaces.map(Some),
             Err(err) => {
-                error!(?err, "failed to allocate primary surface during resize");
-                return;
-            }
-        };
-
-        let mut s1 = match device.create_surface(
-            &context,
-            SurfaceAccess::GPUOnly,
-            SurfaceType::Generic { size: surf_size },
-        ) {
-            Ok(surface) => surface,
-            Err(err) => {
-                let _ = device.destroy_surface(&mut context, &mut s0);
-                error!(?err, "failed to allocate second surface during resize");
-                return;
-            }
-        };
-
-        let mut s2 = match device.create_surface(
-            &context,
-            SurfaceAccess::GPUOnly,
-            SurfaceType::Generic { size: surf_size },
-        ) {
-            Ok(surface) => surface,
-            Err(err) => {
-                let _ = device.destroy_surface(&mut context, &mut s0);
-                let _ = device.destroy_surface(&mut context, &mut s1);
-                error!(?err, "failed to allocate third surface during resize");
+                error!(?err, "failed to allocate replacement swapchain surfaces during resize");
                 return;
             }
         };
@@ -507,18 +607,24 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
         let old_bound = match device.unbind_surface_from_context(&mut context) {
             Ok(bound) => bound,
             Err(err) => {
-                let _ = device.destroy_surface(&mut context, &mut s0);
-                let _ = device.destroy_surface(&mut context, &mut s1);
-                let _ = device.destroy_surface(&mut context, &mut s2);
+                for slot in &mut surfaces {
+                    if let Some(mut surf) = slot.take() {
+                        let _ = device.destroy_surface(&mut context, &mut surf);
+                    }
+                }
                 error!(?err, "failed to unbind surface during resize");
                 return;
             }
         };
 
+        let s0 = surfaces[0].take().expect("slot 0 initialized");
         if let Err((err, mut leftover)) = device.bind_surface_to_context(&mut context, s0) {
             let _ = device.destroy_surface(&mut context, &mut leftover);
-            let _ = device.destroy_surface(&mut context, &mut s1);
-            let _ = device.destroy_surface(&mut context, &mut s2);
+            for slot in &mut surfaces {
+                if let Some(mut spare) = slot.take() {
+                    let _ = device.destroy_surface(&mut context, &mut spare);
+                }
+            }
             if let Some(prev) = old_bound
                 && let Err((rebind_err, mut prev_leftover)) =
                     device.bind_surface_to_context(&mut context, prev)
@@ -543,7 +649,7 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
             }
         }
 
-        *self.slot_surfaces.borrow_mut() = [None, Some(s1), Some(s2)];
+        *self.slot_surfaces.borrow_mut() = surfaces;
         self.bound_slot.set(0);
         self.size.set(new_size);
     }
@@ -634,23 +740,17 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
                 }
             }
 
-            let in_use = [
-                slots[0]
+            let in_use: [bool; SWAPCHAIN_SLOTS] = std::array::from_fn(|i| {
+                slots[i]
                     .as_ref()
-                    .is_some_and(|s| is_surfman_surface_in_use(&device, s)),
-                slots[1]
-                    .as_ref()
-                    .is_some_and(|s| is_surfman_surface_in_use(&device, s)),
-                slots[2]
-                    .as_ref()
-                    .is_some_and(|s| is_surfman_surface_in_use(&device, s)),
-            ];
+                    .is_some_and(|s| is_surfman_surface_in_use(&device, s))
+            });
 
             let (chosen_idx, rotated, dropped_busy) =
                 if let Some(idx) = select_next_slot(old_slot, in_use) {
                     (idx, idx != old_slot, false)
                 } else {
-                    // All 3 IOSurfaces are still marked in-use by WindowServer/CALayer:
+                    // All `SWAPCHAIN_SLOTS` IOSurfaces are still marked in-use by WindowServer/CALayer:
                     // record `dropped_busy_frames` and bind the oldest slot so the GL context
                     // always keeps a valid FBO without losing context state.
                     ((old_slot + 1) % SWAPCHAIN_SLOTS, false, true)
@@ -734,6 +834,36 @@ impl RenderingContext for SurfmanIosurfaceRenderingContext {
     fn adapter(&self) -> Option<Adapter> {
         Some(self.device.borrow().adapter())
     }
+
+    fn refresh_driver(&self) -> Option<Rc<dyn RefreshDriver>> {
+        Some(self.refresh_driver.clone())
+    }
+}
+
+fn allocate_swapchain_surfaces(
+    device: &Device,
+    context: &mut Context,
+    surf_size: UntypedSize2D<i32>,
+) -> Result<[Surface; SWAPCHAIN_SLOTS], Error> {
+    let mut surfaces: Vec<Surface> = Vec::with_capacity(SWAPCHAIN_SLOTS);
+    for _ in 0..SWAPCHAIN_SLOTS {
+        match device.create_surface(
+            context,
+            SurfaceAccess::GPUOnly,
+            SurfaceType::Generic { size: surf_size },
+        ) {
+            Ok(surface) => surfaces.push(surface),
+            Err(err) => {
+                for mut allocated in surfaces {
+                    let _ = device.destroy_surface(context, &mut allocated);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(surfaces
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("allocated exact SWAPCHAIN_SLOTS surfaces")))
 }
 
 fn is_surfman_surface_in_use(device: &Device, surface: &Surface) -> bool {
@@ -750,18 +880,13 @@ fn is_surfman_surface_in_use(device: &Device, surface: &Surface) -> bool {
 }
 
 const fn select_next_slot(active_slot: usize, in_use: [bool; SWAPCHAIN_SLOTS]) -> Option<usize> {
-    let candidates = [
-        (active_slot + 1) % SWAPCHAIN_SLOTS,
-        (active_slot + 2) % SWAPCHAIN_SLOTS,
-        active_slot % SWAPCHAIN_SLOTS,
-    ];
-    let mut i = 0;
-    while i < SWAPCHAIN_SLOTS {
-        let idx = candidates[i];
+    let mut offset = 1;
+    while offset <= SWAPCHAIN_SLOTS {
+        let idx = (active_slot + offset) % SWAPCHAIN_SLOTS;
         if !in_use[idx] {
             return Some(idx);
         }
-        i += 1;
+        offset += 1;
     }
     None
 }
@@ -772,12 +897,14 @@ mod tests {
 
     #[test]
     fn select_next_slot_skips_in_use_and_detects_full_busy() {
-        assert_eq!(select_next_slot(0, [false, false, false]), Some(1));
-        assert_eq!(select_next_slot(0, [false, true, false]), Some(2));
-        assert_eq!(select_next_slot(0, [false, true, true]), Some(0));
-        assert_eq!(select_next_slot(1, [false, true, true]), Some(0));
-        assert_eq!(select_next_slot(1, [true, false, true]), Some(1));
-        assert_eq!(select_next_slot(0, [true, true, true]), None);
+        assert_eq!(select_next_slot(0, [false, false, false, false, false, false]), Some(1));
+        assert_eq!(select_next_slot(0, [false, true, false, false, false, false]), Some(2));
+        assert_eq!(select_next_slot(0, [false, true, true, false, false, false]), Some(3));
+        assert_eq!(select_next_slot(0, [false, true, true, true, true, false]), Some(5));
+        assert_eq!(select_next_slot(0, [false, true, true, true, true, true]), Some(0));
+        assert_eq!(select_next_slot(1, [false, true, true, true, true, true]), Some(0));
+        assert_eq!(select_next_slot(1, [true, false, true, true, true, true]), Some(1));
+        assert_eq!(select_next_slot(0, [true, true, true, true, true, true]), None);
     }
 
     #[cfg(target_os = "macos")]
@@ -798,27 +925,56 @@ mod tests {
         ctx.present();
         assert_eq!(ctx.bound_slot.get(), 1);
 
-        // Mark spare slot 2 as in-use via kernel IOSurfaceIncrementUseCount.
-        let held_slot2 = {
+        // Mark spare slots 2..=5 as in-use via kernel IOSurfaceIncrementUseCount.
+        let (held_slot2, held_slot3, held_slot4, held_slot5) = {
             let device = ctx.device.borrow();
             let slots = ctx.slot_surfaces.borrow();
             let s2 = slots[2].as_ref().expect("slot 2 spare surface");
-            SharedIosurface::from_cf_retained(device.native_surface(s2).0)
+            let s3 = slots[3].as_ref().expect("slot 3 spare surface");
+            let s4 = slots[4].as_ref().expect("slot 4 spare surface");
+            let s5 = slots[5].as_ref().expect("slot 5 spare surface");
+            (
+                SharedIosurface::from_cf_retained(device.native_surface(s2).0),
+                SharedIosurface::from_cf_retained(device.native_surface(s3).0),
+                SharedIosurface::from_cf_retained(device.native_surface(s4).0),
+                SharedIosurface::from_cf_retained(device.native_surface(s5).0),
+            )
         };
         held_slot2.as_ref_cf().increment_use_count();
+        held_slot3.as_ref_cf().increment_use_count();
+        held_slot4.as_ref_cf().increment_use_count();
+        held_slot5.as_ref_cf().increment_use_count();
         assert!(held_slot2.is_in_use());
+        assert!(held_slot3.is_in_use());
+        assert!(held_slot4.is_in_use());
+        assert!(held_slot5.is_in_use());
 
-        // Second present must skip in-use slot 2 and bind slot 0 instead.
+        // Second present must skip in-use slots 2..=5 and bind slot 0 instead.
         ctx.prepare_for_rendering();
         ctx.present();
         assert_ne!(
             ctx.bound_slot.get(),
             2,
-            "Surfman triple buffer must skip in-use IOSurface slot 2"
+            "Surfman 6-slot ring must skip in-use IOSurface slot 2"
+        );
+        assert_ne!(
+            ctx.bound_slot.get(),
+            3,
+            "Surfman 6-slot ring must skip in-use IOSurface slot 3"
+        );
+        assert_ne!(
+            ctx.bound_slot.get(),
+            4,
+            "Surfman 6-slot ring must skip in-use IOSurface slot 4"
+        );
+        assert_ne!(
+            ctx.bound_slot.get(),
+            5,
+            "Surfman 6-slot ring must skip in-use IOSurface slot 5"
         );
         assert_eq!(ctx.bound_slot.get(), 0);
 
-        // Now mark ALL 3 surfaces in use -> dropped_busy_frames increments cleanly.
+        // Now mark ALL 6 surfaces in use -> dropped_busy_frames increments cleanly.
         let (held_slot1, held_slot0) = {
             let device = ctx.device.borrow();
             let mut context = ctx.context.borrow_mut();
@@ -851,5 +1007,51 @@ mod tests {
         held_slot0.as_ref_cf().decrement_use_count();
         held_slot1.as_ref_cf().decrement_use_count();
         held_slot2.as_ref_cf().decrement_use_count();
+        held_slot3.as_ref_cf().decrement_use_count();
+        held_slot4.as_ref_cf().decrement_use_count();
+        held_slot5.as_ref_cf().decrement_use_count();
+    }
+
+    #[test]
+    fn paced_refresh_driver_fires_all_callbacks_and_stays_phase_locked() {
+        use std::sync::mpsc;
+
+        let driver = PacedRefreshDriver::new();
+        let (tx, rx) = mpsc::channel::<(usize, Instant)>();
+
+        // Register two callbacks for the first frame; both must fire together.
+        let tx_a = tx.clone();
+        driver.observe_next_frame(Box::new(move || {
+            let _ = tx_a.send((1, Instant::now()));
+        }));
+        let tx_b = tx.clone();
+        driver.observe_next_frame(Box::new(move || {
+            let _ = tx_b.send((2, Instant::now()));
+        }));
+
+        let (id_a, t1) = rx.recv_timeout(Duration::from_millis(250)).expect("cb 1");
+        let (id_b, _) = rx.recv_timeout(Duration::from_millis(250)).expect("cb 2");
+        assert_eq!(id_a + id_b, 3);
+
+        // Simulate 2.5ms of paint work per frame across 3 subsequent frames; phase locking keeps
+        // the 3-interval span anchored near 3 * 8.333 ms (~25 ms) rather than accumulating
+        // 3 * (2.5 ms + 8.333 ms) = 32.5+ ms.
+        let mut last_t = t1;
+        for seq in 3..=5 {
+            std::thread::sleep(Duration::from_micros(2_500));
+            let tx_next = tx.clone();
+            driver.observe_next_frame(Box::new(move || {
+                let _ = tx_next.send((seq, Instant::now()));
+            }));
+            let (id, ts) = rx.recv_timeout(Duration::from_millis(250)).expect("cb seq");
+            assert_eq!(id, seq);
+            last_t = ts;
+        }
+
+        let span = last_t.saturating_duration_since(t1);
+        assert!(
+            span >= Duration::from_millis(16) && span < Duration::from_millis(31),
+            "expected 3 phase-locked frames (~25ms) even with 2.5ms/frame work, got {span:?}"
+        );
     }
 }

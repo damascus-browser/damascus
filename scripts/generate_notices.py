@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Set, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 FIRST_PARTY_CRATES: Set[str] = {
+    "agent-control",
     "browser-core",
     "browser-ipc",
     "browser-shell",
@@ -94,7 +95,7 @@ def build_notices_markdown() -> str:
     lines.append("# Third-Party Notices & Attributions")
     lines.append("")
     lines.append(
-        "The Rust Browser main project (`browser-core`, `browser-ipc`, `browser-shell`, "
+        "The Rust Browser main project (`agent-control`, `browser-core`, `browser-ipc`, `browser-shell`, "
         "`engine-host`, `privacy-broker`, `credential-keepassxc`, and `servo-host`) is licensed "
         "under the **GNU Affero General Public License, Version 3 (`AGPL-3.0-only`)**. "
         "See [`LICENSE`](LICENSE) for the complete license text."

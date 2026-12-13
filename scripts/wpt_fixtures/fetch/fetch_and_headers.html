@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>WPT Fetch: JSON, Headers, AbortController & URLSearchParams</title>
+  <script src="/resources/testharness.js"></script>
+</head>
+<body>
+  <script>
+    test(() => {
+      const h = new Headers({ "Content-Type": "application/json", "X-Custom": "alpha" });
+      assert_equals(h.get("content-type"), "application/json");
+      assert_equals(h.get("x-custom"), "alpha");
+      const u = new URL("https://example.test/search?q=servo&tab=1");
+      assert_equals(u.searchParams.get("q"), "servo");
+      u.searchParams.set("tab", "2");
+      assert_equals(u.searchParams.get("tab"), "2");
+    }, "Headers case-insensitivity and URLSearchParams manipulation");
+
+    promise_test(async () => {
+      const resp = await fetch("/api/echo.json");
+      assert_equals(resp.status, 200);
+      const data = await resp.json();
+      assert_equals(data.ok, true);
+      assert_equals(data.engine, "rust-browser");
+    }, "fetch() retrieves local JSON endpoint with status 200");
+
+    promise_test(async () => {
+      const resp = await fetch("/api/missing.json");
+      assert_equals(resp.status, 404);
+      assert_false(resp.ok);
+    }, "fetch() reports 404 status with ok=false");
+  </script>
+</body>
+</html>

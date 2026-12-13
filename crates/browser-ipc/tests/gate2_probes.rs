@@ -131,6 +131,7 @@ mod macos_probes {
         let cfg = SandboxConfig {
             container_dir: Some(link_path.clone()),
             proxy_port: None,
+            devtools_port: None,
             extra_read_paths: Vec::new(),
         };
         let err = apply_renderer_sandbox(&cfg).expect_err("symlink to bad SBPL target must fail");
@@ -142,6 +143,7 @@ mod macos_probes {
         let extra_cfg = SandboxConfig {
             container_dir: None,
             proxy_port: None,
+            devtools_port: None,
             extra_read_paths: vec![link_path],
         };
         let err2 = apply_renderer_sandbox(&extra_cfg)
@@ -168,6 +170,7 @@ mod macos_probes {
             let cfg = SandboxConfig {
                 container_dir: Some(container_dir.clone()),
                 proxy_port: Some(allowed_port),
+                devtools_port: None,
                 extra_read_paths: Vec::new(),
             };
             apply_renderer_sandbox(&cfg).expect("apply_renderer_sandbox in child");

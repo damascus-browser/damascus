@@ -1,10 +1,26 @@
 //! Shared domain types, policies, and engine backend contract for the Profile C+ Rust browser.
 
+pub mod agent;
+pub mod credentials;
+pub mod devtools;
 pub mod media;
 pub mod privacy;
 pub mod tab;
 pub mod telemetry;
 
+pub use agent::{
+    ActRequest, AgentBannerState, AgentStatusSnapshot, AxNodeSnapshot, BoundingBox,
+    BrowserStatusSnapshot, CapabilityScope, CapabilitySinkKind, CapabilityTokenClaims,
+    ConsoleEntry, CookieRecord, DomAxSnapshot, ElementAction, ElementActionResult, ElementRef,
+    InterceptAction, NavOp, NetworkEntry, NetworkInterceptRule, PrivacyEventSink, PrivacyOp,
+    ScreenshotOutput, SetOfMarkLabel, SettledResult, SinkApprovalRequest, SinkDecision,
+    SnapshotDiffOp, SnapshotOpts, StorageSnapshot, TabOp, TrustedFillSummary, WaitSettledOptions,
+};
+pub use credentials::{
+    AutofillFillPayload, AutofillFormEvent, DetectedFormField, FormFieldKind,
+    WebAuthnCeremonyRequest, WebAuthnCeremonyResponse, WebAuthnKind,
+};
+pub use devtools::{DevtoolsPanelKind, DevtoolsServerInfo, PickedElementInfo};
 pub use media::{
     DrmDetectionInfo, DrmHandoffTarget, DrmTrigger, MediaCommand, MediaPlaybackState, TabMediaState,
 };
@@ -868,5 +884,209 @@ mod tests {
         });
         let tab: TabRecord = serde_json::from_value(legacy_tab).expect("deserialize legacy TabRecord");
         assert_eq!(tab.zoom_factor, 1.0);
+    }
+
+    #[test]
+    fn pass2_agent_credentials_devtools_dtos_roundtrip_and_redact_secrets() {
+        let tab_id = TabId::new();
+        let claims = CapabilityTokenClaims {
+            token_id: Uuid::new_v4(),
+            scopes: vec![
+                CapabilityScope::ReadInspect,
+                CapabilityScope::NavigateControl,
+            ],
+            issued_at_ms: 1_000,
+            expires_at_ms: 901_000,
+            agent_name: "pi-agent".to_owned(),
+            tab_scope: Some(tab_id),
+        };
+        assert!(claims.has_scope(CapabilityScope::ReadInspect));
+        assert!(!claims.has_scope(CapabilityScope::AdminSink));
+        assert!(!claims.is_expired(500_000));
+        assert!(claims.is_expired(901_000));
+        let claims_round: CapabilityTokenClaims =
+            serde_json::from_str(&serde_json::to_string(&claims).unwrap()).unwrap();
+        assert_eq!(claims_round, claims);
+
+        let bbox = BoundingBox {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 40.0,
+        };
+        assert!(bbox.is_valid());
+        assert_eq!(bbox.center(), (60.0, 40.0));
+
+        let snapshot = DomAxSnapshot {
+            snapshot_id: 7,
+            generation: 3,
+            url: "https://example.org/".to_owned(),
+            title: "Example".to_owned(),
+            is_diff: true,
+            root: None,
+            diff_ops: vec![
+                SnapshotDiffOp::Added {
+                    parent_key: "root".to_owned(),
+                    node: AxNodeSnapshot {
+                        ref_id: Some("e1".to_owned()),
+                        node_key: "btn-1".to_owned(),
+                        role: "button".to_owned(),
+                        name: "Submit".to_owned(),
+                        value: None,
+                        states: vec!["focusable".to_owned()],
+                        bbox: Some(bbox),
+                        children: Vec::new(),
+                    },
+                },
+                SnapshotDiffOp::Changed {
+                    node_key: "btn-1".to_owned(),
+                    name: Some("Save".to_owned()),
+                    value: None,
+                    states: None,
+                    bbox: None,
+                },
+                SnapshotDiffOp::Removed {
+                    node_key: "old-1".to_owned(),
+                },
+            ],
+            refs: vec![ElementRef {
+                ref_id: "e1".to_owned(),
+                frame_path: vec![0, 1],
+                backend_node_id: 42,
+                tag: "button".to_owned(),
+                role: "button".to_owned(),
+                name: "Save".to_owned(),
+                value: None,
+                bbox,
+                interactive: true,
+                in_shadow_dom: true,
+                visible: true,
+            }],
+        };
+        let snap_round: DomAxSnapshot =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        assert_eq!(snap_round, snapshot);
+
+        let storage = StorageSnapshot {
+            origin: "https://example.org".to_owned(),
+            cookies: vec![CookieRecord {
+                name: "sid".to_owned(),
+                value: "opaque".to_owned(),
+                domain: "example.org".to_owned(),
+                path: "/".to_owned(),
+                http_only: true,
+                secure: true,
+                same_site: Some("Strict".to_owned()),
+                expires_epoch_secs: Some(1_900_000_000),
+            }],
+            local_storage: vec![("k".to_owned(), "v".to_owned())],
+            session_storage: vec![("sk".to_owned(), "sv".to_owned())],
+        };
+        let storage_round: StorageSnapshot =
+            serde_json::from_str(&serde_json::to_string(&storage).unwrap()).unwrap();
+        assert_eq!(storage_round, storage);
+
+        let intercept = NetworkInterceptRule {
+            intercept_id: Uuid::new_v4(),
+            url_pattern: "*://tracker.test/*".to_owned(),
+            action: InterceptAction::Block,
+        };
+        let intercept_round: NetworkInterceptRule =
+            serde_json::from_str(&serde_json::to_string(&intercept).unwrap()).unwrap();
+        assert_eq!(intercept_round, intercept);
+
+        let sink_req = SinkApprovalRequest {
+            request_id: Uuid::new_v4(),
+            tab_id,
+            agent_name: "claude".to_owned(),
+            sink: CapabilitySinkKind::CrossOriginPost {
+                origin: "https://untrusted.example".to_owned(),
+                target_url: "https://api.other.example/post".to_owned(),
+            },
+            tainted: true,
+            reason: "Tainted cross-origin POST".to_owned(),
+        };
+        let sink_round: SinkApprovalRequest =
+            serde_json::from_str(&serde_json::to_string(&sink_req).unwrap()).unwrap();
+        assert_eq!(sink_round, sink_req);
+        assert_eq!(
+            serde_json::from_str::<SinkDecision>(
+                &serde_json::to_string(&SinkDecision::AllowOnce).unwrap()
+            )
+            .unwrap(),
+            SinkDecision::AllowOnce
+        );
+
+        let payload = AutofillFillPayload {
+            tab_id,
+            origin: "https://login.example".to_owned(),
+            username: "alice@example.org".to_owned(),
+            password: "super-secret-password-999".to_owned(),
+            totp_code: Some("654321".to_owned()),
+            submit: false,
+        };
+        let dbg = format!("{payload:?}");
+        assert!(!dbg.contains("super-secret-password-999"));
+        assert!(!dbg.contains("654321"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("alice@example.org"));
+
+        let webauthn_req = WebAuthnCeremonyRequest {
+            request_id: Uuid::new_v4(),
+            tab_id,
+            origin: "https://passkey.example".to_owned(),
+            rp_id: "passkey.example".to_owned(),
+            kind: WebAuthnKind::Get,
+            options_json: r#"{"challenge":"abc"}"#.to_owned(),
+        };
+        let webauthn_round: WebAuthnCeremonyRequest =
+            serde_json::from_str(&serde_json::to_string(&webauthn_req).unwrap()).unwrap();
+        assert_eq!(webauthn_round, webauthn_req);
+
+        let picked = PickedElementInfo {
+            selector: "button#save.primary".to_owned(),
+            tag: "button".to_owned(),
+            id: Some("save".to_owned()),
+            classes: vec!["primary".to_owned()],
+            bbox,
+            computed_styles: vec![("color".to_owned(), "rgb(255, 255, 255)".to_owned())],
+            outer_html_preview: "<button id=\"save\">Save</button>".to_owned(),
+        };
+        let picked_round: PickedElementInfo =
+            serde_json::from_str(&serde_json::to_string(&picked).unwrap()).unwrap();
+        assert_eq!(picked_round, picked);
+
+        let status = BrowserStatusSnapshot {
+            engine: EngineKind::Servo,
+            active_tab_id: Some(tab_id),
+            devtools_info: Some(DevtoolsServerInfo {
+                host: "127.0.0.1".to_owned(),
+                port: 9222,
+                token: "abcdef12".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let status_round: BrowserStatusSnapshot =
+            serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
+        assert_eq!(status_round, status);
+
+        let act = ActRequest {
+            ref_id: Some("e1".to_owned()),
+            frame_path: vec![0],
+            action: ElementAction::Press {
+                key: "Enter".to_owned(),
+                modifiers: Modifiers {
+                    shift: false,
+                    control: false,
+                    alt: false,
+                    platform: true,
+                },
+            },
+            x: None,
+            y: None,
+        };
+        let act_round: ActRequest =
+            serde_json::from_str(&serde_json::to_string(&act).unwrap()).unwrap();
+        assert_eq!(act_round, act);
     }
 }

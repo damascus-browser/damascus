@@ -685,7 +685,7 @@ fn e2e_live_render_tab_groups_adblock_and_vision_capture() {
 
     // Verify PrivacyBroker pipeline directly against our exact page1/target fixtures.
     {
-        let mut broker = PrivacyBroker::with_default_bundled_lists();
+        let broker = PrivacyBroker::with_default_bundled_lists();
         let tracker_decision = broker.evaluate_request(&EvaluateRequest {
             tab_id: TabId::new(),
             container_id: ContainerId::default_container(),

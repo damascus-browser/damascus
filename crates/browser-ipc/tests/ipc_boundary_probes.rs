@@ -613,6 +613,7 @@ fn privacy_response_cache_ttl_and_sandbox_contract() {
     let cfg = SandboxConfig {
         container_dir: Some(std::path::PathBuf::from("/tmp/container")),
         proxy_port: Some(8080),
+        devtools_port: None,
         extra_read_paths: vec![std::path::PathBuf::from("/nix/store")],
     };
     assert_eq!(cfg.proxy_port, Some(8080));

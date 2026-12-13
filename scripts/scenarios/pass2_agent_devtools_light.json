@@ -1,0 +1,22 @@
+{
+  "steps": [
+    { "action": "mute_tab", "muted": true },
+    { "action": "set_theme", "mode": "Light" },
+    { "action": "wait_ms", "ms": 300 },
+    {
+      "action": "open_container_tab",
+      "container": "ephemeral-agent-light",
+      "url": "data:text/html,<title>Agent + DevTools Light</title><style>body{font-family:system-ui,sans-serif;background:%23f8fafc;color:%230f172a;margin:0;padding:32px}h1{color:%230284c7}.card{background:%23ffffff;border:1px solid %23cbd5e1;border-radius:12px;padding:20px;margin-top:16px}button,input{padding:10px 14px;border-radius:8px;border:1px solid %23cbd5e1;background:%23f8fafc;color:%230f172a;margin-right:8px}button{background:%230284c7;color:%23ffffff;border-color:%230369a1;font-weight:600}</style><h1>Rust Browser Agent Workspace (Light)</h1><p>High-contrast light palette for Agent Active bar, Set-of-Mark badges, and DevTools Console/Network.</p><div class='card'><input id='query' type='text' value='strict-tier' aria-label='Policy query'/><button id='apply-btn' type='button'>Run Audit</button><a id='spec-link' href='https://servo.org/'>Documentation</a></div>"
+    },
+    { "action": "wait_for_frames", "min_frames": 1, "timeout_ms": 8000 },
+    { "action": "wait_ms", "ms": 400 },
+    { "action": "key_press", "key": "F9" },
+    { "action": "wait_ms", "ms": 450 },
+    { "action": "key_press", "key": "F12" },
+    { "action": "wait_ms", "ms": 300 },
+    { "action": "key_press", "key": "F12", "shift": true },
+    { "action": "wait_ms", "ms": 500 },
+    { "action": "capture_window", "path": "target/scenario_captures/pass2_agent_devtools_light.png" },
+    { "action": "quit" }
+  ]
+}

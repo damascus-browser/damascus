@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>WPT DOM: Query, Shadow DOM & MutationObserver</title>
+  <script src="/resources/testharness.js"></script>
+</head>
+<body>
+  <div id="host"></div>
+  <ul id="list"><li class="item">one</li><li class="item">two</li></ul>
+  <script>
+    test(() => {
+      const items = document.querySelectorAll("#list .item");
+      assert_equals(items.length, 2);
+      assert_equals(items[0].textContent, "one");
+      const frag = document.createDocumentFragment();
+      const li = document.createElement("li");
+      li.className = "item";
+      li.textContent = "three";
+      frag.appendChild(li);
+      document.getElementById("list").appendChild(frag);
+      assert_equals(document.querySelectorAll("#list .item").length, 3);
+    }, "DocumentFragment and querySelectorAll update DOM synchronously");
+
+    test(() => {
+      const host = document.getElementById("host");
+      const shadow = host.attachShadow({ mode: "open" });
+      shadow.innerHTML = '<button id="inner-btn">Click</button>';
+      assert_equals(host.shadowRoot.getElementById("inner-btn").textContent, "Click");
+      let observed = false;
+      host.addEventListener("ping", () => { observed = true; });
+      shadow.getElementById("inner-btn").dispatchEvent(
+        new CustomEvent("ping", { bubbles: true, composed: true })
+      );
+      assert_true(observed, "composed CustomEvent crosses shadow boundary");
+    }, "Open ShadowRoot and composed CustomEvent propagation");
+
+    promise_test(async () => {
+      const target = document.createElement("div");
+      const seen = [];
+      const obs = new MutationObserver((records) => {
+        for (const r of records) seen.push(r.type);
+      });
+      obs.observe(target, { childList: true, attributes: true });
+      target.setAttribute("data-ok", "1");
+      target.appendChild(document.createElement("span"));
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 20));
+      obs.disconnect();
+      assert_true(seen.includes("attributes"));
+      assert_true(seen.includes("childList"));
+    }, "MutationObserver delivers attribute and childList mutations");
+  </script>
+</body>
+</html>

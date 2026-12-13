@@ -6,7 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+agent-control.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
 browser-core.workspace = true
 browser-ipc.workspace = true
 credential-keepassxc.workspace = true

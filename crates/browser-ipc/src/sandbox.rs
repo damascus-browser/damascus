@@ -21,6 +21,9 @@ pub struct SandboxConfig {
     pub container_dir: Option<PathBuf>,
     /// Optional loopback `PrivacyBrokerProxy` port (`127.0.0.1:<port>`) permitted for outbound TCP.
     pub proxy_port: Option<u16>,
+    /// Optional loopback DevTools RDP server port (`localhost:<port>`) permitted for inbound TCP.
+    #[serde(default)]
+    pub devtools_port: Option<u16>,
     /// Additional read-only directories (e.g., app bundle `Helpers`/`Resources` or Nix store paths).
     pub extra_read_paths: Vec<PathBuf>,
 }
@@ -231,6 +234,11 @@ mod imp {
         {
             bail!("SandboxConfig.proxy_port cannot be 0");
         }
+        if let Some(port) = config.devtools_port
+            && port == 0
+        {
+            bail!("SandboxConfig.devtools_port cannot be 0");
+        }
 
         let mut sbpl = String::with_capacity(2048);
         sbpl.push_str("(version 1)\n");
@@ -297,6 +305,12 @@ mod imp {
         if let Some(port) = config.proxy_port {
             sbpl.push_str(&format!(
                 "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+            ));
+        }
+
+        if let Some(port) = config.devtools_port {
+            sbpl.push_str(&format!(
+                "(allow network-inbound (local ip \"localhost:{port}\"))\n"
             ));
         }
 
@@ -649,9 +663,11 @@ mod tests {
         let cfg = SandboxConfig {
             container_dir: Some(PathBuf::from("/tmp/container")),
             proxy_port: Some(8080),
+            devtools_port: Some(9222),
             extra_read_paths: vec![PathBuf::from("/nix/store")],
         };
         assert_eq!(cfg.proxy_port, Some(8080));
+        assert_eq!(cfg.devtools_port, Some(9222));
 
         let audit = SandboxAuditResult {
             enforced: false,
@@ -677,6 +693,7 @@ mod tests {
             let bad_cfg = SandboxConfig {
                 container_dir: Some(PathBuf::from(bad)),
                 proxy_port: None,
+                devtools_port: None,
                 extra_read_paths: Vec::new(),
             };
             assert!(
@@ -685,7 +702,7 @@ mod tests {
             );
         }
 
-        // Ephemeral / probe config: no container_dir and no proxy_port -> only /dev/null writable, no container/cache writes, and no network-outbound.
+        // Ephemeral / probe config: no container_dir, proxy_port, or devtools_port -> only /dev/null writable, no container/cache writes, and no network rules.
         let minimal = SandboxConfig::default();
         let minimal_sbpl = imp::build_sbpl_profile(&minimal).expect("build minimal SBPL");
         assert!(minimal_sbpl.contains("(version 1)"));
@@ -694,14 +711,16 @@ mod tests {
         assert_eq!(minimal_sbpl.matches("file-write*").count(), 1);
         assert!(!minimal_sbpl.contains("com.apple.metal\""));
         assert!(!minimal_sbpl.contains("network-outbound"));
+        assert!(!minimal_sbpl.contains("network-inbound"));
         assert!(!minimal_sbpl.contains("/etc"));
 
-        // Persistent container + proxy port: grants container_dir + cache rw and exact 127.0.0.1:<port>.
+        // Persistent container + proxy port + devtools port: grants container_dir + cache rw and exact localhost ports.
         let tmp_dir = std::env::temp_dir().join(format!("rb-sbpl-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let full = SandboxConfig {
             container_dir: Some(tmp_dir.clone()),
             proxy_port: Some(41234),
+            devtools_port: Some(41235),
             extra_read_paths: Vec::new(),
         };
         let full_sbpl = imp::build_sbpl_profile(&full).expect("build full SBPL");
@@ -710,6 +729,7 @@ mod tests {
         assert!(full_sbpl.contains("com.apple.metal"));
         assert!(full_sbpl.contains("com.apple.MTLCompilerService"));
         assert!(full_sbpl.contains("(allow network-outbound (remote ip \"localhost:41234\"))"));
+        assert!(full_sbpl.contains("(allow network-inbound (local ip \"localhost:41235\"))"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -725,8 +745,17 @@ mod tests {
         let zero_port = SandboxConfig {
             container_dir: None,
             proxy_port: Some(0),
+            devtools_port: None,
             extra_read_paths: Vec::new(),
         };
         assert!(imp::build_sbpl_profile(&zero_port).is_err());
+
+        let zero_devtools_port = SandboxConfig {
+            container_dir: None,
+            proxy_port: None,
+            devtools_port: Some(0),
+            extra_read_paths: Vec::new(),
+        };
+        assert!(imp::build_sbpl_profile(&zero_devtools_port).is_err());
     }
 }

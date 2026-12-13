@@ -1,6 +1,11 @@
 //! Production Profile C+ Browser Shell (`browser-shell`) built on official `gpui 0.3.0`.
 
+mod agent_ui;
+mod autofill_ui;
 mod automation;
+mod bus_host;
+mod devtools_rdp;
+mod devtools_ui;
 mod downloads;
 mod drm;
 mod engine_process;
@@ -10,22 +15,43 @@ mod tabs;
 mod theme;
 mod viewport_view;
 
+use agent_control::{
+    AgentControlService, BiDiServerConfig, BiDiServerHandle, BusServerHandle,
+    InProcessMcpDispatcher, McpMode, SafetyPolicy, default_agent_scopes, resolve_bus_socket_path,
+    serve_mcp_streams, start_bidi_server,
+};
+use agent_ui::{AGENT_BANNER_HEIGHT, ephemeral_agent_badge_style};
+use anyhow::Context as _;
+use autofill_ui::{AutofillAction, AutofillPopoverState};
 use automation::{
     BenchTelemetryReport, CaptureScenario, NavTimingEntry, ScenarioStep, ShellCliOptions,
-    capture_active_window_png, compute_p95_frame_ms,
+    capture_active_window_png, compute_input_latency_summary, compute_p95_frame_ms,
 };
+#[cfg(target_os = "macos")]
+use base64::Engine as _;
 use browser_core::{
+    AgentStatusSnapshot, AutofillFillPayload, AutofillFormEvent, BrowserStatusSnapshot,
     CompositingPath, CompositingStats, ContainerId, ContainerProfile, ContextMenuActionKind,
-    ContextMenuPayload, DownloadState, DrmDetectionInfo, DrmHandoffTarget, DrmTrigger, EngineKind,
-    FindInPageQuery, FindInPageResult, InputEvent, MediaCommand, MediaPlaybackState, Modifiers,
-    MouseButton as CoreMouseButton, ResolvedTheme, TabGroupColor, TabGroupId, TabId,
-    TabLifecycleState, TabRecord, ThemeMode, ViewportSize, normalize_address_input,
+    ContextMenuPayload, DevtoolsPanelKind, DomainPolicy, DownloadState, DrmDetectionInfo,
+    DrmHandoffTarget, DrmTrigger, ElementAction, ElementActionResult, EngineKind, FindInPageQuery,
+    FindInPageResult, InputEvent, MediaCommand, MediaPlaybackState, Modifiers,
+    MouseButton as CoreMouseButton, NavOp, PrivacyEventSink, PrivacyFilterEvent, PrivacyOp,
+    ResolvedTheme, ScreenshotOutput, SetOfMarkLabel, SettledResult, SinkDecision, TabGroupColor,
+    TabGroupId, TabId, TabLifecycleState, TabOp, TabRecord, ThemeMode, TrustedFillSummary,
+    ViewportSize, WebAuthnCeremonyRequest, WebAuthnCeremonyResponse, WebAuthnKind,
+    normalize_address_input,
 };
-use browser_ipc::EngineToShell;
-use credential_keepassxc::KeePassXcClient;
+use browser_ipc::{EngineToShell, ShellToEngine};
+use bus_host::{AgentShellUiState, GpuiShellBridge, PendingShellRpcs, ShellCommandEnvelope};
+use credential_keepassxc::{
+    CredentialProvider as _, KeePassXcClient, LoginSummary, PasskeyCreateRequest,
+    PasskeyGetRequest, VaultStatus, WebAuthnRouter, default_platform_uv_gate,
+};
+use devtools_rdp::{RdpClient, RdpDomNode, RdpSessionInfo, RdpStyleSheet};
+use devtools_ui::{DevtoolsCallbacks, DevtoolsDockMode, DevtoolsDrawerState};
 use downloads::{DownloadManager, default_downloads_dir};
 use drm::{DrmLaunchCommand, DrmLauncher, SystemDrmLauncher};
-use engine_process::{EngineSelection, EngineSupervisor};
+use engine_process::{EngineSelection, EngineSupervisor, WakeTx, wake_channel};
 use gpui::{
     AnyWindowHandle, App, ClipboardItem, Context, Entity, KeyBinding, Menu, MenuItem, MouseButton,
     PathPromptOptions, QuitMode, SharedString, Subscription, SystemMenuType, TaskExt as _,
@@ -34,7 +60,7 @@ use gpui::{
 };
 use omnibox::{OmniboxInput, SuggestionDropdownState, omnibox_key_bindings};
 use privacy_broker::PrivacyTier;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -45,6 +71,7 @@ use storage::{
 };
 use tabs::{TabManager, TabStripItem};
 use theme::{ThemeManager, container_badge_style, window_appearance_to_resolved};
+use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 use url::Url;
 use viewport_view::{ViewportGesture, ViewportSurfaceHost};
@@ -74,6 +101,7 @@ actions!(
         ToggleHistoryPanel,
         ToggleDownloadsPopover,
         ToggleContainerPicker,
+        ToggleDevTools,
         OpenHtmlFile,
         SaveSessionFile,
         LoadSessionFile,
@@ -86,7 +114,85 @@ const TOOLBAR_HEIGHT: f32 = 44.0;
 const BOOKMARKS_BAR_HEIGHT: f32 = 30.0;
 const DRM_BANNER_HEIGHT: f32 = 40.0;
 const MAX_FRAME_INTERVAL_SAMPLES: usize = 2048;
+const MAX_INPUT_LATENCY_SAMPLES: usize = 2048;
 const ACTIVE_FRAME_IDLE_GAP_US: u64 = 250_000;
+
+#[derive(Clone, Debug, Default)]
+struct Pass2CliOptions {
+    bus_socket: Option<PathBuf>,
+    token_file: Option<PathBuf>,
+    bidi_port: Option<u16>,
+    mcp_stdio: bool,
+    mcp_mode: McpMode,
+    ctl_json: Option<String>,
+}
+
+struct ShellPrivacySink {
+    ring_sink: Arc<dyn PrivacyEventSink>,
+    devtools_tx: mpsc::Sender<PrivacyFilterEvent>,
+    wake_tx: Option<WakeTx>,
+}
+
+impl PrivacyEventSink for ShellPrivacySink {
+    fn on_privacy_event(&self, event: PrivacyFilterEvent) {
+        self.ring_sink.on_privacy_event(event.clone());
+        let _ = self.devtools_tx.send(event);
+        if let Some(ref w) = self.wake_tx {
+            w.notify();
+        }
+    }
+}
+
+enum AutofillAsyncResult {
+    KeepassStatusBanner(String),
+    FormMatched {
+        event: AutofillFormEvent,
+        status: VaultStatus,
+        entries: Vec<LoginSummary>,
+    },
+    VaultRefreshed {
+        tab_id: TabId,
+        origin: String,
+        status: VaultStatus,
+        entries: Vec<LoginSummary>,
+        error: Option<String>,
+    },
+    FillCredential {
+        tab_id: TabId,
+        payload: AutofillFillPayload,
+    },
+    TrustedFillCompleted {
+        tab_id: TabId,
+        payload: Option<AutofillFillPayload>,
+        summary: TrustedFillSummary,
+        reply: oneshot::Sender<anyhow::Result<TrustedFillSummary>>,
+    },
+    WebAuthnResolved {
+        tab_id: TabId,
+        response: WebAuthnCeremonyResponse,
+    },
+    ErrorNote(String),
+}
+
+enum DevtoolsAsyncResult {
+    RdpConnected {
+        session: Box<RdpSessionInfo>,
+        dom_tree: Option<RdpDomNode>,
+        stylesheets: Vec<RdpStyleSheet>,
+    },
+    RdpConnectFailed(String),
+    RdpDomRefreshed {
+        dom_tree: Option<RdpDomNode>,
+        stylesheets: Vec<RdpStyleSheet>,
+        error: Option<String>,
+    },
+    RdpConsoleEval {
+        tab_id: TabId,
+        result_text: String,
+        is_exception: bool,
+    },
+    StatusNote(String),
+}
 
 struct BrowserWindow {
     tabs: TabManager,
@@ -118,7 +224,6 @@ struct BrowserWindow {
     hovered_link: Option<String>,
     page_context_menu: Option<(TabId, ContextMenuPayload)>,
     tab_context_menu: Option<(TabId, f32)>,
-    vsync_frame_pending: bool,
     engine_ready: bool,
     engine_pid: Option<u32>,
     frame_count: u64,
@@ -137,15 +242,55 @@ struct BrowserWindow {
     bench_json_path: Option<PathBuf>,
     last_session_save: Instant,
     last_viewport: ViewportSize,
+    pending_viewport_sync: bool,
     mute_all_audio: bool,
     keepassxc_status: String,
     status_note: String,
+    // M1 Instrumentation Bus, MCP, BiDi & Agent UX
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+    agent_service: Arc<AgentControlService>,
+    shell_cmd_rx: tokio::sync::mpsc::Receiver<ShellCommandEnvelope>,
+    pending_rpcs: PendingShellRpcs,
+    som_pending_requests: HashSet<u64>,
+    agent_ui: AgentShellUiState,
+    custom_containers: Vec<ContainerProfile>,
+    privacy_event_rx: Receiver<PrivacyFilterEvent>,
+    _bus_handle: Option<BusServerHandle>,
+    _bidi_handle: Option<BiDiServerHandle>,
+    // M2 KeePassXC & Passkeys
+    keepassxc: Arc<KeePassXcClient>,
+    webauthn_router: Option<Arc<WebAuthnRouter>>,
+    autofill_popover: AutofillPopoverState,
+    last_autofill_event: Option<AutofillFormEvent>,
+    pending_webauthn_req: Option<WebAuthnCeremonyRequest>,
+    autofill_ui_tx: mpsc::Sender<AutofillAsyncResult>,
+    autofill_ui_rx: Receiver<AutofillAsyncResult>,
+    // M3 Split-Plane DevTools & Servo RDP
+    devtools_drawer: DevtoolsDrawerState,
+    devtools_callbacks: DevtoolsCallbacks,
+    devtools_eval_requests: HashMap<u64, TabId>,
+    devtools_storage_requests: HashSet<u64>,
+    lock_pick_requests: HashSet<u64>,
+    last_hover_pick_sent_at: Option<Instant>,
+    hover_pick_in_flight: bool,
+    user_cosmetic_rules: HashMap<String, Vec<String>>,
+    rdp_client: Arc<Mutex<Option<RdpClient>>>,
+    devtools_async_tx: mpsc::Sender<DevtoolsAsyncResult>,
+    devtools_async_rx: Receiver<DevtoolsAsyncResult>,
+    // M4 Performance & Telemetry
+    last_fps_notify_at: Instant,
+    last_idle_park_check: Instant,
+    is_bench_mode: bool,
+    pending_input_started_at: Option<Instant>,
+    input_latencies_us: Vec<u64>,
+    window_handle: AnyWindowHandle,
     _appearance_sub: Subscription,
 }
 
 impl BrowserWindow {
     fn new(
         cli: ShellCliOptions,
+        pass2_cli: Pass2CliOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -241,6 +386,7 @@ impl BrowserWindow {
                 host.reserve_action::<ToggleHistoryPanel>();
                 host.reserve_action::<ToggleDownloadsPopover>();
                 host.reserve_action::<ToggleContainerPicker>();
+                host.reserve_action::<ToggleDevTools>();
                 host.reserve_action::<OpenHtmlFile>();
                 host.reserve_action::<SaveSessionFile>();
                 host.reserve_action::<LoadSessionFile>();
@@ -300,31 +446,132 @@ impl BrowserWindow {
             }
         };
 
-        let wake_tx = supervisor.as_ref().map(EngineSupervisor::wake_tx);
-        let wake_rx = supervisor.as_mut().and_then(EngineSupervisor::take_wake_rx);
+        let (fallback_wake_tx, fallback_wake_rx) = wake_channel();
+        let wake_tx = supervisor
+            .as_ref()
+            .map_or(fallback_wake_tx, EngineSupervisor::wake_tx);
+        let wake_rx = supervisor
+            .as_mut()
+            .and_then(EngineSupervisor::take_wake_rx)
+            .or(Some(fallback_wake_rx));
         let proxy_addr = supervisor.as_ref().map(EngineSupervisor::privacy_proxy_addr);
+
+        let tokio_rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime for agent-control / keepassxc / rdp"),
+        );
+
+        let (shell_bridge, shell_cmd_rx) = GpuiShellBridge::channel(Some(wake_tx.clone()));
+        let allow_loopback = std::env::var("RUST_BROWSER_ALLOW_LOOPBACK_FIXTURES")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let agent_service = Arc::new(AgentControlService::new(
+            Arc::new(shell_bridge),
+            SafetyPolicy {
+                allow_loopback_fixtures: allow_loopback,
+                ..SafetyPolicy::default()
+            },
+        ));
+
+        let (privacy_event_tx, privacy_event_rx) = mpsc::channel::<PrivacyFilterEvent>();
+        if let Some(ref sup) = supervisor {
+            let guard = sup
+                .privacy_broker()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.set_event_sink(Arc::new(ShellPrivacySink {
+                ring_sink: agent_service.ring_buffers().privacy_event_sink(),
+                devtools_tx: privacy_event_tx,
+                wake_tx: Some(wake_tx.clone()),
+            }));
+        }
+
+        if let Err(err) = agent_service.auth().write_bootstrap_token(
+            &profile_dir,
+            "local-agent",
+            default_agent_scopes(),
+        ) {
+            warn!(?err, "failed to write 0600 Instrumentation Bus bootstrap token");
+        }
+
+        let bus_socket_path =
+            resolve_bus_socket_path(pass2_cli.bus_socket.as_deref(), Some(&profile_dir));
+        #[cfg(unix)]
+        let _bus_handle = match tokio_rt.block_on(agent_control::start_bus_server(
+            bus_socket_path.clone(),
+            Arc::clone(&agent_service),
+        )) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                warn!(?err, socket = %bus_socket_path.display(), "failed to start Instrumentation Bus");
+                None
+            }
+        };
+        #[cfg(not(unix))]
+        let _bus_handle: Option<BusServerHandle> = {
+            let _ = &bus_socket_path;
+            None
+        };
+
+        let _bidi_handle = pass2_cli.bidi_port.and_then(|port| {
+            let cfg = BiDiServerConfig {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                require_auth_token: false,
+            };
+            match tokio_rt.block_on(start_bidi_server(cfg, Arc::clone(&agent_service))) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    warn!(?err, port, "failed to start WebDriver BiDi server");
+                    None
+                }
+            }
+        });
+
+        if pass2_cli.mcp_stdio {
+            let svc = Arc::clone(&agent_service);
+            let claims = svc
+                .auth()
+                .issue_token("mcp-stdio", default_agent_scopes(), None, None)
+                .claims;
+            let dispatcher = Arc::new(InProcessMcpDispatcher {
+                service: svc,
+                claims,
+            });
+            let mode = pass2_cli.mcp_mode;
+            let win_for_mcp = window.window_handle();
+            let (mcp_done_tx, mcp_done_rx) = tokio::sync::oneshot::channel::<()>();
+            tokio_rt.spawn(async move {
+                let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                let stdout = tokio::io::stdout();
+                if let Err(err) = serve_mcp_streams(stdin, stdout, mode, dispatcher).await {
+                    warn!(?err, "MCP stdio server exited with error");
+                }
+                let _ = mcp_done_tx.send(());
+            });
+            cx.spawn(async move |_this, cx| {
+                let _ = mcp_done_rx.await;
+                let _ = win_for_mcp.update(cx, |_, _, cx| cx.quit());
+            })
+            .detach();
+        }
 
         if let Some(ref host) = viewport_host {
             let wake_in = wake_tx.clone();
             host.set_input_sink(Box::new(move |ev| {
                 let _ = input_tx.send(ev);
-                if let Some(ref w) = wake_in {
-                    w.notify();
-                }
+                wake_in.notify();
             }));
             let wake_g = wake_tx.clone();
             host.set_gesture_sink(Box::new(move |g| {
                 let _ = gesture_tx.send(g);
-                if let Some(ref w) = wake_g {
-                    w.notify();
-                }
+                wake_g.notify();
             }));
             let wake_c = wake_tx.clone();
             host.set_context_menu_sink(Box::new(move |x, y| {
                 let _ = ctx_menu_tx.send((x, y));
-                if let Some(ref w) = wake_c {
-                    w.notify();
-                }
+                wake_c.notify();
             }));
         }
 
@@ -337,7 +584,7 @@ impl BrowserWindow {
                 downloads_dir,
                 proxy_addr,
                 Arc::clone(&store),
-                wake_tx,
+                Some(wake_tx.clone()),
             )
             .expect("DownloadManager initialization"),
         );
@@ -472,12 +719,92 @@ impl BrowserWindow {
             }
         });
 
-        let keepassxc_status = match KeePassXcClient::new().socket_path() {
+        let keepassxc = Arc::new(KeePassXcClient::new().with_profile_dir(profile_dir.clone()));
+        let hw_client = credential_keepassxc::Fido2HardwareClient::new()
+            .ok()
+            .map(Arc::new);
+        let webauthn_router = match WebAuthnRouter::new(
+            &profile_dir,
+            Some(Arc::clone(&keepassxc)),
+            hw_client,
+            default_platform_uv_gate(),
+        ) {
+            Ok(router) => Some(Arc::new(router)),
+            Err(err) => {
+                warn!(?err, "failed to initialize WebAuthnRouter platform passkey store");
+                None
+            }
+        };
+
+        let keepassxc_status = match keepassxc.socket_path() {
             Some(p) => format!("KeePassXC socket: {}", p.display()),
             None => "KeePassXC: awaiting desktop daemon".to_owned(),
         };
 
-        // Event-driven CVDisplayLink vsync wakeup via WakeRx + window.on_next_frame() (zero idle polling).
+        let (autofill_ui_tx, autofill_ui_rx) = mpsc::channel::<AutofillAsyncResult>();
+        {
+            let kpxc_probe = Arc::clone(&keepassxc);
+            let af_tx = autofill_ui_tx.clone();
+            let wake_kp = wake_tx.clone();
+            tokio_rt.spawn(async move {
+                if let Ok(st) = kpxc_probe.status().await {
+                    let msg = match st {
+                        VaultStatus::Unlocked { vault_name } => format!(
+                            "KeePassXC unlocked ({})",
+                            vault_name.unwrap_or_else(|| "Vault".to_owned())
+                        ),
+                        VaultStatus::Locked => "KeePassXC locked".to_owned(),
+                        VaultStatus::Unavailable { .. } => {
+                            "KeePassXC: awaiting desktop daemon".to_owned()
+                        }
+                    };
+                    let _ = af_tx.send(AutofillAsyncResult::KeepassStatusBanner(msg));
+                    wake_kp.notify();
+                }
+            });
+        }
+
+        let (devtools_async_tx, devtools_async_rx) = mpsc::channel::<DevtoolsAsyncResult>();
+        let rdp_client = Arc::new(Mutex::new(None));
+
+        let weak_repl = cx.entity().downgrade();
+        let viewport_focus_for_repl = viewport_host.as_ref().map(|h| h.focus_handle(cx));
+        let console_repl_input = cx.new(|cx| {
+            let mut input = OmniboxInput::new(
+                "",
+                initial_palette,
+                Arc::new(move |expr, window, cx| {
+                    if !expr.trim().is_empty()
+                        && let Some(entity) = weak_repl.upgrade()
+                    {
+                        entity.update(cx, |this, cx| {
+                            this.eval_devtools_console(expr, cx);
+                            this.devtools_drawer.console_repl_draft.clear();
+                            if let Some(ref ent) = this.devtools_drawer.console_repl_input {
+                                ent.update(cx, |inp, cx| inp.set_text("", false, window, cx));
+                            }
+                        });
+                    }
+                }),
+                Arc::new(move |window, cx| {
+                    if let Some(ref handle) = viewport_focus_for_repl {
+                        window.focus(handle, cx);
+                    }
+                }),
+                cx,
+            );
+            input.set_placeholder("Evaluate JS expression (e.g. document.title)…");
+            input
+        });
+
+        let mut devtools_drawer = DevtoolsDrawerState::with_repl_input(console_repl_input);
+        devtools_drawer.current_page_url = active_initial_url.clone();
+        devtools_drawer.active_container = active_tab_snapshot.container_id.clone();
+
+        let devtools_callbacks = Self::build_devtools_callbacks(cx.entity().downgrade());
+
+        // Event-driven wakeup via WakeRx: drain events and swap IOSurface immediately on the main thread
+        // without deferring `CALayer.setContents` behind `window.on_next_frame()`.
         if let Some(mut wake_rx) = wake_rx {
             let win_handle = window.window_handle();
             cx.spawn(async move |this, cx| {
@@ -485,11 +812,29 @@ impl BrowserWindow {
                     while wake_rx.try_recv().is_ok() {}
                     let res = win_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |browser, cx| {
-                            browser.process_pending_events_and_inputs(cx);
-                            browser.schedule_vsync_frame(window, cx);
+                            browser.process_pending_events_and_inputs_with_window(Some(window), cx);
+                            browser.drain_and_present_surfaces(cx);
                         });
                     });
                     if res.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        let is_bench_mode = cli.bench_json.is_some();
+        if !is_bench_mode {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(10))
+                        .await;
+                    let ok = this.update(cx, |browser, cx| {
+                        browser.park_idle_tabs_tick(cx);
+                    });
+                    if ok.is_err() {
                         break;
                     }
                 }
@@ -539,7 +884,6 @@ impl BrowserWindow {
             hovered_link: None,
             page_context_menu: None,
             tab_context_menu: None,
-            vsync_frame_pending: false,
             engine_ready: false,
             engine_pid: None,
             frame_count: 0,
@@ -558,9 +902,44 @@ impl BrowserWindow {
             bench_json_path,
             last_session_save: Instant::now(),
             last_viewport: initial_viewport,
+            pending_viewport_sync: false,
             mute_all_audio,
             keepassxc_status,
             status_note,
+            tokio_rt,
+            agent_service,
+            shell_cmd_rx,
+            pending_rpcs: PendingShellRpcs::new(),
+            som_pending_requests: HashSet::new(),
+            agent_ui: AgentShellUiState::default(),
+            custom_containers: Vec::new(),
+            privacy_event_rx,
+            _bus_handle,
+            _bidi_handle,
+            keepassxc,
+            webauthn_router,
+            autofill_popover: AutofillPopoverState::default(),
+            last_autofill_event: None,
+            pending_webauthn_req: None,
+            autofill_ui_tx,
+            autofill_ui_rx,
+            devtools_drawer,
+            devtools_callbacks,
+            devtools_eval_requests: HashMap::new(),
+            devtools_storage_requests: HashSet::new(),
+            lock_pick_requests: HashSet::new(),
+            last_hover_pick_sent_at: None,
+            hover_pick_in_flight: false,
+            user_cosmetic_rules: HashMap::new(),
+            rdp_client,
+            devtools_async_tx,
+            devtools_async_rx,
+            last_fps_notify_at: Instant::now(),
+            last_idle_park_check: Instant::now(),
+            is_bench_mode,
+            pending_input_started_at: None,
+            input_latencies_us: Vec::with_capacity(256),
+            window_handle: window.window_handle(),
             _appearance_sub: appearance_sub,
         }
     }
@@ -693,9 +1072,29 @@ impl BrowserWindow {
                         });
                     }
                     ScenarioStep::OpenContainerTab { container, url } => {
+                        let is_ephemeral_agent = container.starts_with("ephemeral-agent-");
                         let _ = this.update(cx, |b, cx| {
                             let cid = ContainerId::new(container);
                             b.open_new_tab_with(cid, &url, cx);
+                            if is_ephemeral_agent {
+                                let svc = Arc::clone(&b.agent_service);
+                                let claims = svc
+                                    .auth()
+                                    .issue_token("claude-code", default_agent_scopes(), None, None)
+                                    .claims;
+                                b.tokio_rt.spawn(async move {
+                                    let _ = svc
+                                        .dispatch(
+                                            &claims,
+                                            "agent_session",
+                                            serde_json::json!({
+                                                "op": "start",
+                                                "agent_name": "claude-code"
+                                            }),
+                                        )
+                                        .await;
+                                });
+                            }
                         });
                     }
                     ScenarioStep::SwitchTab { index } => {
@@ -850,8 +1249,43 @@ impl BrowserWindow {
                         platform,
                         shift,
                     } => {
-                        let _ = this.update(cx, |b, _| {
+                        let _ = this.update(cx, |b, cx| {
                             let tid = b.tabs.active_tab_id();
+                            if key.eq_ignore_ascii_case("F8") {
+                                let next_mode = b.devtools_drawer.dock_mode.next();
+                                b.devtools_drawer.set_dock_mode(next_mode);
+                                b.status_note = format!("DevTools dock: {}", next_mode.label());
+                                cx.notify();
+                                return;
+                            }
+                            if key.eq_ignore_ascii_case("F12") {
+                                if shift {
+                                    b.cycle_devtools_panel(cx);
+                                } else {
+                                    b.toggle_devtools(cx);
+                                }
+                                return;
+                            }
+                            if key.eq_ignore_ascii_case("F9") {
+                                let svc = Arc::clone(&b.agent_service);
+                                let claims = svc
+                                    .auth()
+                                    .issue_token("claude-code", default_agent_scopes(), None, None)
+                                    .claims;
+                                b.tokio_rt.spawn(async move {
+                                    let _ = svc
+                                        .dispatch(
+                                            &claims,
+                                            "snapshot",
+                                            serde_json::json!({
+                                                "tab_id": tid,
+                                                "set_of_mark": true
+                                            }),
+                                        )
+                                        .await;
+                                });
+                                return;
+                            }
                             let modifiers = Modifiers {
                                 shift,
                                 platform,
@@ -1013,14 +1447,62 @@ impl BrowserWindow {
                             b.maybe_save_session(true);
                         });
                     }
+                    ScenarioStep::ShowAutofillDemo { origin, field_rect } => {
+                        let _ = this.update(cx, |b, cx| {
+                            let tid = b.tabs.active_tab_id();
+                            let event = AutofillFormEvent {
+                                tab_id: tid,
+                                origin: origin.clone(),
+                                action_url: None,
+                                focused_field_id: Some("password".to_owned()),
+                                fields: vec![browser_core::DetectedFormField {
+                                    field_id: "password".to_owned(),
+                                    kind: browser_core::FormFieldKind::Password,
+                                    name: "password".to_owned(),
+                                    autocomplete: "current-password".to_owned(),
+                                    rect: field_rect,
+                                    has_value: false,
+                                }],
+                            };
+                            let parsed_origin = Url::parse(&origin)
+                                .unwrap_or_else(|_| Url::parse("https://github.com/").unwrap());
+                            let entries = vec![
+                                LoginSummary {
+                                    id: credential_keepassxc::EntryId("demo-octocat".to_owned()),
+                                    title: "GitHub Personal".to_owned(),
+                                    username: "octocat@github.com".to_owned(),
+                                    origin: parsed_origin.clone(),
+                                    has_totp: true,
+                                    has_passkey: true,
+                                },
+                                LoginSummary {
+                                    id: credential_keepassxc::EntryId("demo-work".to_owned()),
+                                    title: "GitHub Work Admin".to_owned(),
+                                    username: "work-admin@github.com".to_owned(),
+                                    origin: parsed_origin,
+                                    has_totp: false,
+                                    has_passkey: false,
+                                },
+                            ];
+                            b.autofill_popover.open_for_form(
+                                &event,
+                                VaultStatus::Unlocked {
+                                    vault_name: Some("KeePassXC (Personal.kdbx)".to_owned()),
+                                },
+                                entries,
+                            );
+                            b.autofill_popover.has_passkey_request = true;
+                            cx.notify();
+                        });
+                    }
                     ScenarioStep::CaptureWindow { path } => {
                         // Drain any queued engine events/surfaces and force a GPUI frame draw so
                         // `window.render_to_image()` reflects the latest viewport & overlay state.
-                        let _ = this.update(cx, |b, cx| {
-                            b.process_pending_events_and_inputs(cx);
-                            b.drain_and_present_surfaces(cx);
-                        });
                         let _ = window_handle.update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |b, cx| {
+                                b.process_pending_events_and_inputs_with_window(Some(window), cx);
+                                b.drain_and_present_surfaces(cx);
+                            });
                             window.refresh();
                             window.draw(cx).clear(cx);
                         });
@@ -1063,11 +1545,97 @@ impl BrowserWindow {
     }
 
     fn process_pending_events_and_inputs(&mut self, cx: &mut Context<Self>) {
+        self.process_pending_events_and_inputs_with_window(None, cx);
+    }
+
+    fn process_pending_events_and_inputs_with_window(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let mut changed = false;
 
-        // 1. Drain native viewport input events and route to active tab.
+        // 0. Drain pending ShellBridge commands from Instrumentation Bus / MCP / BiDi.
+        while let Ok(cmd) = self.shell_cmd_rx.try_recv() {
+            self.handle_shell_command(cmd, window.as_deref_mut(), cx);
+            changed = true;
+        }
+
+        // 1. Drain native viewport input events and route to active tab (or Element Picker).
         let active_tab = self.tabs.active_tab_id();
         while let Ok(ev) = self.input_rx.try_recv() {
+            if self.pending_input_started_at.is_none()
+                && matches!(
+                    ev,
+                    InputEvent::PointerDown { .. }
+                        | InputEvent::KeyDown { .. }
+                        | InputEvent::Scroll { .. }
+                        | InputEvent::ImeCommit { .. }
+                )
+            {
+                self.pending_input_started_at = Some(Instant::now());
+            }
+
+            if self.devtools_drawer.picker_active {
+                match ev {
+                    InputEvent::PointerMove { x, y } => {
+                        let due = self
+                            .last_hover_pick_sent_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(16));
+                        if due
+                            && !self.hover_pick_in_flight
+                            && let Some(sup) = &self.supervisor
+                        {
+                            self.last_hover_pick_sent_at = Some(Instant::now());
+                            self.hover_pick_in_flight = true;
+                            let req_id = self.pending_rpcs.alloc_id();
+                            sup.send_to_tab(
+                                active_tab,
+                                ShellToEngine::PickElementAt {
+                                    request_id: req_id,
+                                    tab_id: active_tab,
+                                    x,
+                                    y,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    InputEvent::PointerDown {
+                        x,
+                        y,
+                        button: CoreMouseButton::Left,
+                        ..
+                    } => {
+                        if let Some(sup) = &self.supervisor {
+                            let req_id = self.pending_rpcs.alloc_id();
+                            self.lock_pick_requests.insert(req_id);
+                            sup.send_to_tab(
+                                active_tab,
+                                ShellToEngine::PickElementAt {
+                                    request_id: req_id,
+                                    tab_id: active_tab,
+                                    x,
+                                    y,
+                                },
+                            );
+                        }
+                        if let Some(hovered) = self.devtools_drawer.hovered_element.clone() {
+                            self.devtools_drawer.set_picked_element(Some(hovered), true);
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    InputEvent::PointerUp {
+                        button: CoreMouseButton::Left,
+                        ..
+                    } => {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
             if matches!(ev, InputEvent::PointerDown { .. }) && self.has_transient_popovers_open() {
                 self.close_transient_popovers();
                 changed = true;
@@ -1137,8 +1705,21 @@ impl BrowserWindow {
                         self.maybe_save_session(false);
                     }
 
+                    if self.autofill_popover.open
+                        && self.autofill_popover.tab_id == Some(tab_id)
+                    {
+                        let nav_origin = Url::parse(&nav_url)
+                            .ok()
+                            .map(|u| u.origin().ascii_serialization())
+                            .unwrap_or_default();
+                        if nav_origin != self.autofill_popover.origin {
+                            self.autofill_popover.close();
+                        }
+                    }
+
                     if is_active {
                         self.status_note = nav_url.clone();
+                        self.devtools_drawer.current_page_url = nav_url.clone();
                         let tier = self.effective_tier_for_url(&nav_url);
                         let web_theme = self
                             .theme
@@ -1230,26 +1811,176 @@ impl BrowserWindow {
                 EngineToShell::ShutdownAck => {
                     self.status_note = "Engine shut down".to_owned();
                 }
+                EngineToShell::JsEvalResult {
+                    request_id,
+                    tab_id,
+                    value_json,
+                } => {
+                    if self.devtools_eval_requests.remove(&request_id).is_some() {
+                        let (level, message, is_exception) = match value_json {
+                            Ok(val) => ("log".to_owned(), format!("← {val}"), false),
+                            Err(err) => ("error".to_owned(), format!("✖ {err}"), true),
+                        };
+                        self.devtools_drawer.push_console_entry(browser_core::ConsoleEntry {
+                            timestamp_ms: now_epoch_ms(),
+                            tab_id,
+                            level,
+                            message,
+                            source: Some("devtools-repl".to_owned()),
+                            line: None,
+                            is_exception,
+                        });
+                    } else {
+                        self.pending_rpcs.resolve_eval_js(request_id, value_json);
+                    }
+                }
+                EngineToShell::SnapshotCaptured {
+                    request_id,
+                    tab_id: _,
+                    snapshot,
+                } => {
+                    if self.som_pending_requests.remove(&request_id) {
+                        self.agent_ui.set_of_mark_labels = snapshot
+                            .refs
+                            .iter()
+                            .filter(|r| r.visible)
+                            .map(|r| SetOfMarkLabel {
+                                ref_id: r.ref_id.clone(),
+                                bbox: r.bbox,
+                                role: r.role.clone(),
+                                label: r.name.clone(),
+                            })
+                            .collect();
+                        self.agent_ui.set_of_mark_visible = true;
+                    }
+                    self.pending_rpcs.resolve_snapshot(request_id, snapshot);
+                }
+                EngineToShell::ElementActionResult {
+                    request_id,
+                    tab_id: _,
+                    ok,
+                    error,
+                } => {
+                    self.pending_rpcs.resolve_action(request_id, ok, error);
+                }
+                EngineToShell::SettledResult {
+                    request_id,
+                    tab_id: _,
+                    settled,
+                    inflight_requests,
+                    elapsed_ms,
+                } => {
+                    self.pending_rpcs.resolve_settled(
+                        request_id,
+                        SettledResult {
+                            settled,
+                            inflight_requests,
+                            elapsed_ms,
+                        },
+                    );
+                }
+                EngineToShell::StorageQueried {
+                    request_id,
+                    tab_id: _,
+                    storage,
+                } => {
+                    if self.devtools_storage_requests.remove(&request_id) {
+                        self.devtools_drawer.storage_snapshot = Some(storage);
+                    } else {
+                        self.pending_rpcs.resolve_storage(request_id, storage);
+                    }
+                }
+                EngineToShell::CookieOpResult {
+                    request_id,
+                    tab_id,
+                    ok,
+                    error,
+                } => {
+                    if self.devtools_storage_requests.remove(&request_id) {
+                        if let Some(sup) = &self.supervisor {
+                            let refresh_id = self.pending_rpcs.alloc_id();
+                            self.devtools_storage_requests.insert(refresh_id);
+                            sup.send_to_tab(
+                                tab_id,
+                                ShellToEngine::QueryStorage {
+                                    request_id: refresh_id,
+                                    tab_id,
+                                },
+                            );
+                        }
+                    } else {
+                        self.pending_rpcs.resolve_cookie_op(request_id, ok, error);
+                    }
+                }
+                EngineToShell::ConsoleLogged { entry } => {
+                    self.devtools_drawer.push_console_entry(entry.clone());
+                    self.agent_service.push_console_entry(entry);
+                }
+                EngineToShell::NetworkObserved { entry } => {
+                    self.devtools_drawer.push_network_entry(entry.clone());
+                    self.agent_service.push_network_entry(entry);
+                }
+                EngineToShell::AutofillFormDetected { event } => {
+                    self.handle_autofill_form_detected(event);
+                }
+                EngineToShell::WebAuthnRequested { request } => {
+                    self.handle_webauthn_requested(request);
+                }
+                EngineToShell::DevtoolsStarted { info } => {
+                    self.devtools_drawer.rdp_status =
+                        format!("Servo RDP ready on {}:{}", info.host, info.port);
+                    self.devtools_drawer.devtools_info = Some(info.clone());
+                    if self.devtools_drawer.open
+                        && self.devtools_drawer.active_panel == DevtoolsPanelKind::ServoRdp
+                        && !self.devtools_drawer.rdp_connected
+                    {
+                        self.connect_devtools_rdp(info);
+                    }
+                }
+                EngineToShell::ElementPicked {
+                    request_id,
+                    tab_id,
+                    info,
+                } => {
+                    self.hover_pick_in_flight = false;
+                    let is_lock =
+                        request_id.is_some_and(|id| self.lock_pick_requests.remove(&id));
+                    if tab_id == self.tabs.active_tab_id() {
+                        self.devtools_drawer.set_picked_element(info, is_lock);
+                    }
+                }
             }
+        }
+
+        // 4. Drain live PrivacyBroker events for DevTools Privacy panel.
+        while let Ok(ev) = self.privacy_event_rx.try_recv() {
+            self.devtools_drawer.push_privacy_event(ev);
+            changed = true;
+        }
+
+        // 5. Drain async KeePassXC / WebAuthn results.
+        while let Ok(res) = self.autofill_ui_rx.try_recv() {
+            self.handle_autofill_async_result(res);
+            changed = true;
+        }
+
+        // 6. Drain async Servo RDP results.
+        while let Ok(res) = self.devtools_async_rx.try_recv() {
+            self.handle_devtools_async_result(res);
+            changed = true;
+        }
+
+        if self.pending_viewport_sync
+            && let Some(win) = window.as_deref()
+        {
+            self.pending_viewport_sync = false;
+            self.sync_viewport_size(win);
+            changed = true;
         }
 
         if changed {
             cx.notify();
         }
-    }
-
-    fn schedule_vsync_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.vsync_frame_pending {
-            return;
-        }
-        self.vsync_frame_pending = true;
-        let weak = cx.entity().downgrade();
-        window.on_next_frame(move |_, cx| {
-            let _ = weak.update(cx, |browser, cx| {
-                browser.vsync_frame_pending = false;
-                browser.drain_and_present_surfaces(cx);
-            });
-        });
     }
 
     fn drain_and_present_surfaces(&mut self, cx: &mut Context<Self>) {
@@ -1268,18 +1999,35 @@ impl BrowserWindow {
                 latest_frame = Some(frame);
             }
             if let (Some(frame), Some(host)) = (latest_frame, &self.viewport_host) {
-                host.present_frame(&frame, cx);
-                cx.notify();
+                let bg_changed = host.present_surface_only(&frame);
+                if bg_changed {
+                    host.present_frame(&frame, cx);
+                }
+                // Throttle GPUI chrome relayouts (FPS readout) to <= 2 Hz unless background changed.
+                if bg_changed || self.last_fps_notify_at.elapsed() >= Duration::from_millis(500) {
+                    self.last_fps_notify_at = Instant::now();
+                    cx.notify();
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = cx;
+            if self.last_fps_notify_at.elapsed() >= Duration::from_millis(500) {
+                self.last_fps_notify_at = Instant::now();
+                cx.notify();
+            }
         }
     }
 
     fn record_frame(&mut self, _frame_id: u64, path: CompositingPath) {
         let now = Instant::now();
+        if let Some(input_started) = self.pending_input_started_at.take() {
+            if self.input_latencies_us.len() >= MAX_INPUT_LATENCY_SAMPLES {
+                self.input_latencies_us.remove(0);
+            }
+            self.input_latencies_us
+                .push(now.duration_since(input_started).as_micros() as u64);
+        }
         if self.first_frame_ms.is_none() {
             self.first_frame_ms = Some(self.launch_started.elapsed().as_millis() as u64);
         }
@@ -1315,7 +2063,15 @@ impl BrowserWindow {
             return;
         };
         let total_elapsed_secs = self.launch_started.elapsed().as_secs_f64().max(0.001);
-        let avg_fps = if self.measured_fps > 0.0 {
+        let avg_fps = if !self.frame_intervals_us.is_empty() {
+            let sum_us: u64 = self.frame_intervals_us.iter().copied().sum();
+            if sum_us > 0 {
+                let mean_us = (sum_us as f64) / (self.frame_intervals_us.len() as f64);
+                1_000_000.0 / mean_us
+            } else {
+                f64::from(self.measured_fps)
+            }
+        } else if self.measured_fps > 0.0 {
             f64::from(self.measured_fps)
         } else {
             (self.frame_count as f64) / total_elapsed_secs
@@ -1325,6 +2081,20 @@ impl BrowserWindow {
             .last()
             .map(|n| n.nav_start_to_complete_ms)
             .unwrap_or(0);
+        let fcp_ms = self.first_frame_ms.map(|ms| ms as f64);
+        let lcp_ms = (last_nav_ms > 0)
+            .then_some(last_nav_ms as f64)
+            .or(fcp_ms);
+        let mut rss_pids = self
+            .supervisor
+            .as_ref()
+            .map(EngineSupervisor::active_pids)
+            .unwrap_or_default();
+        if let Some(pid) = self.engine_pid
+            && !rss_pids.contains(&pid)
+        {
+            rss_pids.push(pid);
+        }
         let report = BenchTelemetryReport {
             engine: self
                 .supervisor
@@ -1339,6 +2109,12 @@ impl BrowserWindow {
             zero_copy_frames: self.zero_copy_frames,
             dropped_busy_frames: self.dropped_busy_frames,
             cpu_readback_count: self.cpu_readback_count,
+            fcp_ms,
+            lcp_ms,
+            memory_rss_bytes: measure_process_tree_rss_bytes(&rss_pids),
+            input_latencies_us: compute_input_latency_summary(&self.input_latencies_us),
+            speedometer_score: None,
+            motionmark_score: None,
         };
         if let Err(e) = report.write_to(path) {
             error!(?e, path = %path.display(), "failed to write --bench-json report");
@@ -1809,20 +2585,30 @@ impl BrowserWindow {
     }
 
     fn switch_to_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let was_parked = self
+            .tabs
+            .tab(tab_id)
+            .is_some_and(|t| t.lifecycle == TabLifecycleState::Parked);
         if self.tabs.switch_tab(tab_id).is_some() {
             self.hovered_link = None;
             self.find_result = FindInPageResult::default();
+            self.autofill_popover.close();
             self.last_frame_at = None;
-            let (tab_url, zoom) = self
+            let (tab_url, zoom, cid) = self
                 .tabs
                 .tab(tab_id)
-                .map(|t| (t.nav.url.clone(), t.zoom_factor))
-                .unwrap_or_else(|| (String::new(), 1.0));
+                .map(|t| (t.nav.url.clone(), t.zoom_factor, t.container_id.clone()))
+                .unwrap_or_else(|| (String::new(), 1.0, ContainerId::default_container()));
+            self.devtools_drawer.current_page_url = tab_url.clone();
+            self.devtools_drawer.active_container = cid;
             let tier = self.effective_tier_for_url(&tab_url);
             let web_theme = self
                 .theme
                 .resolved_web_scheme(tier, Url::parse(&tab_url).ok().as_ref());
             if let Some(sup) = &mut self.supervisor {
+                if was_parked {
+                    sup.set_tab_suspended(tab_id, false);
+                }
                 sup.set_active_tab(tab_id);
                 sup.set_theme(tab_id, web_theme);
                 if (zoom - 1.0).abs() > 0.001 {
@@ -1841,6 +2627,11 @@ impl BrowserWindow {
         self.drm_banners.remove(&tab_id);
         self.compositing_stats.remove(&tab_id);
         self.nav_started_at.remove(&tab_id);
+        self.devtools_eval_requests.retain(|_, tid| *tid != tab_id);
+        self.pending_rpcs.prune_stale_or_tab(Some(tab_id));
+        if self.autofill_popover.tab_id == Some(tab_id) {
+            self.autofill_popover.close();
+        }
         self.hovered_link = None;
 
         let default_tier = self.default_privacy_tier();
@@ -1928,6 +2719,12 @@ impl BrowserWindow {
             input.set_palette(palette);
             cx.notify();
         });
+        if let Some(ref repl_input) = self.devtools_drawer.console_repl_input {
+            repl_input.update(cx, |input, cx| {
+                input.set_palette(palette);
+                cx.notify();
+            });
+        }
 
         let live_tab_themes: Vec<(TabId, browser_core::ResolvedTheme)> = self
             .tabs
@@ -2003,10 +2800,30 @@ impl BrowserWindow {
             })
         });
 
+        let active_host = parsed
+            .as_ref()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        let mut user_css = String::new();
+        for key in ["", active_host.as_str()] {
+            if let Some(sels) = self.user_cosmetic_rules.get(key) {
+                for sel in sels {
+                    user_css.push_str(sel);
+                    user_css.push_str(" { display: none !important; }\n");
+                }
+            }
+        }
+
         if let Some(sup) = &mut self.supervisor {
             sup.set_theme(active_id, web_theme);
-            if let Some(bundle) = bundle {
+            if let Some(mut bundle) = bundle {
+                if !user_css.is_empty() {
+                    bundle.css.push('\n');
+                    bundle.css.push_str(&user_css);
+                }
                 sup.update_cosmetic_rules(active_id, bundle.css, bundle.scriptlets);
+            } else if !user_css.is_empty() {
+                sup.update_cosmetic_rules(active_id, user_css, Vec::new());
             }
         }
         cx.notify();
@@ -2157,6 +2974,11 @@ impl BrowserWindow {
         let has_drm_banner = self.drm_banners.contains_key(&active_id);
         let chrome_height = TITLEBAR_HEIGHT
             + TOOLBAR_HEIGHT
+            + if self.agent_ui.banner.active {
+                AGENT_BANNER_HEIGHT
+            } else {
+                0.0
+            }
             + if self.bookmarks_bar_open {
                 BOOKMARKS_BAR_HEIGHT
             } else {
@@ -2168,10 +2990,13 @@ impl BrowserWindow {
                 0.0
             };
         let win_bounds = window.viewport_size();
-        let width = (f32::from(win_bounds.width)).round().max(1.0) as u32;
-        let height = (f32::from(win_bounds.height) - chrome_height)
-            .round()
-            .max(1.0) as u32;
+        let content_width = f32::from(win_bounds.width).max(1.0);
+        let content_height = (f32::from(win_bounds.height) - chrome_height).max(1.0);
+        let (dt_right, dt_bottom) = self
+            .devtools_drawer
+            .viewport_inset(content_width, content_height);
+        let width = (content_width - dt_right).round().max(1.0) as u32;
+        let height = (content_height - dt_bottom).round().max(1.0) as u32;
         let next = ViewportSize::new(width, height, window.scale_factor());
         if next != self.last_viewport {
             self.last_viewport = next;
@@ -2193,7 +3018,9 @@ impl BrowserWindow {
         let is_parked = tab.lifecycle == TabLifecycleState::Parked;
         let has_audio_or_mute =
             tab.muted || tab.media.has_audio || tab.media.playback != MediaPlaybackState::None;
-        let container_badge = container_badge_style(&tab.container_id, p.theme);
+        let container_badge = ephemeral_agent_badge_style(&tab.container_id, p.theme)
+            .map(|(c, lbl)| (c, lbl.to_owned()))
+            .or_else(|| container_badge_style(&tab.container_id, p.theme));
 
         let title_text = if tab.nav.title.trim().is_empty() {
             tab.nav.url.clone()
@@ -2334,6 +3161,1759 @@ impl BrowserWindow {
 
         pill
     }
+
+    fn park_idle_tabs_tick(&mut self, cx: &mut Context<Self>) {
+        if self.is_bench_mode || self.last_idle_park_check.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        self.last_idle_park_check = Instant::now();
+        let parked = self.tabs.park_idle_tabs();
+        if !parked.is_empty() {
+            if let Some(sup) = &self.supervisor {
+                for tid in parked {
+                    sup.set_tab_suspended(tid, true);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn navigate_tab_by_id(&mut self, tab_id: TabId, raw_input: &str, cx: &mut Context<Self>) {
+        let effective_url = self.sanitize_and_normalize(raw_input);
+        self.drm_banners.remove(&tab_id);
+        self.autofill_popover.close();
+        if tab_id == self.tabs.active_tab_id() {
+            self.hovered_link = None;
+            self.find_result = FindInPageResult::default();
+            self.last_frame_at = None;
+        }
+        self.nav_started_at.insert(tab_id, Instant::now());
+        if let Some(tab) = self.tabs.tab_mut(tab_id) {
+            tab.nav.url = effective_url.clone();
+            tab.nav.is_loading = true;
+            let cid = tab.container_id.clone();
+            let title = tab.nav.title.clone();
+            let store = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = store.record_visit(&effective_url, &title, &cid, true);
+        }
+        if self.mute_all_audio {
+            self.tabs.set_muted_tab(tab_id, true);
+        }
+        if let Some(sup) = &self.supervisor {
+            if self.mute_all_audio {
+                sup.set_muted(tab_id, true);
+            }
+            sup.navigate(tab_id, effective_url);
+        }
+        cx.notify();
+    }
+
+    fn handle_shell_command(
+        &mut self,
+        cmd: ShellCommandEnvelope,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_rpcs.prune_stale_or_tab(None);
+        match cmd {
+            ShellCommandEnvelope::Status { reply } => {
+                let mut containers = ContainerProfile::builtins();
+                for custom in &self.custom_containers {
+                    if !containers.iter().any(|c| c.id == custom.id) {
+                        containers.push(custom.clone());
+                    }
+                }
+                let privacy = self
+                    .privacy_broker()
+                    .map(|b| {
+                        b.read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .stats()
+                    })
+                    .unwrap_or_default();
+                let ephemeral_tab_count = self
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .filter(|t| t.container_id.as_str().starts_with("ephemeral-agent-"))
+                    .count();
+                let snapshot = BrowserStatusSnapshot {
+                    engine: self
+                        .supervisor
+                        .as_ref()
+                        .map_or(EngineKind::Servo, |s| s.selection().as_engine_kind()),
+                    active_tab_id: Some(self.tabs.active_tab_id()),
+                    tabs: self.tabs.tabs().to_vec(),
+                    groups: self.tabs.groups().to_vec(),
+                    containers,
+                    privacy,
+                    agent: AgentStatusSnapshot {
+                        connected: self.agent_ui.banner.active,
+                        paused: self.agent_ui.banner.paused,
+                        agent_name: (!self.agent_ui.banner.agent_name.is_empty())
+                            .then(|| self.agent_ui.banner.agent_name.clone()),
+                        active_tab_id: self.agent_ui.banner.active_tab_id,
+                        ephemeral_tab_count,
+                        tainted_tabs: self.agent_service.safety().tainted_tabs(),
+                        last_action: (!self.agent_ui.banner.last_action.is_empty())
+                            .then(|| self.agent_ui.banner.last_action.clone()),
+                    },
+                    devtools_open: self.devtools_drawer.open,
+                    devtools_info: self.devtools_drawer.devtools_info.clone(),
+                };
+                let _ = reply.send(Ok(snapshot));
+            }
+            ShellCommandEnvelope::ManageTab { op, reply } => {
+                let res = self.handle_manage_tab_op(op, cx);
+                let _ = reply.send(res);
+            }
+            ShellCommandEnvelope::ManagePrivacy { op, reply } => {
+                let res = self.handle_manage_privacy_op(op, cx);
+                let _ = reply.send(res);
+            }
+            ShellCommandEnvelope::Navigate { tab_id, op, reply } => {
+                if self.tabs.tab(tab_id).is_none() {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown tab {tab_id}")));
+                    return;
+                }
+                match op {
+                    NavOp::Go { url } => {
+                        self.navigate_tab_by_id(tab_id, &url, cx);
+                    }
+                    NavOp::Reload => {
+                        if let Some(sup) = &self.supervisor {
+                            sup.reload(tab_id);
+                        }
+                    }
+                    NavOp::Back => {
+                        if let Some(sup) = &self.supervisor {
+                            sup.go_back(tab_id);
+                        }
+                    }
+                    NavOp::Forward => {
+                        if let Some(sup) = &self.supervisor {
+                            sup.go_forward(tab_id);
+                        }
+                    }
+                    NavOp::Stop => {}
+                }
+                let nav = self
+                    .tabs
+                    .tab(tab_id)
+                    .map(|t| t.nav.clone())
+                    .unwrap_or_default();
+                let _ = reply.send(Ok(nav));
+            }
+            ShellCommandEnvelope::Snapshot {
+                tab_id,
+                opts,
+                reply,
+            } => {
+                let Some(sup) = &self.supervisor else {
+                    let _ = reply.send(Err(anyhow::anyhow!("engine supervisor unavailable")));
+                    return;
+                };
+                if self.tabs.tab(tab_id).is_none() {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown tab {tab_id}")));
+                    return;
+                }
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::SetAccessibilityActive {
+                        tab_id,
+                        active: opts.include_ax,
+                    },
+                );
+                let req_id = self.pending_rpcs.alloc_id();
+                if opts.set_of_mark {
+                    self.som_pending_requests.insert(req_id);
+                }
+                self.pending_rpcs.snapshots.insert(req_id, reply);
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::CaptureSnapshot {
+                        request_id: req_id,
+                        tab_id,
+                        include_dom: opts.include_dom,
+                        include_ax: opts.include_ax,
+                        prev_snapshot_id: opts.prev_snapshot_id,
+                    },
+                );
+            }
+            ShellCommandEnvelope::Act { tab_id, req, reply } => {
+                let Some(sup) = &self.supervisor else {
+                    let _ = reply.send(Err(anyhow::anyhow!("engine supervisor unavailable")));
+                    return;
+                };
+                if self.tabs.tab(tab_id).is_none() {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown tab {tab_id}")));
+                    return;
+                }
+                if let Some(ref_id) = req.ref_id {
+                    let req_id = self.pending_rpcs.alloc_id();
+                    self.pending_rpcs.actions.insert(req_id, reply);
+                    sup.send_to_tab(
+                        tab_id,
+                        ShellToEngine::ActOnElementRef {
+                            request_id: req_id,
+                            tab_id,
+                            ref_id,
+                            frame_path: req.frame_path,
+                            action: req.action,
+                        },
+                    );
+                } else if let (Some(x), Some(y)) = (req.x, req.y) {
+                    match req.action {
+                        ElementAction::Hover => {
+                            sup.send_input(tab_id, InputEvent::PointerMove { x, y });
+                        }
+                        ElementAction::DoubleClick => {
+                            for _ in 0..2 {
+                                sup.send_input(
+                                    tab_id,
+                                    InputEvent::PointerDown {
+                                        x,
+                                        y,
+                                        button: CoreMouseButton::Left,
+                                        modifiers: Modifiers::default(),
+                                    },
+                                );
+                                sup.send_input(
+                                    tab_id,
+                                    InputEvent::PointerUp {
+                                        x,
+                                        y,
+                                        button: CoreMouseButton::Left,
+                                        modifiers: Modifiers::default(),
+                                    },
+                                );
+                            }
+                        }
+                        _ => {
+                            sup.send_input(
+                                tab_id,
+                                InputEvent::PointerDown {
+                                    x,
+                                    y,
+                                    button: CoreMouseButton::Left,
+                                    modifiers: Modifiers::default(),
+                                },
+                            );
+                            sup.send_input(
+                                tab_id,
+                                InputEvent::PointerUp {
+                                    x,
+                                    y,
+                                    button: CoreMouseButton::Left,
+                                    modifiers: Modifiers::default(),
+                                },
+                            );
+                        }
+                    }
+                    let _ = reply.send(Ok(ElementActionResult {
+                        ok: true,
+                        error: None,
+                    }));
+                } else if let ElementAction::Press { key, modifiers } = req.action {
+                    sup.send_input(
+                        tab_id,
+                        InputEvent::KeyDown {
+                            key: key.clone(),
+                            modifiers,
+                        },
+                    );
+                    sup.send_input(tab_id, InputEvent::KeyUp { key, modifiers });
+                    let _ = reply.send(Ok(ElementActionResult {
+                        ok: true,
+                        error: None,
+                    }));
+                } else {
+                    let _ = reply.send(Ok(ElementActionResult {
+                        ok: false,
+                        error: Some("act requires ref_id or viewport (x, y)".to_owned()),
+                    }));
+                }
+            }
+            ShellCommandEnvelope::WaitSettled {
+                tab_id,
+                opts,
+                reply,
+            } => {
+                let Some(sup) = &self.supervisor else {
+                    let _ = reply.send(Err(anyhow::anyhow!("engine supervisor unavailable")));
+                    return;
+                };
+                if self.tabs.tab(tab_id).is_none() {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown tab {tab_id}")));
+                    return;
+                }
+                let req_id = self.pending_rpcs.alloc_id();
+                self.pending_rpcs.settled.insert(req_id, reply);
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::WaitSettled {
+                        request_id: req_id,
+                        tab_id,
+                        options: opts,
+                    },
+                );
+            }
+            ShellCommandEnvelope::Screenshot {
+                tab_id,
+                set_of_mark,
+                reply,
+            } => {
+                if self.tabs.tab(tab_id).is_none() {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown tab {tab_id}")));
+                    return;
+                }
+                let tab_changed = tab_id != self.tabs.active_tab_id();
+                if tab_changed {
+                    self.switch_to_tab(tab_id, cx);
+                }
+                let prev_som = self.agent_ui.set_of_mark_visible;
+                self.agent_ui.set_of_mark_visible = set_of_mark;
+                let labels = if set_of_mark {
+                    self.agent_ui.set_of_mark_labels.clone()
+                } else {
+                    Vec::new()
+                };
+                let win_handle = window
+                    .as_ref()
+                    .map(|w| w.window_handle())
+                    .unwrap_or(self.window_handle);
+                let fallback_w = self.last_viewport.width;
+                let fallback_h = self.last_viewport.height;
+                let fallback_readback = self.cpu_readback_count;
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    // Defer capture outside `BrowserWindow`'s mutable borrow so `win.draw(cx)`
+                    // never triggers GPUI's re-entrant `double_lease_panic`.
+                    let settle_ms = if tab_changed { 48 } else { 16 };
+                    cx.background_executor()
+                        .timer(Duration::from_millis(settle_ms))
+                        .await;
+
+                    let png_base64 = {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let cap_res = win_handle.update(cx, |_, win, cx| {
+                                win.refresh();
+                                win.draw(cx).clear(cx);
+                                let tmp_path = std::env::temp_dir().join(format!(
+                                    "rust-browser-shot-{}.png",
+                                    uuid::Uuid::new_v4().simple()
+                                ));
+                                match capture_active_window_png(&tmp_path, Some(win)) {
+                                    Ok(()) => {
+                                        let bytes = std::fs::read(&tmp_path).unwrap_or_default();
+                                        let _ = std::fs::remove_file(&tmp_path);
+                                        base64::engine::general_purpose::STANDARD.encode(bytes)
+                                    }
+                                    Err(_) => String::new(),
+                                }
+                            });
+                            match cap_res {
+                                Ok(encoded) => encoded,
+                                Err(_) => {
+                                    let tmp_path = std::env::temp_dir().join(format!(
+                                        "rust-browser-shot-{}.png",
+                                        uuid::Uuid::new_v4().simple()
+                                    ));
+                                    match capture_active_window_png(&tmp_path, None) {
+                                        Ok(()) => {
+                                            let bytes = std::fs::read(&tmp_path).unwrap_or_default();
+                                            let _ = std::fs::remove_file(&tmp_path);
+                                            base64::engine::general_purpose::STANDARD.encode(bytes)
+                                        }
+                                        Err(_) => String::new(),
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = &win_handle;
+                            String::new()
+                        }
+                    };
+
+                    let mut out_w = fallback_w;
+                    let mut out_h = fallback_h;
+                    let mut out_readback = fallback_readback;
+                    let _ = this.update(cx, |browser, cx| {
+                        out_w = browser.last_viewport.width;
+                        out_h = browser.last_viewport.height;
+                        out_readback = browser.cpu_readback_count;
+                        browser.agent_ui.set_of_mark_visible = prev_som;
+                        if browser.agent_ui.set_of_mark_visible != set_of_mark {
+                            cx.notify();
+                        }
+                    });
+                    let _ = reply.send(Ok(ScreenshotOutput {
+                        png_base64,
+                        width: out_w,
+                        height: out_h,
+                        set_of_mark_labels: labels,
+                        cpu_readback_count: out_readback,
+                    }));
+                })
+                .detach();
+            }
+            ShellCommandEnvelope::EvalJs {
+                tab_id,
+                script,
+                await_promise,
+                reply,
+            } => {
+                let Some(sup) = &self.supervisor else {
+                    let _ = reply.send(Err(anyhow::anyhow!("engine supervisor unavailable")));
+                    return;
+                };
+                if self.tabs.tab(tab_id).is_none() {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown tab {tab_id}")));
+                    return;
+                }
+                let req_id = self.pending_rpcs.alloc_id();
+                self.pending_rpcs.eval_js.insert(req_id, reply);
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::EvalJs {
+                        request_id: req_id,
+                        tab_id,
+                        script,
+                        await_promise,
+                    },
+                );
+            }
+            ShellCommandEnvelope::QueryStorage { tab_id, reply } => {
+                let Some(sup) = &self.supervisor else {
+                    let _ = reply.send(Err(anyhow::anyhow!("engine supervisor unavailable")));
+                    return;
+                };
+                if self.tabs.tab(tab_id).is_none() {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown tab {tab_id}")));
+                    return;
+                }
+                let req_id = self.pending_rpcs.alloc_id();
+                self.pending_rpcs.storage.insert(req_id, reply);
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::QueryStorage {
+                        request_id: req_id,
+                        tab_id,
+                    },
+                );
+            }
+            ShellCommandEnvelope::SetCookie {
+                tab_id,
+                url,
+                cookie,
+                reply,
+            } => {
+                let Some(sup) = &self.supervisor else {
+                    let _ = reply.send(Err(anyhow::anyhow!("engine supervisor unavailable")));
+                    return;
+                };
+                if self.tabs.tab(tab_id).is_none() {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown tab {tab_id}")));
+                    return;
+                }
+                let req_id = self.pending_rpcs.alloc_id();
+                self.pending_rpcs.cookies.insert(req_id, reply);
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::SetCookie {
+                        request_id: req_id,
+                        tab_id,
+                        url,
+                        cookie,
+                    },
+                );
+            }
+            ShellCommandEnvelope::DeleteCookies {
+                tab_id,
+                url,
+                name,
+                reply,
+            } => {
+                let Some(sup) = &self.supervisor else {
+                    let _ = reply.send(Err(anyhow::anyhow!("engine supervisor unavailable")));
+                    return;
+                };
+                if self.tabs.tab(tab_id).is_none() {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown tab {tab_id}")));
+                    return;
+                }
+                let req_id = self.pending_rpcs.alloc_id();
+                self.pending_rpcs.cookies.insert(req_id, reply);
+                sup.send_to_tab(
+                    tab_id,
+                    ShellToEngine::DeleteCookies {
+                        request_id: req_id,
+                        tab_id,
+                        url,
+                        name,
+                    },
+                );
+            }
+            ShellCommandEnvelope::SetNetworkIntercepts { rules, reply } => {
+                if let Some(sup) = &mut self.supervisor {
+                    sup.set_network_intercepts(rules);
+                }
+                let _ = reply.send(Ok(()));
+            }
+            ShellCommandEnvelope::TrustedCredentialFill {
+                tab_id,
+                entry_label,
+                reply,
+            } => {
+                let Some(tab_url) = self.tabs.tab(tab_id).map(|t| t.nav.url.clone()) else {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown tab {tab_id}")));
+                    return;
+                };
+                let Ok(parsed) = Url::parse(&tab_url) else {
+                    let _ = reply.send(Ok(TrustedFillSummary {
+                        filled: false,
+                        origin: tab_url,
+                        entry_label,
+                        username_masked: None,
+                        filled_password: false,
+                        filled_totp: false,
+                        error: Some("tab URL has no valid origin".to_owned()),
+                    }));
+                    return;
+                };
+                let origin = parsed.origin().ascii_serialization();
+                let kpxc = Arc::clone(&self.keepassxc);
+                let tx = self.autofill_ui_tx.clone();
+                let wake = self.supervisor.as_ref().map(EngineSupervisor::wake_tx);
+                self.tokio_rt.spawn(async move {
+                    let matches = match kpxc.match_logins(&parsed).await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let _ = tx.send(AutofillAsyncResult::TrustedFillCompleted {
+                                tab_id,
+                                payload: None,
+                                summary: TrustedFillSummary {
+                                    filled: false,
+                                    origin,
+                                    entry_label,
+                                    username_masked: None,
+                                    filled_password: false,
+                                    filled_totp: false,
+                                    error: Some(e.to_string()),
+                                },
+                                reply,
+                            });
+                            if let Some(w) = wake {
+                                w.notify();
+                            }
+                            return;
+                        }
+                    };
+                    let selected = entry_label
+                        .as_deref()
+                        .and_then(|lbl| {
+                            matches.iter().find(|e| {
+                                e.title.eq_ignore_ascii_case(lbl)
+                                    || e.username.eq_ignore_ascii_case(lbl)
+                            })
+                        })
+                        .or_else(|| matches.first());
+                    let Some(entry) = selected.cloned() else {
+                        let _ = tx.send(AutofillAsyncResult::TrustedFillCompleted {
+                            tab_id,
+                            payload: None,
+                            summary: TrustedFillSummary {
+                                filled: false,
+                                origin,
+                                entry_label,
+                                username_masked: None,
+                                filled_password: false,
+                                filled_totp: false,
+                                error: Some("no matching KeePassXC credentials".to_owned()),
+                            },
+                            reply,
+                        });
+                        if let Some(w) = wake {
+                            w.notify();
+                        }
+                        return;
+                    };
+                    match kpxc.get_secret(&entry.id).await {
+                        Ok(secret) => {
+                            let masked = mask_username_for_summary(&secret.username);
+                            let has_totp = secret.totp_code.is_some();
+                            let payload = AutofillFillPayload {
+                                tab_id,
+                                origin: origin.clone(),
+                                username: secret.username,
+                                password: secret.password,
+                                totp_code: secret.totp_code,
+                                submit: false,
+                            };
+                            let summary = TrustedFillSummary {
+                                filled: true,
+                                origin,
+                                entry_label: Some(entry.title),
+                                username_masked: Some(masked),
+                                filled_password: true,
+                                filled_totp: has_totp,
+                                error: None,
+                            };
+                            let _ = tx.send(AutofillAsyncResult::TrustedFillCompleted {
+                                tab_id,
+                                payload: Some(payload),
+                                summary,
+                                reply,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AutofillAsyncResult::TrustedFillCompleted {
+                                tab_id,
+                                payload: None,
+                                summary: TrustedFillSummary {
+                                    filled: false,
+                                    origin,
+                                    entry_label: Some(entry.title),
+                                    username_masked: None,
+                                    filled_password: false,
+                                    filled_totp: false,
+                                    error: Some(e.to_string()),
+                                },
+                                reply,
+                            });
+                        }
+                    }
+                    if let Some(w) = wake {
+                        w.notify();
+                    }
+                });
+            }
+            ShellCommandEnvelope::RequestSinkApproval { req, reply } => {
+                self.agent_ui.present_sink_prompt(req, reply);
+                cx.notify();
+            }
+            ShellCommandEnvelope::UpdateAgentBanner { state, reply } => {
+                let prev_active = self.agent_ui.banner.active;
+                if !state.active {
+                    self.agent_ui.set_of_mark_visible = false;
+                    self.agent_ui.set_of_mark_labels.clear();
+                }
+                self.agent_ui.banner = state;
+                if prev_active != self.agent_ui.banner.active {
+                    if let Some(win) = window {
+                        self.sync_viewport_size(win);
+                    } else {
+                        self.pending_viewport_sync = true;
+                    }
+                }
+                cx.notify();
+                let _ = reply.send(Ok(()));
+            }
+        }
+    }
+
+    fn handle_manage_tab_op(
+        &mut self,
+        op: TabOp,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<serde_json::Value> {
+        match op {
+            TabOp::List => Ok(serde_json::json!({
+                "tabs": self.tabs.tabs(),
+                "groups": self.tabs.groups(),
+                "active_tab_id": self.tabs.active_tab_id(),
+            })),
+            TabOp::Create {
+                url,
+                container_id,
+                ephemeral,
+                background,
+                group_id,
+            } => {
+                let cid = if ephemeral {
+                    AgentShellUiState::next_ephemeral_agent_container_id()
+                } else {
+                    container_id.unwrap_or_else(ContainerId::default_container)
+                };
+                let target_url = url.unwrap_or_else(|| "about:blank".to_owned());
+                self.open_new_tab_with_focus(cid.clone(), &target_url, !background, cx);
+                let new_id = if !background {
+                    self.tabs.active_tab_id()
+                } else {
+                    self.tabs
+                        .tabs()
+                        .last()
+                        .map(|t| t.id)
+                        .unwrap_or_else(|| self.tabs.active_tab_id())
+                };
+                if let Some(gid) = group_id {
+                    let _ = self.tabs.move_tab_to_group(new_id, gid);
+                }
+                Ok(serde_json::json!({
+                    "tab_id": new_id,
+                    "id": new_id,
+                    "container_id": cid,
+                    "url": target_url,
+                }))
+            }
+            TabOp::Close { tab_id } => {
+                self.close_tab_by_id(tab_id, cx);
+                Ok(serde_json::json!({
+                    "closed": tab_id,
+                    "active_tab_id": self.tabs.active_tab_id(),
+                }))
+            }
+            TabOp::Activate { tab_id } => {
+                anyhow::ensure!(self.tabs.tab(tab_id).is_some(), "unknown tab {tab_id}");
+                self.switch_to_tab(tab_id, cx);
+                Ok(serde_json::json!({ "active_tab_id": tab_id }))
+            }
+            TabOp::SetPinned { tab_id, pinned } => {
+                let ok = if pinned {
+                    self.tabs.pin_tab(tab_id)
+                } else {
+                    self.tabs.unpin_tab(tab_id)
+                };
+                cx.notify();
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            TabOp::SetMuted { tab_id, muted } => {
+                let ok = self.tabs.set_muted_tab(tab_id, muted);
+                if ok && let Some(sup) = &self.supervisor {
+                    sup.set_muted(tab_id, muted);
+                }
+                cx.notify();
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            TabOp::SetParked { tab_id, parked } => {
+                let ok = if parked {
+                    let p = self.tabs.park_tab(tab_id);
+                    if p && let Some(sup) = &self.supervisor {
+                        sup.set_tab_suspended(tab_id, true);
+                    }
+                    p
+                } else {
+                    let w = self.tabs.wake_tab(tab_id);
+                    if w && let Some(sup) = &self.supervisor {
+                        sup.set_tab_suspended(tab_id, false);
+                    }
+                    w
+                };
+                cx.notify();
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            TabOp::CreateGroup {
+                title,
+                color,
+                tab_ids,
+            } => {
+                let gid = self.tabs.create_group(title, color, &tab_ids);
+                cx.notify();
+                Ok(serde_json::json!({ "group_id": gid }))
+            }
+            TabOp::SetGroupCollapsed {
+                group_id,
+                collapsed,
+            } => {
+                if let Some(g) = self.tabs.group(group_id)
+                    && g.collapsed != collapsed
+                {
+                    let _ = self.tabs.toggle_group_collapsed(group_id);
+                }
+                cx.notify();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            TabOp::AddToGroup { tab_id, group_id } => {
+                let ok = self.tabs.move_tab_to_group(tab_id, group_id);
+                cx.notify();
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            TabOp::RemoveFromGroup { tab_id } => {
+                let prev = self.tabs.ungroup_tab(tab_id);
+                cx.notify();
+                Ok(serde_json::json!({ "removed_from": prev }))
+            }
+            TabOp::CreateContainer { profile } => {
+                self.custom_containers.retain(|c| c.id != profile.id);
+                self.custom_containers.push(profile.clone());
+                Ok(serde_json::json!({ "created": profile }))
+            }
+            TabOp::ListContainers => {
+                let mut containers = ContainerProfile::builtins();
+                for c in &self.custom_containers {
+                    if !containers.iter().any(|existing| existing.id == c.id) {
+                        containers.push(c.clone());
+                    }
+                }
+                Ok(serde_json::json!({ "containers": containers }))
+            }
+            TabOp::CloseEphemeralAgentTabs => {
+                let ids: Vec<TabId> = self
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .filter(|t| t.container_id.as_str().starts_with("ephemeral-agent-"))
+                    .map(|t| t.id)
+                    .collect();
+                let count = ids.len();
+                for tid in ids {
+                    self.close_tab_by_id(tid, cx);
+                }
+                self.agent_ui.set_of_mark_visible = false;
+                self.agent_ui.set_of_mark_labels.clear();
+                cx.notify();
+                Ok(serde_json::json!({ "closed_count": count }))
+            }
+        }
+    }
+
+    fn handle_manage_privacy_op(
+        &mut self,
+        op: PrivacyOp,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<serde_json::Value> {
+        match op {
+            PrivacyOp::GetStats => {
+                let stats = self
+                    .privacy_broker()
+                    .map(|b| {
+                        b.read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .stats()
+                    })
+                    .unwrap_or_default();
+                Ok(serde_json::to_value(stats)?)
+            }
+            PrivacyOp::SetTier { tier } => {
+                let parsed = match tier.trim().to_ascii_lowercase().as_str() {
+                    "balanced" => PrivacyTier::Balanced,
+                    "strict" => PrivacyTier::Strict,
+                    "paranoid" => PrivacyTier::Paranoid,
+                    other => anyhow::bail!("unknown privacy tier '{other}'"),
+                };
+                self.set_global_privacy_tier(parsed, cx);
+                self.devtools_drawer.active_privacy_tier_label = format!("{parsed:?}");
+                Ok(serde_json::json!({ "tier": format!("{parsed:?}") }))
+            }
+            PrivacyOp::SetWebColorScheme { policy } => {
+                self.theme.domain_policy = DomainPolicy::new(EngineKind::Servo, policy);
+                self.apply_theme_to_shell_and_tabs(cx);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            PrivacyOp::ClearSiteData { tab_id, origin } => {
+                let tid = tab_id.unwrap_or_else(|| self.tabs.active_tab_id());
+                if let Some(sup) = &self.supervisor {
+                    let req_id = self.pending_rpcs.alloc_id();
+                    sup.send_to_tab(
+                        tid,
+                        ShellToEngine::ClearStorage {
+                            request_id: req_id,
+                            tab_id: tid,
+                            origin,
+                        },
+                    );
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            PrivacyOp::GetContainers => {
+                let mut containers = ContainerProfile::builtins();
+                for c in &self.custom_containers {
+                    if !containers.iter().any(|existing| existing.id == c.id) {
+                        containers.push(c.clone());
+                    }
+                }
+                Ok(serde_json::json!({ "containers": containers }))
+            }
+            PrivacyOp::SetTabContainer {
+                tab_id,
+                container_id,
+            } => {
+                let url = self
+                    .tabs
+                    .tab(tab_id)
+                    .map(|t| t.nav.url.clone())
+                    .ok_or_else(|| anyhow::anyhow!("unknown tab {tab_id}"))?;
+                let was_active = tab_id == self.tabs.active_tab_id();
+                if let Some(tab) = self.tabs.tab_mut(tab_id) {
+                    tab.container_id = container_id.clone();
+                }
+                let tier = self.effective_tier_for_url(&url);
+                let web_theme = self
+                    .theme
+                    .resolved_web_scheme(tier, Url::parse(&url).ok().as_ref());
+                if let Some(sup) = &mut self.supervisor {
+                    sup.close_tab(tab_id);
+                    sup.spawn_tab(tab_id, container_id, web_theme, url)?;
+                    if self.mute_all_audio {
+                        sup.set_muted(tab_id, true);
+                    }
+                    if was_active {
+                        sup.set_active_tab(tab_id);
+                    }
+                }
+                self.maybe_save_session(false);
+                cx.notify();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+        }
+    }
+
+    fn handle_autofill_form_detected(&mut self, event: AutofillFormEvent) {
+        self.last_autofill_event = Some(event.clone());
+        let Ok(url) = Url::parse(&event.origin) else {
+            return;
+        };
+        let kpxc = Arc::clone(&self.keepassxc);
+        let tx = self.autofill_ui_tx.clone();
+        let wake = self.supervisor.as_ref().map(EngineSupervisor::wake_tx);
+        self.tokio_rt.spawn(async move {
+            let status = kpxc
+                .status()
+                .await
+                .unwrap_or_else(|e| VaultStatus::Unavailable {
+                    reason: e.to_string(),
+                });
+            let entries = match &status {
+                VaultStatus::Unlocked { .. } => kpxc.match_logins(&url).await.unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let _ = tx.send(AutofillAsyncResult::FormMatched {
+                event,
+                status,
+                entries,
+            });
+            if let Some(w) = wake {
+                w.notify();
+            }
+        });
+    }
+
+    fn handle_webauthn_requested(&mut self, request: WebAuthnCeremonyRequest) {
+        self.pending_webauthn_req = Some(request.clone());
+        let Some(router) = self.webauthn_router.as_ref().map(Arc::clone) else {
+            if let Some(sup) = &self.supervisor {
+                sup.send_to_tab(
+                    request.tab_id,
+                    ShellToEngine::ResolveWebAuthn {
+                        response: WebAuthnCeremonyResponse {
+                            request_id: request.request_id,
+                            credential_json: Err("WebAuthnRouter unavailable".to_owned()),
+                        },
+                    },
+                );
+            }
+            return;
+        };
+        let tx = self.autofill_ui_tx.clone();
+        let wake = self.supervisor.as_ref().map(EngineSupervisor::wake_tx);
+        self.tokio_rt.spawn(async move {
+            let tab_id = request.tab_id;
+            let req_id = request.request_id;
+            let origin_res = Url::parse(&request.origin).map_err(|e| e.to_string());
+            let credential_json = match origin_res {
+                Ok(origin) => match request.kind {
+                    WebAuthnKind::Create => router
+                        .passkey_create(PasskeyCreateRequest {
+                            origin,
+                            rp_id: request.rp_id,
+                            public_key_options_json: request.options_json,
+                        })
+                        .await
+                        .map(|att| att.response_json)
+                        .map_err(|e| e.to_string()),
+                    WebAuthnKind::Get => router
+                        .passkey_get(PasskeyGetRequest {
+                            origin,
+                            rp_id: request.rp_id,
+                            public_key_options_json: request.options_json,
+                        })
+                        .await
+                        .map(|ass| ass.response_json)
+                        .map_err(|e| e.to_string()),
+                },
+                Err(e) => Err(format!("invalid WebAuthn origin: {e}")),
+            };
+            let _ = tx.send(AutofillAsyncResult::WebAuthnResolved {
+                tab_id,
+                response: WebAuthnCeremonyResponse {
+                    request_id: req_id,
+                    credential_json,
+                },
+            });
+            if let Some(w) = wake {
+                w.notify();
+            }
+        });
+    }
+
+    fn handle_autofill_async_result(&mut self, res: AutofillAsyncResult) {
+        match res {
+            AutofillAsyncResult::KeepassStatusBanner(msg) => {
+                self.keepassxc_status = msg;
+            }
+            AutofillAsyncResult::FormMatched {
+                event,
+                status,
+                entries,
+            } => {
+                if event.tab_id == self.tabs.active_tab_id() {
+                    self.autofill_popover.open_for_form(&event, status, entries);
+                }
+            }
+            AutofillAsyncResult::VaultRefreshed {
+                tab_id,
+                origin,
+                status,
+                entries,
+                error,
+            } => {
+                if tab_id == self.tabs.active_tab_id() {
+                    if let Some(ev) = self
+                        .last_autofill_event
+                        .as_ref()
+                        .filter(|e| e.tab_id == tab_id && e.origin == origin)
+                    {
+                        self.autofill_popover.open_for_form(ev, status, entries);
+                    } else {
+                        self.autofill_popover
+                            .open_for_passkey(tab_id, origin, status, entries);
+                    }
+                    self.autofill_popover.error_note = error;
+                }
+            }
+            AutofillAsyncResult::FillCredential { tab_id, payload } => {
+                if let Some(sup) = &self.supervisor {
+                    sup.send_to_tab(tab_id, ShellToEngine::FillCredential { tab_id, payload });
+                }
+                self.autofill_popover.close();
+            }
+            AutofillAsyncResult::TrustedFillCompleted {
+                tab_id,
+                payload,
+                summary,
+                reply,
+            } => {
+                if let Some(payload) = payload
+                    && let Some(sup) = &self.supervisor
+                {
+                    sup.send_to_tab(tab_id, ShellToEngine::FillCredential { tab_id, payload });
+                }
+                let _ = reply.send(Ok(summary));
+            }
+            AutofillAsyncResult::WebAuthnResolved { tab_id, response } => {
+                if self
+                    .pending_webauthn_req
+                    .as_ref()
+                    .is_some_and(|r| r.request_id == response.request_id)
+                {
+                    self.pending_webauthn_req = None;
+                }
+                if let Some(sup) = &self.supervisor {
+                    sup.send_to_tab(tab_id, ShellToEngine::ResolveWebAuthn { response });
+                }
+                self.autofill_popover.close();
+            }
+            AutofillAsyncResult::ErrorNote(err) => {
+                self.autofill_popover.error_note = Some(err);
+            }
+        }
+    }
+
+    fn handle_autofill_action(&mut self, action: AutofillAction, cx: &mut Context<Self>) {
+        match action {
+            AutofillAction::Dismiss => {
+                self.autofill_popover.close();
+                cx.notify();
+            }
+            AutofillAction::UnlockVault { tab_id, origin } => {
+                let kpxc = Arc::clone(&self.keepassxc);
+                let tx = self.autofill_ui_tx.clone();
+                let wake = self.supervisor.as_ref().map(EngineSupervisor::wake_tx);
+                self.tokio_rt.spawn(async move {
+                    let unlock_err = kpxc.unlock().await.err().map(|e| e.to_string());
+                    let status = kpxc
+                        .status()
+                        .await
+                        .unwrap_or_else(|e| VaultStatus::Unavailable {
+                            reason: e.to_string(),
+                        });
+                    let entries = if let Ok(url) = Url::parse(&origin)
+                        && matches!(status, VaultStatus::Unlocked { .. })
+                    {
+                        kpxc.match_logins(&url).await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = tx.send(AutofillAsyncResult::VaultRefreshed {
+                        tab_id,
+                        origin,
+                        status,
+                        entries,
+                        error: unlock_err,
+                    });
+                    if let Some(w) = wake {
+                        w.notify();
+                    }
+                });
+            }
+            AutofillAction::Fill {
+                tab_id,
+                origin,
+                entry_id,
+                include_totp,
+            } => {
+                let kpxc = Arc::clone(&self.keepassxc);
+                let tx = self.autofill_ui_tx.clone();
+                let wake = self.supervisor.as_ref().map(EngineSupervisor::wake_tx);
+                self.tokio_rt.spawn(async move {
+                    match kpxc.get_secret(&entry_id).await {
+                        Ok(secret) => {
+                            let payload = AutofillFillPayload {
+                                tab_id,
+                                origin,
+                                username: secret.username,
+                                password: secret.password,
+                                totp_code: if include_totp { secret.totp_code } else { None },
+                                submit: false,
+                            };
+                            let _ = tx.send(AutofillAsyncResult::FillCredential { tab_id, payload });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AutofillAsyncResult::ErrorNote(e.to_string()));
+                        }
+                    }
+                    if let Some(w) = wake {
+                        w.notify();
+                    }
+                });
+            }
+            AutofillAction::UsePasskey { tab_id, origin } => {
+                if let Some(req) = self
+                    .pending_webauthn_req
+                    .as_ref()
+                    .filter(|r| r.tab_id == tab_id)
+                    .cloned()
+                {
+                    self.handle_webauthn_requested(req);
+                } else {
+                    self.autofill_popover.error_note =
+                        Some(format!("Click the site's Passkey button on {origin} to begin ceremony."));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn toggle_devtools(&mut self, cx: &mut Context<Self>) {
+        let open = self.devtools_drawer.toggle_open();
+        self.pending_viewport_sync = true;
+        let active_tab = self.tabs.active_tab();
+        let active_id = active_tab.id;
+        self.devtools_drawer.current_page_url = active_tab.nav.url.clone();
+        self.devtools_drawer.active_container = active_tab.container_id.clone();
+        let tier = self.effective_tier_for_url(&active_tab.nav.url);
+        self.devtools_drawer.active_privacy_tier_label = format!("{tier:?}");
+
+        if let Some(sup) = &self.supervisor {
+            sup.broadcast(ShellToEngine::EnableDevtools { enabled: open });
+            if !open && self.devtools_drawer.picker_active {
+                self.devtools_drawer.picker_active = false;
+                sup.send_to_tab(
+                    active_id,
+                    ShellToEngine::SetElementPickerActive {
+                        tab_id: active_id,
+                        active: false,
+                    },
+                );
+            }
+        }
+        if open && self.devtools_drawer.active_panel == DevtoolsPanelKind::Storage {
+            self.refresh_devtools_storage();
+        }
+        if open
+            && self.devtools_drawer.active_panel == DevtoolsPanelKind::ServoRdp
+            && !self.devtools_drawer.rdp_connected
+            && let Some(info) = self.devtools_drawer.devtools_info.clone()
+        {
+            self.connect_devtools_rdp(info);
+        }
+        cx.notify();
+    }
+
+    fn cycle_devtools_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.devtools_drawer.open {
+            self.toggle_devtools(cx);
+            return;
+        }
+        let idx = DevtoolsPanelKind::ALL
+            .iter()
+            .position(|&p| p == self.devtools_drawer.active_panel)
+            .unwrap_or(0);
+        let next = DevtoolsPanelKind::ALL[(idx + 1) % DevtoolsPanelKind::ALL.len()];
+        self.devtools_drawer.open_panel(next);
+        if next == DevtoolsPanelKind::Storage {
+            self.refresh_devtools_storage();
+        }
+        cx.notify();
+    }
+
+    fn refresh_devtools_storage(&mut self) {
+        let tab_id = self.tabs.active_tab_id();
+        if let Some(sup) = &self.supervisor {
+            let req_id = self.pending_rpcs.alloc_id();
+            self.devtools_storage_requests.insert(req_id);
+            sup.send_to_tab(
+                tab_id,
+                ShellToEngine::QueryStorage {
+                    request_id: req_id,
+                    tab_id,
+                },
+            );
+        }
+    }
+
+    fn eval_devtools_console(&mut self, expr: String, cx: &mut Context<Self>) {
+        let tab_id = self.tabs.active_tab_id();
+        self.devtools_drawer.push_console_entry(browser_core::ConsoleEntry {
+            timestamp_ms: now_epoch_ms(),
+            tab_id,
+            level: "info".to_owned(),
+            message: format!("> {expr}"),
+            source: Some("devtools-repl".to_owned()),
+            line: None,
+            is_exception: false,
+        });
+        if self.devtools_drawer.active_panel == DevtoolsPanelKind::ServoRdp
+            && self.devtools_drawer.rdp_connected
+        {
+            let rdp_slot = Arc::clone(&self.rdp_client);
+            let tx = self.devtools_async_tx.clone();
+            let wake = self.supervisor.as_ref().map(EngineSupervisor::wake_tx);
+            self.tokio_rt.spawn_blocking(move || {
+                let mut guard = rdp_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(client) = guard.as_mut() {
+                    let msg = match client.evaluate_console(&expr) {
+                        Ok(eval) => {
+                            if let Some(err) = eval.exception_message {
+                                DevtoolsAsyncResult::RdpConsoleEval {
+                                    tab_id,
+                                    result_text: format!("✖ {err}"),
+                                    is_exception: true,
+                                }
+                            } else {
+                                DevtoolsAsyncResult::RdpConsoleEval {
+                                    tab_id,
+                                    result_text: format!("← {}", eval.result),
+                                    is_exception: false,
+                                }
+                            }
+                        }
+                        Err(err) => DevtoolsAsyncResult::RdpConsoleEval {
+                            tab_id,
+                            result_text: format!("✖ RDP eval failed: {err}"),
+                            is_exception: true,
+                        },
+                    };
+                    let _ = tx.send(msg);
+                    if let Some(w) = wake {
+                        w.notify();
+                    }
+                }
+            });
+            cx.notify();
+            return;
+        }
+        if let Some(sup) = &self.supervisor {
+            let req_id = self.pending_rpcs.alloc_id();
+            self.devtools_eval_requests.insert(req_id, tab_id);
+            sup.send_to_tab(
+                tab_id,
+                ShellToEngine::EvalJs {
+                    request_id: req_id,
+                    tab_id,
+                    script: expr,
+                    await_promise: true,
+                },
+            );
+        }
+        cx.notify();
+    }
+
+    fn connect_devtools_rdp(&mut self, info: browser_core::DevtoolsServerInfo) {
+        self.devtools_drawer.rdp_status = format!("Connecting to {}:{}…", info.host, info.port);
+        let rdp_slot = Arc::clone(&self.rdp_client);
+        let tx = self.devtools_async_tx.clone();
+        let wake = self.supervisor.as_ref().map(EngineSupervisor::wake_tx);
+        self.tokio_rt.spawn_blocking(move || {
+            let token_opt = (!info.token.is_empty()).then_some(info.token.as_str());
+            let res = match RdpClient::connect(&info.host, info.port, token_opt) {
+                Ok(mut client) => {
+                    let session = client.session().clone();
+                    let dom_tree = client.inspect_dom_tree(4).ok();
+                    let stylesheets = client.list_stylesheets().unwrap_or_default();
+                    *rdp_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client);
+                    DevtoolsAsyncResult::RdpConnected {
+                        session: Box::new(session),
+                        dom_tree,
+                        stylesheets,
+                    }
+                }
+                Err(e) => DevtoolsAsyncResult::RdpConnectFailed(e.to_string()),
+            };
+            let _ = tx.send(res);
+            if let Some(w) = wake {
+                w.notify();
+            }
+        });
+    }
+
+    fn refresh_devtools_rdp_dom(&mut self) {
+        let rdp_slot = Arc::clone(&self.rdp_client);
+        let tx = self.devtools_async_tx.clone();
+        let wake = self.supervisor.as_ref().map(EngineSupervisor::wake_tx);
+        self.tokio_rt.spawn_blocking(move || {
+            let mut guard = rdp_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let res = if let Some(client) = guard.as_mut() {
+                let dom_tree = client.inspect_dom_tree(4);
+                let stylesheets = client.list_stylesheets().unwrap_or_default();
+                let _ = client.poll_events(Duration::from_millis(2));
+                let _ = client.drain_events();
+                match dom_tree {
+                    Ok(tree) => DevtoolsAsyncResult::RdpDomRefreshed {
+                        dom_tree: Some(tree),
+                        stylesheets,
+                        error: None,
+                    },
+                    Err(e) => DevtoolsAsyncResult::RdpDomRefreshed {
+                        dom_tree: None,
+                        stylesheets,
+                        error: Some(e.to_string()),
+                    },
+                }
+            } else {
+                DevtoolsAsyncResult::RdpConnectFailed("RDP client not connected".to_owned())
+            };
+            let _ = tx.send(res);
+            if let Some(w) = wake {
+                w.notify();
+            }
+        });
+    }
+
+    fn highlight_devtools_rdp_node(&mut self, actor: String) {
+        self.devtools_drawer.selected_rdp_node_actor = Some(actor.clone());
+        let rdp_slot = Arc::clone(&self.rdp_client);
+        let tx = self.devtools_async_tx.clone();
+        let wake = self.supervisor.as_ref().map(EngineSupervisor::wake_tx);
+        self.tokio_rt.spawn_blocking(move || {
+            let mut guard = rdp_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(client) = guard.as_mut()
+                && let Err(e) = client.highlight_node(&actor)
+            {
+                let _ = tx.send(DevtoolsAsyncResult::StatusNote(format!(
+                    "Highlight error: {e}"
+                )));
+                if let Some(w) = wake {
+                    w.notify();
+                }
+            }
+        });
+    }
+
+    fn handle_devtools_async_result(&mut self, res: DevtoolsAsyncResult) {
+        match res {
+            DevtoolsAsyncResult::RdpConnected {
+                session,
+                dom_tree,
+                stylesheets,
+            } => {
+                self.devtools_drawer.rdp_connected = true;
+                self.devtools_drawer.rdp_status = format!("Connected to {}", session.addr);
+                self.devtools_drawer.rdp_session = Some(*session);
+                self.devtools_drawer.rdp_dom_tree = dom_tree;
+                self.devtools_drawer.rdp_stylesheets = stylesheets;
+            }
+            DevtoolsAsyncResult::RdpConnectFailed(err) => {
+                self.devtools_drawer.rdp_connected = false;
+                self.devtools_drawer.rdp_status = format!("RDP connect failed: {err}");
+            }
+            DevtoolsAsyncResult::RdpDomRefreshed {
+                dom_tree,
+                stylesheets,
+                error,
+            } => {
+                if let Some(tree) = dom_tree {
+                    self.devtools_drawer.rdp_dom_tree = Some(tree);
+                }
+                if !stylesheets.is_empty() {
+                    self.devtools_drawer.rdp_stylesheets = stylesheets;
+                }
+                if let Some(err) = error {
+                    self.devtools_drawer.rdp_status = format!("RDP refresh error: {err}");
+                }
+            }
+            DevtoolsAsyncResult::RdpConsoleEval {
+                tab_id,
+                result_text,
+                is_exception,
+            } => {
+                self.devtools_drawer.push_console_entry(browser_core::ConsoleEntry {
+                    timestamp_ms: now_epoch_ms(),
+                    tab_id,
+                    level: if is_exception {
+                        "error".to_owned()
+                    } else {
+                        "log".to_owned()
+                    },
+                    message: result_text,
+                    source: Some("servo-rdp".to_owned()),
+                    line: None,
+                    is_exception,
+                });
+            }
+            DevtoolsAsyncResult::StatusNote(note) => {
+                self.devtools_drawer.rdp_status = note;
+            }
+        }
+    }
+
+    fn build_devtools_callbacks(weak: gpui::WeakEntity<Self>) -> DevtoolsCallbacks {
+        let w_close = weak.clone();
+        let w_panel = weak.clone();
+        let w_dock = weak.clone();
+        let w_rs = weak.clone();
+        let w_rm = weak.clone();
+        let w_re = weak.clone();
+        let w_adj = weak.clone();
+        let w_nf = weak.clone();
+        let w_ns = weak.clone();
+        let w_nc = weak.clone();
+        let w_cf = weak.clone();
+        let w_cc = weak.clone();
+        let w_ce = weak.clone();
+        let w_ss = weak.clone();
+        let w_sr = weak.clone();
+        let w_sc = weak.clone();
+        let w_pf = weak.clone();
+        let w_pa = weak.clone();
+        let w_pe = weak.clone();
+        let w_tp = weak.clone();
+        let w_cr = weak.clone();
+        let w_rc = weak.clone();
+        let w_rd = weak.clone();
+        let w_rh = weak;
+
+        DevtoolsCallbacks {
+            on_close: Arc::new(move |window, cx| {
+                if let Some(ent) = w_close.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.open = false;
+                        this.devtools_drawer.picker_active = false;
+                        this.devtools_drawer.end_resize();
+                        if this.devtools_drawer.rdp_connected {
+                            let rdp_slot = Arc::clone(&this.rdp_client);
+                            this.tokio_rt.spawn_blocking(move || {
+                                if let Some(c) = rdp_slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .as_mut()
+                                {
+                                    let _ = c.hide_highlight();
+                                }
+                            });
+                        }
+                        let tid = this.tabs.active_tab_id();
+                        if let Some(sup) = &this.supervisor {
+                            sup.broadcast(ShellToEngine::EnableDevtools { enabled: false });
+                            sup.send_to_tab(
+                                tid,
+                                ShellToEngine::SetElementPickerActive {
+                                    tab_id: tid,
+                                    active: false,
+                                },
+                            );
+                        }
+                        this.sync_viewport_size(window);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_select_panel: Arc::new(move |panel, window, cx| {
+                if let Some(ent) = w_panel.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.open_panel(panel);
+                        if panel == DevtoolsPanelKind::Storage {
+                            this.refresh_devtools_storage();
+                        } else if panel == DevtoolsPanelKind::ServoRdp
+                            && !this.devtools_drawer.rdp_connected
+                            && let Some(info) = this.devtools_drawer.devtools_info.clone()
+                        {
+                            this.connect_devtools_rdp(info);
+                        }
+                        this.sync_viewport_size(window);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_set_dock_mode: Arc::new(move |mode, window, cx| {
+                if let Some(ent) = w_dock.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.set_dock_mode(mode);
+                        this.status_note = format!("DevTools dock: {}", mode.label());
+                        this.sync_viewport_size(window);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_resize_start: Arc::new(move |x, y, _, cx| {
+                if let Some(ent) = w_rs.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.begin_resize(x, y);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_resize_move: Arc::new(move |x, y, window, cx| {
+                if let Some(ent) = w_rm.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        if this.devtools_drawer.update_resize(x, y) {
+                            this.sync_viewport_size(window);
+                            cx.notify();
+                        }
+                    });
+                }
+            }),
+            on_resize_end: Arc::new(move |window, cx| {
+                if let Some(ent) = w_re.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.end_resize();
+                        this.sync_viewport_size(window);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_adjust_size: Arc::new(move |delta, window, cx| {
+                if let Some(ent) = w_adj.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.adjust_split_size(delta);
+                        this.sync_viewport_size(window);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_network_filter: Arc::new(move |kind, _, cx| {
+                if let Some(ent) = w_nf.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.network_filter = kind;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_select_network_entry: Arc::new(move |id, _, cx| {
+                if let Some(ent) = w_ns.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.selected_network_id = id;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_clear_network: Arc::new(move |_, cx| {
+                if let Some(ent) = w_nc.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.network_entries.clear();
+                        this.devtools_drawer.selected_network_id = None;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_console_filter: Arc::new(move |kind, _, cx| {
+                if let Some(ent) = w_cf.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.console_filter = kind;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_clear_console: Arc::new(move |_, cx| {
+                if let Some(ent) = w_cc.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.console_entries.clear();
+                        cx.notify();
+                    });
+                }
+            }),
+            on_eval_console: Arc::new(move |expr, window, cx| {
+                if let Some(ent) = w_ce.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.eval_devtools_console(expr, cx);
+                        this.devtools_drawer.console_repl_draft.clear();
+                        if let Some(ref repl) = this.devtools_drawer.console_repl_input {
+                            repl.update(cx, |inp, cx| inp.set_text("", false, window, cx));
+                        }
+                    });
+                }
+            }),
+            on_storage_subtab: Arc::new(move |sub, _, cx| {
+                if let Some(ent) = w_ss.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.storage_subtab = sub;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_refresh_storage: Arc::new(move |_, cx| {
+                if let Some(ent) = w_sr.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.refresh_devtools_storage();
+                        cx.notify();
+                    });
+                }
+            }),
+            on_clear_site_data: Arc::new(move |origin, _, cx| {
+                if let Some(ent) = w_sc.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        let tid = this.tabs.active_tab_id();
+                        if let Some(sup) = &this.supervisor {
+                            let req_id = this.pending_rpcs.alloc_id();
+                            this.devtools_storage_requests.insert(req_id);
+                            sup.send_to_tab(
+                                tid,
+                                ShellToEngine::ClearStorage {
+                                    request_id: req_id,
+                                    tab_id: tid,
+                                    origin,
+                                },
+                            );
+                        }
+                        this.devtools_drawer.storage_snapshot = None;
+                        this.refresh_devtools_storage();
+                        cx.notify();
+                    });
+                }
+            }),
+            on_privacy_filter: Arc::new(move |kind, _, cx| {
+                if let Some(ent) = w_pf.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.privacy_filter = kind;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_allow_domain: Arc::new(move |host, _, cx| {
+                if let Some(ent) = w_pa.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        if let Some(broker_arc) = this.privacy_broker().cloned() {
+                            {
+                                let mut guard = broker_arc
+                                    .write()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard
+                                    .policy_mut()
+                                    .set_domain_override(&host, PrivacyTier::Balanced);
+                            }
+                            this.refresh_active_tab_cosmetics_and_theme(cx);
+                            this.status_note = format!("Allowed {host} (Balanced tier)");
+                        }
+                        cx.notify();
+                    });
+                }
+            }),
+            on_escalate_tier: Arc::new(move |_, cx| {
+                if let Some(ent) = w_pe.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        let next = match this.default_privacy_tier() {
+                            PrivacyTier::Balanced => PrivacyTier::Strict,
+                            PrivacyTier::Strict => PrivacyTier::Paranoid,
+                            PrivacyTier::Paranoid => PrivacyTier::Balanced,
+                        };
+                        this.set_global_privacy_tier(next, cx);
+                        this.devtools_drawer.active_privacy_tier_label = format!("{next:?}");
+                    });
+                }
+            }),
+            on_toggle_picker: Arc::new(move |active, _, cx| {
+                if let Some(ent) = w_tp.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.devtools_drawer.picker_active = active;
+                        if !active {
+                            this.devtools_drawer.hovered_element = None;
+                            this.hover_pick_in_flight = false;
+                        }
+                        let tid = this.tabs.active_tab_id();
+                        if let Some(sup) = &this.supervisor {
+                            sup.send_to_tab(
+                                tid,
+                                ShellToEngine::SetElementPickerActive {
+                                    tab_id: tid,
+                                    active,
+                                },
+                            );
+                        }
+                        cx.notify();
+                    });
+                }
+            }),
+            on_add_cosmetic_rule: Arc::new(move |rule, _, cx| {
+                if let Some(ent) = w_cr.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        let (host, sel) = rule
+                            .split_once("##")
+                            .map(|(h, s)| (h.trim().to_ascii_lowercase(), s.trim().to_owned()))
+                            .unwrap_or_else(|| (String::new(), rule.clone()));
+                        if !sel.is_empty() {
+                            this.user_cosmetic_rules.entry(host).or_default().push(sel);
+                        }
+                        this.devtools_drawer.last_generated_rule = Some(rule);
+                        this.refresh_active_tab_cosmetics_and_theme(cx);
+                    });
+                }
+            }),
+            on_connect_rdp: Arc::new(move |_, cx| {
+                if let Some(ent) = w_rc.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        if let Some(info) = this.devtools_drawer.devtools_info.clone() {
+                            this.connect_devtools_rdp(info);
+                        } else {
+                            this.devtools_drawer.rdp_status =
+                                "Servo RDP info not yet emitted by engine".to_owned();
+                        }
+                        cx.notify();
+                    });
+                }
+            }),
+            on_refresh_rdp_dom: Arc::new(move |_, cx| {
+                if let Some(ent) = w_rd.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.refresh_devtools_rdp_dom();
+                        cx.notify();
+                    });
+                }
+            }),
+            on_highlight_rdp_node: Arc::new(move |actor, _, cx| {
+                if let Some(ent) = w_rh.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        this.highlight_devtools_rdp_node(actor);
+                        cx.notify();
+                    });
+                }
+            }),
+        }
+    }
 }
 
 impl Render for BrowserWindow {
@@ -2447,9 +5027,27 @@ impl Render for BrowserWindow {
                     || this.page_context_menu.is_some()
                     || this.tab_context_menu.is_some()
                     || this.omnibox_dropdown.open
-                    || this.find_bar_open;
+                    || this.find_bar_open
+                    || this.autofill_popover.open
+                    || this.devtools_drawer.picker_active;
                 if had_overlay {
                     this.close_transient_popovers();
+                    this.autofill_popover.close();
+                    if this.devtools_drawer.picker_active {
+                        this.devtools_drawer.picker_active = false;
+                        this.devtools_drawer.locked_element = None;
+                        this.devtools_drawer.hovered_element = None;
+                        let active_id = this.tabs.active_tab_id();
+                        if let Some(sup) = &this.supervisor {
+                            sup.send_to_tab(
+                                active_id,
+                                ShellToEngine::SetElementPickerActive {
+                                    tab_id: active_id,
+                                    active: false,
+                                },
+                            );
+                        }
+                    }
                     if this.find_bar_open {
                         this.close_find_bar(cx);
                     } else {
@@ -2458,6 +5056,10 @@ impl Render for BrowserWindow {
                 } else if let Some(host) = &this.viewport_host {
                     window.focus(&host.focus_handle(cx), cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDevTools, window, cx| {
+                this.toggle_devtools(cx);
+                this.sync_viewport_size(window);
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.open_new_tab_with(ContainerId::default_container(), "https://servo.org/", cx);
@@ -2591,6 +5193,27 @@ impl Render for BrowserWindow {
                 this.write_bench_report();
                 cx.quit();
             }));
+
+        if self.devtools_drawer.resizing {
+            root = root
+                .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
+                    if this
+                        .devtools_drawer
+                        .update_resize(f32::from(ev.position.x), f32::from(ev.position.y))
+                    {
+                        this.sync_viewport_size(window);
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.devtools_drawer.end_resize();
+                        this.sync_viewport_size(window);
+                        cx.notify();
+                    }),
+                );
+        }
 
         // 1. Unified Titlebar + Tab Strip (left inset clears macOS traffic lights)
         let mut strip_row = div()
@@ -2738,6 +5361,7 @@ impl Render for BrowserWindow {
 
         root = root.child(
             div()
+                .flex_shrink_0()
                 .h(px(TITLEBAR_HEIGHT))
                 .w_full()
                 .bg(p.titlebar_bg)
@@ -2795,6 +5419,7 @@ impl Render for BrowserWindow {
             || active_tab.muted;
 
         let mut toolbar = div()
+            .flex_shrink_0()
             .h(px(TOOLBAR_HEIGHT))
             .w_full()
             .bg(p.toolbar_bg)
@@ -3125,6 +5750,38 @@ impl Render for BrowserWindow {
             )
             .child(
                 div()
+                    .id("devtools-btn")
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(if self.devtools_drawer.open {
+                        p.accent_soft
+                    } else {
+                        p.pill_bg
+                    })
+                    .border_1()
+                    .border_color(if self.devtools_drawer.open {
+                        p.accent
+                    } else {
+                        p.border
+                    })
+                    .hover(|s| s.bg(p.pill_hover_bg))
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_devtools(cx);
+                        }),
+                    )
+                    .child("DevTools"),
+            )
+            .child(
+                div()
                     .id("cmd-palette-btn")
                     .flex_shrink_0()
                     .h(px(28.0))
@@ -3150,6 +5807,47 @@ impl Render for BrowserWindow {
             );
 
         root = root.child(toolbar);
+
+        // 2a. Persistent High-Contrast "Agent Active" Pause / Takeover Banner
+        let agent_banner_offset = if self.agent_ui.banner.active {
+            AGENT_BANNER_HEIGHT
+        } else {
+            0.0
+        };
+        if self.agent_ui.banner.active {
+            let next_paused = !self.agent_ui.banner.paused;
+            root = root.child(agent_ui::render_agent_active_bar(
+                &self.agent_ui.banner,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    let svc = Arc::clone(&this.agent_service);
+                    this.tokio_rt.spawn(async move {
+                        let _ = svc.set_paused(next_paused).await;
+                    });
+                    this.agent_ui.banner.paused = next_paused;
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    let svc = Arc::clone(&this.agent_service);
+                    this.tokio_rt.spawn(async move {
+                        let _ = svc.take_over().await;
+                    });
+                    this.agent_ui.banner.paused = true;
+                    this.agent_ui.banner.last_action = "User took over control".to_owned();
+                    cx.notify();
+                }),
+                cx.listener(|this, _, window, cx| {
+                    let svc = Arc::clone(&this.agent_service);
+                    this.tokio_rt.spawn(async move {
+                        let _ = svc.stop_and_close_agent_tabs().await;
+                    });
+                    this.agent_ui.banner.active = false;
+                    this.agent_ui.set_of_mark_visible = false;
+                    this.sync_viewport_size(window);
+                    cx.notify();
+                }),
+            ));
+        }
 
         // 2b. Toggleable Bookmarks Bar
         let bookmarks_bar_offset = if self.bookmarks_bar_open {
@@ -3304,15 +6002,131 @@ impl Render for BrowserWindow {
             );
         }
 
-        // 4. Out-of-process Zero-Copy Viewport
-        root = root.child(
-            div()
-                .id("viewport-container")
-                .relative()
-                .flex_1()
-                .w_full()
-                .child(viewport_element),
-        );
+        // 4. Out-of-process Zero-Copy Viewport (+ Agent SoM / Picker overlays + Split-Plane DevTools)
+        let win_bounds = window.viewport_size();
+        let win_w = f32::from(win_bounds.width).max(1.0);
+        let win_h = f32::from(win_bounds.height).max(1.0);
+        let top_chrome_offset = TITLEBAR_HEIGHT
+            + TOOLBAR_HEIGHT
+            + agent_banner_offset
+            + bookmarks_bar_offset
+            + drm_banner_offset;
+        let content_h = (win_h - top_chrome_offset).max(1.0);
+        let (dt_right_inset, dt_bottom_inset) = self.devtools_drawer.viewport_inset(win_w, content_h);
+        let vp_overlay_w = (win_w - dt_right_inset).max(1.0);
+        let vp_overlay_h = (content_h - dt_bottom_inset).max(1.0);
+
+        let mut viewport_container = div()
+            .id("viewport-container")
+            .relative()
+            .flex_1()
+            .min_w(px(1.0))
+            .min_h(px(1.0))
+            .child(viewport_element);
+
+        if self.agent_ui.set_of_mark_visible && !self.agent_ui.set_of_mark_labels.is_empty() {
+            viewport_container = viewport_container.child(agent_ui::render_set_of_mark_overlay(
+                &self.agent_ui.set_of_mark_labels,
+                p,
+            ));
+        }
+
+        if let Some(picker_overlay) = devtools_ui::render_element_picker_overlay(
+            &self.devtools_drawer,
+            p,
+            0.0,
+            vp_overlay_w,
+            vp_overlay_h,
+        ) {
+            viewport_container = viewport_container.child(picker_overlay);
+        }
+
+        if self.devtools_drawer.open {
+            let dt_pane = devtools_ui::render_devtools_pane(
+                &self.devtools_drawer,
+                p,
+                win_w,
+                content_h,
+                &self.devtools_callbacks,
+            );
+            match self.devtools_drawer.dock_mode {
+                DevtoolsDockMode::Bottom => {
+                    root = root.child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(viewport_container)
+                            .child(dt_pane),
+                    );
+                }
+                DevtoolsDockMode::Right => {
+                    root = root.child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .overflow_hidden()
+                            .child(viewport_container)
+                            .child(dt_pane),
+                    );
+                }
+                DevtoolsDockMode::Detached => {
+                    root = root.child(viewport_container);
+                    root = root.child(
+                        deferred(
+                            div()
+                                .id("devtools-detached-overlay")
+                                .absolute()
+                                .bottom(px(24.0))
+                                .right(px(24.0))
+                                .child(dt_pane),
+                        )
+                        .with_priority(3),
+                    );
+                }
+            }
+        } else {
+            root = root.child(viewport_container);
+        }
+
+        if self.autofill_popover.open {
+            let view_weak = cx.weak_entity();
+            root = root.child(autofill_ui::render_autofill_popover(
+                &self.autofill_popover,
+                p,
+                top_chrome_offset,
+                win_w,
+                win_h,
+                move |action, _window, cx| {
+                    let _ = view_weak.update(cx, |this, cx| {
+                        this.handle_autofill_action(action, cx);
+                    });
+                },
+            ));
+        }
+
+        if let Some((ref sink_req, _)) = self.agent_ui.pending_sink_prompt {
+            root = root.child(agent_ui::render_sink_approval_sheet(
+                sink_req,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    this.agent_ui.resolve_sink_prompt(SinkDecision::Deny);
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.agent_ui.resolve_sink_prompt(SinkDecision::AllowOnce);
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.agent_ui.resolve_sink_prompt(SinkDecision::AllowForSession);
+                    cx.notify();
+                }),
+            ));
+        }
 
         // 5. Privacy Shield Popover (composited cleanly above NativeView)
         if self.shield_popover_open {
@@ -3327,9 +6141,7 @@ impl Render for BrowserWindow {
                 .id("privacy-shield-popover")
                 .occlude()
                 .absolute()
-                .top(px(
-                    TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + bookmarks_bar_offset + drm_banner_offset + 6.0,
-                ))
+                .top(px(top_chrome_offset + 6.0))
                 .right(px(14.0))
                 .w(px(370.0))
                 .p(px(14.0))
@@ -3577,6 +6389,15 @@ impl Render for BrowserWindow {
                     }),
                 ))
                 .child(palette_action_row(
+                    "palette-devtools",
+                    "DevTools: Toggle Split-Plane DevTools (F12 / ⌘⌥I)",
+                    p.pill_bg,
+                    cx.listener(|this, _, _, cx| {
+                        this.command_palette_open = false;
+                        this.toggle_devtools(cx);
+                    }),
+                ))
+                .child(palette_action_row(
                     "palette-open-html",
                     "File: Open Local HTML File…",
                     p.pill_bg,
@@ -3821,9 +6642,7 @@ impl Render for BrowserWindow {
                 .id("find-in-page-bar")
                 .occlude()
                 .absolute()
-                .top(px(
-                    TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + bookmarks_bar_offset + drm_banner_offset + 8.0,
-                ))
+                .top(px(top_chrome_offset + 8.0))
                 .right(px(16.0))
                 .w(px(360.0))
                 .p(px(8.0))
@@ -3939,9 +6758,7 @@ impl Render for BrowserWindow {
                 .id("downloads-popover")
                 .occlude()
                 .absolute()
-                .top(px(
-                    TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + bookmarks_bar_offset + drm_banner_offset + 6.0,
-                ))
+                .top(px(top_chrome_offset + 6.0))
                 .right(px(90.0))
                 .w(px(380.0))
                 .p(px(12.0))
@@ -4126,9 +6943,7 @@ impl Render for BrowserWindow {
                 .id("history-popover")
                 .occlude()
                 .absolute()
-                .top(px(
-                    TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + bookmarks_bar_offset + drm_banner_offset + 6.0,
-                ))
+                .top(px(top_chrome_offset + 6.0))
                 .right(px(130.0))
                 .w(px(400.0))
                 .p(px(12.0))
@@ -4302,11 +7117,7 @@ impl Render for BrowserWindow {
 
         // 13. Page Right-Click Context Menu Overlay
         if let Some((ctx_tab_id, payload)) = self.page_context_menu.clone() {
-            let win_bounds = window.viewport_size();
-            let win_w = f32::from(win_bounds.width);
-            let win_h = f32::from(win_bounds.height);
-            let top_chrome =
-                TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + bookmarks_bar_offset + drm_banner_offset;
+            let top_chrome = top_chrome_offset;
             let menu_x = (payload.x as f32).clamp(12.0, (win_w - 242.0).max(12.0));
             let menu_y = (payload.y as f32 + top_chrome)
                 .clamp(top_chrome, (win_h - 220.0).max(top_chrome));
@@ -4645,6 +7456,7 @@ fn install_native_menus(cx: &mut App) {
                 MenuItem::action("Show History", ToggleHistoryPanel),
                 MenuItem::action("Show Downloads", ToggleDownloadsPopover),
                 MenuItem::action("Toggle Dark / Light Theme", ToggleTheme),
+                MenuItem::action("Toggle DevTools", ToggleDevTools),
                 MenuItem::action("Command Palette", ToggleCommandPalette),
             ],
             disabled: false,
@@ -4665,15 +7477,201 @@ fn install_native_menus(cx: &mut App) {
     ]);
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+fn parse_cli_args() -> anyhow::Result<(ShellCliOptions, Pass2CliOptions)> {
+    let mut pass2 = Pass2CliOptions::default();
+    let mut shell_args = Vec::<String>::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "rust-browser-shell options:\n\
+                     \x20 --engine <servo|test-renderer>\n\
+                     \x20 --url <url>\n\
+                     \x20 --profile-dir <dir>\n\
+                     \x20 --smoke-test\n\
+                     \x20 --no-restore\n\
+                     \x20 --no-sandbox\n\
+                     \x20 --mute-audio\n\
+                     \x20 --capture-scenario <file.json>\n\
+                     \x20 --bench-json <out.json>\n\
+                     \x20 --bus-socket <path>\n\
+                     \x20 --token-file <path>\n\
+                     \x20 --bidi-port <port>\n\
+                     \x20 --mcp-stdio\n\
+                     \x20 --mcp-mode <standard|compact>\n\
+                     \x20 --ctl <json>"
+                );
+                std::process::exit(0);
+            }
+            "--bus-socket" => {
+                let val = it.next().context("missing path after --bus-socket")?;
+                pass2.bus_socket = Some(PathBuf::from(val));
+            }
+            "--token-file" => {
+                let val = it.next().context("missing path after --token-file")?;
+                pass2.token_file = Some(PathBuf::from(val));
+            }
+            "--bidi-port" => {
+                let val = it.next().context("missing port after --bidi-port")?;
+                let port = val.parse::<u16>().context("invalid --bidi-port")?;
+                pass2.bidi_port = Some(port);
+            }
+            "--mcp-stdio" => {
+                pass2.mcp_stdio = true;
+            }
+            "--mcp-mode" => {
+                let val = it.next().context("missing mode after --mcp-mode")?;
+                pass2.mcp_mode = match val.as_str() {
+                    "standard" => McpMode::Standard,
+                    "compact" => McpMode::Compact,
+                    other => anyhow::bail!("invalid --mcp-mode '{other}'; expected standard|compact"),
+                };
+            }
+            "--ctl" => {
+                let val = it.next().context("missing JSON payload after --ctl")?;
+                pass2.ctl_json = Some(val);
+            }
+            _ => shell_args.push(arg),
+        }
+    }
+    let shell_cli = ShellCliOptions::parse_from(shell_args)?;
+    Ok((shell_cli, pass2))
+}
 
-    let cli = ShellCliOptions::parse_from(std::env::args().skip(1))?;
+fn run_ctl_client(pass2: &Pass2CliOptions, cli: &ShellCliOptions) -> anyhow::Result<i32> {
+    let raw = pass2
+        .ctl_json
+        .as_deref()
+        .context("missing --ctl payload")?;
+    #[cfg(not(unix))]
+    {
+        let _ = (raw, cli);
+        anyhow::bail!("--ctl Unix-socket client requires a Unix platform");
+    }
+    #[cfg(unix)]
+    {
+        let payload: serde_json::Value =
+            serde_json::from_str(raw).context("invalid JSON passed to --ctl")?;
+        let method = payload
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .context("missing 'method' string in --ctl JSON")?
+            .to_owned();
+        let params = payload
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+
+        let socket_path = agent_control::resolve_bus_socket_path(
+            pass2.bus_socket.as_deref(),
+            cli.profile_dir.as_deref(),
+        );
+        let token_path = if let Some(ref p) = pass2.token_file {
+            p.clone()
+        } else if let Some(ref dir) = cli.profile_dir {
+            dir.join(agent_control::BOOTSTRAP_TOKEN_FILENAME)
+        } else if let Some(parent) = socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            parent.join(agent_control::BOOTSTRAP_TOKEN_FILENAME)
+        } else {
+            default_profile_dir().join(agent_control::BOOTSTRAP_TOKEN_FILENAME)
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build Tokio runtime for --ctl")?;
+        let resp = rt.block_on(async move {
+            let client = agent_control::BusClient::from_token_file(socket_path, &token_path)?;
+            client.call(method, params).await
+        })?;
+        println!("{}", serde_json::to_string(&resp)?);
+        Ok(if resp.ok { 0 } else { 1 })
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn mask_username_for_summary(username: &str) -> String {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return "••••".to_owned();
+    }
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        let first = local.chars().next().unwrap_or('*');
+        return format!("{first}***@{domain}");
+    }
+    let first = trimmed.chars().next().unwrap_or('*');
+    format!("{first}***")
+}
+
+fn measure_process_tree_rss_bytes(engine_pids: &[u32]) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut pids = vec![std::process::id().to_string()];
+        for pid in engine_pids {
+            let s = pid.to_string();
+            if !pids.contains(&s) {
+                pids.push(s);
+            }
+        }
+        let pid_arg = pids.join(",");
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid_arg])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let kib: u64 = stdout
+            .split_whitespace()
+            .filter_map(|tok| tok.parse::<u64>().ok())
+            .sum();
+        Some(kib.saturating_mul(1024))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = engine_pids;
+        None
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let (cli, pass2_cli) = parse_cli_args()?;
+
+    if pass2_cli.mcp_stdio {
+        // Strict stdio MCP contract: logs must go to stderr only so stdout carries JSON-RPC only.
+        agent_control::mcp::init_stdio_tracing();
+    } else if pass2_cli.ctl_json.is_some() {
+        // Keep stdout clean for single-line --ctl JSON response; trace warnings/errors to stderr.
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .init();
+    }
+
+    if pass2_cli.ctl_json.is_some() {
+        let code = run_ctl_client(&pass2_cli, &cli)?;
+        std::process::exit(code);
+    }
 
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -4714,6 +7712,9 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("ctrl-y", ToggleHistoryPanel, None),
                 KeyBinding::new("cmd-shift-j", ToggleDownloadsPopover, None),
                 KeyBinding::new("ctrl-shift-j", ToggleDownloadsPopover, None),
+                KeyBinding::new("cmd-alt-i", ToggleDevTools, None),
+                KeyBinding::new("ctrl-shift-i", ToggleDevTools, None),
+                KeyBinding::new("f12", ToggleDevTools, None),
                 KeyBinding::new("cmd-o", OpenHtmlFile, None),
                 KeyBinding::new("cmd-s", SaveSessionFile, None),
                 KeyBinding::new("cmd-q", QuitApp, None),
@@ -4740,8 +7741,9 @@ fn main() -> anyhow::Result<()> {
             };
 
             let cli_for_win = cli.clone();
+            let pass2_for_win = pass2_cli.clone();
             cx.open_window(options, move |window, cx| {
-                cx.new(|cx| BrowserWindow::new(cli_for_win, window, cx))
+                cx.new(|cx| BrowserWindow::new(cli_for_win, pass2_for_win, window, cx))
             })
             .detach_and_log_err(cx);
 

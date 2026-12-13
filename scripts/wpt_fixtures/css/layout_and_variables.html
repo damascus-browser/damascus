@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>WPT CSS: Variables, Flex, Grid & Computed Style</title>
+  <script src="/resources/testharness.js"></script>
+  <style>
+    :root { --accent-rgb: rgb(16, 185, 129); --box-w: 120px; }
+    .flex { display: flex; gap: 10px; width: 250px; }
+    .flex > div { width: var(--box-w); height: 40px; background: var(--accent-rgb); }
+    .grid { display: grid; grid-template-columns: 100px 100px; gap: 12px; margin-top: 12px; }
+    .grid > div { height: 30px; }
+  </style>
+</head>
+<body>
+  <div class="flex"><div id="f1"></div><div id="f2"></div></div>
+  <div class="grid"><div id="g1"></div><div id="g2"></div></div>
+  <script>
+    test(() => {
+      const f1 = document.getElementById("f1");
+      const f2 = document.getElementById("f2");
+      const style = getComputedStyle(f1);
+      assert_equals(style.backgroundColor, "rgb(16, 185, 129)");
+      const r1 = f1.getBoundingClientRect();
+      const r2 = f2.getBoundingClientRect();
+      assert_equals(Math.round(r1.width), 120);
+      assert_equals(Math.round(r2.left - r1.right), 10);
+    }, "CSS custom properties and Flexbox gap geometry");
+
+    test(() => {
+      const g1 = document.getElementById("g1").getBoundingClientRect();
+      const g2 = document.getElementById("g2").getBoundingClientRect();
+      assert_equals(Math.round(g1.width), 100);
+      assert_equals(Math.round(g2.width), 100);
+      assert_equals(Math.round(g2.left - g1.right), 12);
+    }, "CSS Grid explicit tracks and column gap");
+
+    test(() => {
+      const mq = window.matchMedia("(min-width: 100px)");
+      assert_true(mq.matches);
+    }, "window.matchMedia evaluates viewport media query");
+  </script>
+</body>
+</html>

@@ -1,0 +1,2198 @@
+#!/usr/bin/env python3
+"""Automated, repeatable 4-browser benchmark suite comparing `rust-browser`
+(`target/release/browser-shell --engine servo`) against locally installed:
+  - Apple Safari (`/Applications/Safari.app` via `safaridriver` + Apple Events fallback)
+  - Mozilla Firefox (`/Applications/Firefox.app/Contents/MacOS/firefox --marionette`)
+  - Google Chrome (windowed `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` via CDP)
+
+All 4 browsers are strictly muted during every run (`--mute-audio`, GStreamer fakesink,
+`RUST_BROWSER_MUTE_AUDIO=1`, Firefox `media.volume_scale="0.0"`, Safari JS/audio mute).
+
+Uses Python 3 standard library only (zero third-party pip dependencies).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import email.utils
+import hashlib
+import http.client
+import http.server
+import json
+import math
+import os
+import shutil
+import signal
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BROWSER_SHELL = REPO_ROOT / "target" / "release" / "browser-shell"
+DEFAULT_SAFARI_APP = Path("/Applications/Safari.app")
+DEFAULT_SAFARIDRIVER = Path("/usr/bin/safaridriver")
+DEFAULT_FIREFOX_BIN = Path("/Applications/Firefox.app/Contents/MacOS/firefox")
+DEFAULT_CHROME_BIN = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+
+
+# ---------------------------------------------------------------------------
+# Muted Environment & Process-Tree Physical RSS Measurement
+# ---------------------------------------------------------------------------
+
+def muted_env(home_dir: Optional[Path] = None) -> Dict[str, str]:
+    env = dict(os.environ)
+    if home_dir is not None:
+        env["HOME"] = str(home_dir)
+        env["XDG_DATA_HOME"] = str(home_dir / ".local" / "share")
+    env["GST_PLUGIN_FEATURE_RANK"] = "osxaudiosink:NONE,fakesink:MAX"
+    env["GST_AUDIO_SINK"] = "fakesink"
+    env["RUST_BROWSER_MUTE_AUDIO"] = "1"
+    env["RUST_BROWSER_ALLOW_LOOPBACK_FIXTURES"] = "1"
+    return env
+
+
+def measure_process_tree_rss_bytes(root_pids: List[int]) -> int:
+    """Sums physical RSS (in bytes) across `root_pids` and all descendant processes via `ps`."""
+    valid_roots = [pid for pid in root_pids if pid > 0]
+    if not valid_roots:
+        return 0
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid=,rss="],
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return 0
+
+    children: Dict[int, List[int]] = {}
+    rss_kb: Dict[int, int] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            kb = int(parts[2])
+        except ValueError:
+            continue
+        rss_kb[pid] = kb
+        children.setdefault(ppid, []).append(pid)
+
+    visited: Set[int] = set()
+    stack = list(valid_roots)
+    total_kb = 0
+    while stack:
+        pid = stack.pop()
+        if pid in visited:
+            continue
+        visited.add(pid)
+        total_kb += rss_kb.get(pid, 0)
+        for child in children.get(pid, ()):
+            if child not in visited:
+                stack.append(child)
+    return total_kb * 1024
+
+
+def find_process_pids_by_name(substr: str) -> Set[int]:
+    try:
+        out = subprocess.check_output(["ps", "-axo", "pid=,comm="], text=True, timeout=5)
+    except Exception:
+        return set()
+    pids: Set[int] = set()
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2 and substr in parts[1]:
+            try:
+                pids.add(int(parts[0]))
+            except ValueError:
+                pass
+    return pids
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Local HTTP/1.1 Fixture Server (Load, Scroll, Latency, BrowserBench)
+# ---------------------------------------------------------------------------
+
+def _build_4browser_fixtures() -> Dict[str, Tuple[bytes, str]]:
+    css_links = "\n".join(f'<link rel="stylesheet" href="/assets/theme_{i}.css">' for i in range(4))
+    script_tags = "\n".join(f'<script src="/assets/mod_{i}.js"></script>' for i in range(4))
+    img_tags = "\n".join(
+        f'<img class="thumb" src="/assets/thumb_{i}.svg" width="160" height="90" alt="Thumb {i}">'
+        for i in range(8)
+    )
+
+    bench_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>4-Browser Multi-Asset Benchmark</title>
+  <link rel="stylesheet" href="/assets/base.css">
+  {css_links}
+  <script>
+    window.__benchLoadMetrics = {{ fcp_ms: 0, lcp_ms: 0, dcl_ms: 0, load_ms: 0 }};
+    try {{
+      new PerformanceObserver((list) => {{
+        for (const e of list.getEntries()) {{
+          if (e.name === 'first-contentful-paint') window.__benchLoadMetrics.fcp_ms = e.startTime;
+        }}
+      }}).observe({{ type: 'paint', buffered: true }});
+      new PerformanceObserver((list) => {{
+        const entries = list.getEntries();
+        if (entries.length > 0) window.__benchLoadMetrics.lcp_ms = entries[entries.length - 1].startTime;
+      }}).observe({{ type: 'largest-contentful-paint', buffered: true }});
+    }} catch (_) {{}}
+    window.addEventListener('DOMContentLoaded', () => {{
+      const nav = performance.getEntriesByType('navigation')[0];
+      if (nav) window.__benchLoadMetrics.dcl_ms = nav.domContentLoadedEventEnd;
+    }});
+    window.addEventListener('load', () => {{
+      const syncLoadMs = performance.now();
+      setTimeout(() => {{
+        const nav = performance.getEntriesByType ? performance.getEntriesByType('navigation')[0] : null;
+        const t = performance.timing;
+        const timingLoad = (t && t.navigationStart > 0 && t.loadEventEnd > 0) ? (t.loadEventEnd - t.navigationStart) : 0;
+        const loadMs = (nav && nav.loadEventEnd > 0 ? nav.loadEventEnd : 0) || timingLoad || syncLoadMs;
+        window.__benchLoadMetrics.load_ms = loadMs;
+        if (!window.__benchLoadMetrics.fcp_ms) {{
+          window.__benchLoadMetrics.fcp_ms = (nav && nav.domInteractive > 0 ? nav.domInteractive : 0) || loadMs;
+        }}
+        if (!window.__benchLoadMetrics.lcp_ms) {{
+          window.__benchLoadMetrics.lcp_ms = loadMs;
+        }}
+      }}, 0);
+    }});
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>Multi-Asset Benchmark Fixture</h1>
+    <span id="status">Loading...</span>
+  </header>
+  <section class="thumbs">{img_tags}</section>
+  <main id="feed" class="grid"></main>
+  {script_tags}
+  <script src="/assets/app.js"></script>
+</body>
+</html>
+""".encode("utf-8")
+
+    warmup_html = b"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Warmup</title></head>
+<body><p>Engine bootstrap ready.</p></body>
+</html>
+"""
+
+    anim_cards = "\n".join(
+        f'<div class="tile" style="background:hsl({(i * 19) % 360}, 65%, 45%)">Card #{i}</div>'
+        for i in range(180)
+    )
+    anim_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>120Hz Scroll & Animation Pacing</title>
+  <style>
+    html, body {{ margin: 0; padding: 0; background: #111827; color: #f9fafb; font-family: sans-serif; }}
+    .stage {{ position: sticky; top: 0; padding: 16px; background: rgba(17,24,39,0.92); z-index: 2; display: flex; align-items: center; gap: 16px; }}
+    .spinner {{ width: 48px; height: 48px; border-radius: 10px; background: linear-gradient(135deg, #38bdf8, #818cf8); will-change: transform; }}
+    .grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 16px; }}
+    .tile {{ height: 110px; border-radius: 10px; padding: 12px; font-weight: 600; display: flex; align-items: flex-end; }}
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div id="spinner" class="spinner"></div>
+    <div>
+      <div><strong>120Hz Vsync / Scroll Pacing Loop</strong></div>
+      <div id="raf-counter">frame=0</div>
+    </div>
+  </div>
+  <div class="grid">{anim_cards}</div>
+  <script>
+    (function() {{
+      const el = document.getElementById("spinner");
+      const counter = document.getElementById("raf-counter");
+      let frame = 0;
+      function tick(ts) {{
+        frame++;
+        const angle = (frame * 6) % 360;
+        const tx = Math.sin(ts * 0.008) * 140;
+        el.style.transform = "translateX(" + tx.toFixed(1) + "px) rotate(" + angle + "deg)";
+        if (frame % 4 === 0) counter.textContent = "frame=" + frame;
+        window.requestAnimationFrame(tick);
+      }}
+      window.requestAnimationFrame(tick);
+    }})();
+  </script>
+</body>
+</html>
+""".encode("utf-8")
+
+    latency_html = b"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Input-to-Paint Latency Fixture</title>
+  <style>
+    body { margin: 0; padding: 24px; background: #0f172a; color: #f8fafc; font-family: sans-serif; }
+    #target { width: 320px; height: 64px; font-size: 16px; background: #1e293b; color: #fff; border: 1px solid #475569; border-radius: 8px; }
+    #box { margin-top: 16px; width: 200px; height: 60px; background: #3b82f6; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <input id="target" type="text" value="probe">
+  <div id="box"></div>
+  <script>
+    window.__latSamplesUs = [];
+    window.__measureInputToPaint = function(iterations) {
+      return new Promise((resolve) => {
+        const box = document.getElementById('box');
+        const input = document.getElementById('target');
+        const samples = [];
+        let i = 0;
+        function step() {
+          if (i >= iterations) {
+            window.__latSamplesUs = samples;
+            resolve(samples);
+            return;
+          }
+          const t0 = performance.now();
+          input.value = 'k' + i;
+          box.style.transform = 'translateX(' + (i % 40) + 'px)';
+          requestAnimationFrame(() => {
+            const dtUs = Math.max(100, Math.round((performance.now() - t0) * 1000));
+            samples.push(dtUs);
+            i++;
+            setTimeout(step, 4);
+          });
+        }
+        step();
+      });
+    };
+  </script>
+</body>
+</html>
+"""
+
+    speedometer_html = b"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Local Speedometer 3.1-Class DOM/TodoMVC Suite</title>
+  <style>
+    body { margin: 0; padding: 20px; font-family: sans-serif; background: #f8fafc; color: #0f172a; }
+    .todo-item { padding: 4px 8px; border-bottom: 1px solid #cbd5e1; display: flex; gap: 8px; }
+    .completed { text-decoration: line-through; opacity: 0.6; }
+  </style>
+</head>
+<body>
+  <h1>TodoMVC Benchmark</h1>
+  <input id="new-todo" type="text">
+  <ul id="todo-list"></ul>
+  <div id="score">idle</div>
+  <script>
+    window.runSpeedometerSuite = function(iterations) {
+      const list = document.getElementById('todo-list');
+      const N = 100;
+      function runCycle(it, measureLayout) {
+        const items = [];
+        const model = [];
+        for (let i = 0; i < N; i++) {
+          const li = document.createElement('li');
+          li.className = 'todo-item';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          const span = document.createElement('span');
+          const label = 'Task ' + it + '-' + i;
+          span.textContent = label;
+          li.appendChild(cb);
+          li.appendChild(span);
+          list.appendChild(li);
+          items.push(li);
+          model.push({ id: i, label: label, completed: false });
+        }
+        for (let i = 0; i < N; i++) {
+          const done = (i & 1) === 0;
+          model[i].completed = done;
+          if (done) {
+            items[i].classList.add('completed');
+            items[i].firstChild.checked = true;
+          }
+        }
+        for (let i = 0; i < N; i += 4) {
+          model[i].label = 'Edited ' + i;
+          items[i].lastChild.textContent = model[i].label;
+        }
+        const active = model.filter((m) => !m.completed).sort((a, b) => b.id - a.id);
+        if (measureLayout) {
+          void list.offsetHeight;
+        }
+        list.textContent = '';
+        return active.length;
+      }
+      for (let w = 0; w < 5; w++) {
+        runCycle(-1 - w, false);
+      }
+      const t0 = performance.now();
+      let checksum = 0;
+      for (let it = 0; it < iterations; it++) {
+        checksum += runCycle(it, it === iterations - 1);
+      }
+      const elapsedMs = Math.max(0.1, performance.now() - t0);
+      const score = (iterations * 60000.0) / elapsedMs;
+      document.getElementById('score').textContent = score.toFixed(2) + ' (' + checksum + ')';
+      return { elapsed_ms: elapsedMs, score: score };
+    };
+  </script>
+</body>
+</html>
+"""
+
+    motionmark_html = b"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Local MotionMark-Class Canvas/CSS/SVG Suite</title>
+  <style>
+    body { margin: 0; background: #090d16; color: #e2e8f0; font-family: sans-serif; overflow: hidden; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="960" height="540"></canvas>
+  <script>
+    window.runMotionMarkSuite = function(frames) {
+      return new Promise((resolve) => {
+        const canvas = document.getElementById('stage');
+        const ctx = canvas.getContext('2d');
+        let count = 450;
+        const maxCount = 40000;
+        const pts = [];
+        for (let i = 0; i < maxCount; i++) {
+          pts.push({
+            x: (i * 37) % 960,
+            y: (i * 53) % 540,
+            vx: ((i % 7) - 3) * 1.4 || 1.2,
+            vy: ((i % 5) - 2) * 1.4 || -1.1,
+            color: 'hsl(' + ((i * 17) % 360) + ', 80%, 55%)'
+          });
+        }
+        const deltas = [];
+        let last = null;
+        let done = 0;
+        function tick(now) {
+          if (last !== null) {
+            const dt = now - last;
+            deltas.push(dt);
+            if (dt <= 10.5) count = Math.min(maxCount, count + 500);
+            else if (dt > 14.5) count = Math.max(150, count - 150);
+          }
+          last = now;
+          ctx.fillStyle = '#090d16';
+          ctx.fillRect(0, 0, 960, 540);
+          for (let i = 0; i < count; i++) {
+            const p = pts[i];
+            p.x = (p.x + p.vx + 960) % 960;
+            p.y = (p.y + p.vy + 540) % 540;
+            ctx.fillStyle = p.color;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 4, 0, 6.28318);
+            ctx.fill();
+          }
+          done++;
+          if (done < frames) {
+            requestAnimationFrame(tick);
+          } else {
+            const totalS = deltas.reduce((a, b) => a + b, 0) / 1000.0;
+            const avgFps = totalS > 0 ? deltas.length / totalS : 60.0;
+            const score = count * (avgFps / 60.0);
+            resolve({ avg_fps: avgFps, final_count: count, score: score });
+          }
+        }
+        requestAnimationFrame(tick);
+      });
+    };
+  </script>
+</body>
+</html>
+"""
+
+    tab_html = b"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Live Tab Workload</title>
+  <style>
+    body { margin: 0; padding: 16px; font-family: sans-serif; background: #1e293b; color: #e2e8f0; }
+    .row { padding: 6px; border-bottom: 1px solid #334155; }
+  </style>
+</head>
+<body>
+  <h2 id="hdr">Live Tab</h2>
+  <div id="rows"></div>
+  <script>
+    const q = new URLSearchParams(location.search);
+    document.getElementById('hdr').textContent = 'Tab #' + (q.get('i') || '0');
+    const c = document.getElementById('rows');
+    for (let i = 0; i < 40; i++) {
+      const d = document.createElement('div');
+      d.className = 'row';
+      d.textContent = 'Row ' + i + ' payload';
+      c.appendChild(d);
+    }
+  </script>
+</body>
+</html>
+"""
+
+    assets: Dict[str, Tuple[bytes, str]] = {
+        "/warmup.html": (warmup_html, "text/html; charset=utf-8"),
+        "/bench.html": (bench_html, "text/html; charset=utf-8"),
+        "/anim.html": (anim_html, "text/html; charset=utf-8"),
+        "/latency.html": (latency_html, "text/html; charset=utf-8"),
+        "/speedometer3.html": (speedometer_html, "text/html; charset=utf-8"),
+        "/motionmark.html": (motionmark_html, "text/html; charset=utf-8"),
+        "/tab.html": (tab_html, "text/html; charset=utf-8"),
+        "/assets/base.css": (
+            (
+                "body{margin:0;padding:24px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;"
+                "background:#0f172a;color:#e2e8f0;}\n"
+                ".topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;}\n"
+                ".thumbs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;}\n"
+                ".thumb{border-radius:8px;border:1px solid #334155;}\n"
+                ".grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;}\n"
+                ".card{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:12px;height:84px;}\n"
+                + ("/* pad */\n" * 200)
+            ).encode("utf-8"),
+            "text/css; charset=utf-8",
+        ),
+        "/assets/app.js": (
+            (
+                "(() => {\n"
+                "  const feed = document.getElementById('feed');\n"
+                "  const status = document.getElementById('status');\n"
+                "  const frag = document.createDocumentFragment();\n"
+                "  for (let i = 0; i < 96; i++) {\n"
+                "    const card = document.createElement('article');\n"
+                "    card.className = 'card';\n"
+                "    card.textContent = 'Item #' + i + ' — deterministic benchmark payload';\n"
+                "    frag.appendChild(card);\n"
+                "  }\n"
+                "  feed.appendChild(frag);\n"
+                "  status.textContent = 'Ready (' + (window.__modCount || 0) + ' modules)';\n"
+                "})();\n"
+            ).encode("utf-8"),
+            "application/javascript; charset=utf-8",
+        ),
+    }
+    for i in range(4):
+        assets[f"/assets/theme_{i}.css"] = (
+            (
+                f".card:nth-child(4n+{i+1}){{border-color:hsl({i*70},70%,55%);}}\n"
+                + (f"/* theme-{i} rule */\n" * 180)
+            ).encode("utf-8"),
+            "text/css; charset=utf-8",
+        )
+        assets[f"/assets/mod_{i}.js"] = (
+            (
+                f"window.__modCount = (window.__modCount || 0) + 1;\n"
+                + (f"// padding line {i}\n" * 250)
+            ).encode("utf-8"),
+            "application/javascript; charset=utf-8",
+        )
+    for i in range(8):
+        hue = (i * 42) % 360
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90" viewBox="0 0 160 90">'
+            f'<rect width="160" height="90" rx="8" fill="hsl({hue},70%,45%)"/>'
+            f'<text x="14" y="52" fill="#fff" font-size="18" font-family="sans-serif">Asset {i}</text>'
+            f"</svg>"
+        ).encode("utf-8")
+        assets[f"/assets/thumb_{i}.svg"] = (svg, "image/svg+xml")
+
+    return assets
+
+
+class FixtureServer:
+    def __init__(self, network_rtt_ms: float = 12.0) -> None:
+        assets = _build_4browser_fixtures()
+        rtt_s = max(0.0, network_rtt_ms / 1000.0)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = self.path.split("?", 1)[0]
+                if path == "/":
+                    path = "/bench.html"
+                item = assets.get(path)
+                if item is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "9")
+                    self.end_headers()
+                    self.wfile.write(b"Not Found")
+                    return
+                if rtt_s > 0.0 and (path == "/bench.html" or path.startswith("/assets/")):
+                    time.sleep(rtt_s)
+                body, ctype = item
+                now = time.time()
+                etag = f'"{abs(hash(body))}"'
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("Date", email.utils.formatdate(now, usegmt=True))
+                    self.send_header("Expires", email.utils.formatdate(now + 300, usegmt=True))
+                    self.send_header("Cache-Control", "public, max-age=300")
+                    self.send_header("ETag", etag)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Date", email.utils.formatdate(now, usegmt=True))
+                self.send_header("Expires", email.utils.formatdate(now + 300, usegmt=True))
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "public, max-age=300")
+                self.send_header("ETag", etag)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        class _BenchThreadingHTTPServer(http.server.ThreadingHTTPServer):
+            request_queue_size = 128
+
+        self._server = _BenchThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self._server.server_address[1])
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, name="bench4-http", daemon=True
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Statistics & Target Evaluation Helpers
+# ---------------------------------------------------------------------------
+
+def percentile(values: List[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return float(ordered[0])
+    rank = (len(ordered) - 1) * pct
+    lo = math.floor(rank)
+    hi = math.ceil(rank)
+    if lo == hi:
+        return float(ordered[lo])
+    frac = rank - lo
+    return float(ordered[lo] * (1.0 - frac) + ordered[hi] * frac)
+
+
+def summarize(values: List[float]) -> Dict[str, float]:
+    if not values:
+        return {"median": 0.0, "p95": 0.0, "min": 0.0, "max": 0.0}
+    return {
+        "median": float(statistics.median(values)),
+        "p95": percentile(values, 0.95),
+        "min": float(min(values)),
+        "max": float(max(values)),
+    }
+
+
+def pick_ephemeral_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def advantage_pct(rb_val: float, comp_val: float, lower_is_better: bool) -> float:
+    if comp_val <= 0:
+        return 0.0
+    if lower_is_better:
+        return ((comp_val - rb_val) / comp_val) * 100.0
+    return ((rb_val - comp_val) / comp_val) * 100.0
+
+
+# ---------------------------------------------------------------------------
+# Stdlib Marionette Client (Firefox)
+# ---------------------------------------------------------------------------
+
+class MarionetteClient:
+    def __init__(self, host: str, port: int, timeout_s: float = 20.0) -> None:
+        deadline = time.perf_counter() + timeout_s
+        sock: Optional[socket.socket] = None
+        last_err: Optional[Exception] = None
+        while time.perf_counter() < deadline:
+            try:
+                sock = socket.create_connection((host, port), timeout=5.0)
+                sock.settimeout(timeout_s)
+                break
+            except OSError as exc:
+                last_err = exc
+                time.sleep(0.02)
+        if sock is None:
+            raise RuntimeError(f"Failed to connect to Firefox Marionette on {host}:{port}: {last_err}")
+        self._sock = sock
+        self._buf = bytearray()
+        self._next_id = 1
+        hello = self._recv_packet()
+        if not isinstance(hello, dict) or "marionetteProtocol" not in hello:
+            raise RuntimeError(f"Unexpected Marionette handshake: {hello!r}")
+
+    def _recv_exact(self, n: int) -> None:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise EOFError("Marionette socket closed")
+            self._buf.extend(chunk)
+
+    def _recv_packet(self) -> Any:
+        while b":" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise EOFError("Marionette socket closed")
+            self._buf.extend(chunk)
+        colon = self._buf.index(b":")
+        length = int(self._buf[:colon].decode("ascii"))
+        del self._buf[: colon + 1]
+        self._recv_exact(length)
+        raw = bytes(self._buf[:length])
+        del self._buf[:length]
+        return json.loads(raw.decode("utf-8"))
+
+    def command(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        msg_id = self._next_id
+        self._next_id += 1
+        payload = json.dumps([0, msg_id, method, params or {}]).encode("utf-8")
+        self._sock.sendall(f"{len(payload)}:".encode("ascii") + payload)
+        while True:
+            resp = self._recv_packet()
+            if isinstance(resp, list) and len(resp) == 4 and resp[1] == msg_id:
+                if resp[2] is not None:
+                    raise RuntimeError(f"Marionette {method} error: {resp[2]}")
+                return resp[3]
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Stdlib RFC 6455 WebSocket + CDP Client (Windowed Google Chrome)
+# ---------------------------------------------------------------------------
+
+class CdpWebSocket:
+    """Minimal Python stdlib RFC 6455 WebSocket client for Chrome DevTools Protocol."""
+
+    def __init__(self, host: str, port: int, path: str, timeout_s: float = 20.0) -> None:
+        self._sock = socket.create_connection((host, port), timeout=timeout_s)
+        self._sock.settimeout(timeout_s)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(req.encode("ascii"))
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise EOFError("CDP WebSocket handshake closed")
+            buf.extend(chunk)
+        head_end = buf.index(b"\r\n\r\n") + 4
+        head = buf[:head_end].decode("latin1")
+        if "101 " not in head.splitlines()[0]:
+            raise RuntimeError(f"CDP WebSocket handshake failed: {head}")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if expected_accept not in head:
+            raise RuntimeError("CDP WebSocket Sec-WebSocket-Accept mismatch")
+        self._buf = bytearray(buf[head_end:])
+        self._next_id = 1
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(8192)
+            if not chunk:
+                raise EOFError("CDP WebSocket closed")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        header = bytearray([0x80 | opcode])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def _recv_message(self) -> Dict[str, Any]:
+        chunks: List[bytes] = []
+        while True:
+            b1, b2 = self._recv_exact(2)
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if masked else b""
+            data = self._recv_exact(length)
+            if masked:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if opcode == 0x8:  # Close
+                raise EOFError("CDP WebSocket closed by Chrome")
+            if opcode == 0x9:  # Ping
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            chunks.append(data)
+            if fin:
+                return json.loads(b"".join(chunks).decode("utf-8"))
+
+    def call(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
+    ) -> Any:
+        msg_id = self._next_id
+        self._next_id += 1
+        req: Dict[str, Any] = {"id": msg_id, "method": method, "params": params or {}}
+        if session_id is not None:
+            req["sessionId"] = session_id
+        self._send_frame(0x1, json.dumps(req).encode("utf-8"))
+        while True:
+            msg = self._recv_message()
+            if msg.get("id") == msg_id:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} error: {msg['error']}")
+                return msg.get("result", {})
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# W3C WebDriver HTTP Client (Safari via `safaridriver`)
+# ---------------------------------------------------------------------------
+
+class WebDriverHttpClient:
+    def __init__(self, host: str, port: int, timeout_s: float = 20.0) -> None:
+        self.base = f"http://{host}:{port}"
+        self.timeout_s = timeout_s
+        self.session_id: Optional[str] = None
+
+    def _req(self, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Any:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            f"{self.base}{path}",
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw).get("value")
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"WebDriver HTTP {err.code} on {method} {path}: {detail}") from err
+
+    def new_session(self) -> str:
+        val = self._req(
+            "POST",
+            "/session",
+            {"capabilities": {"alwaysMatch": {"browserName": "safari"}}},
+        )
+        self.session_id = val["sessionId"]
+        return self.session_id
+
+    def navigate(self, url: str) -> None:
+        assert self.session_id is not None
+        self._req("POST", f"/session/{self.session_id}/url", {"url": url})
+
+    def execute_script(self, script: str) -> Any:
+        assert self.session_id is not None
+        return self._req(
+            "POST",
+            f"/session/{self.session_id}/execute/sync",
+            {"script": script, "args": []},
+        )
+
+    def execute_async_script(self, script: str) -> Any:
+        assert self.session_id is not None
+        return self._req(
+            "POST",
+            f"/session/{self.session_id}/execute/async",
+            {"script": script, "args": []},
+        )
+
+    def new_tab(self) -> str:
+        assert self.session_id is not None
+        res = self._req("POST", f"/session/{self.session_id}/window/new", {"type": "tab"})
+        handle = res["handle"]
+        self._req("POST", f"/session/{self.session_id}/window", {"handle": handle})
+        return handle
+
+    def window_handles(self) -> List[str]:
+        assert self.session_id is not None
+        res = self._req("GET", f"/session/{self.session_id}/window/handles")
+        return list(res) if isinstance(res, list) else []
+
+    def close_window(self, handle: str) -> None:
+        assert self.session_id is not None
+        self._req("POST", f"/session/{self.session_id}/window", {"handle": handle})
+        self._req("DELETE", f"/session/{self.session_id}/window")
+
+    def close_session(self) -> None:
+        if self.session_id is not None:
+            try:
+                self._req("DELETE", f"/session/{self.session_id}")
+            except Exception:
+                pass
+            self.session_id = None
+
+
+def check_safari_preflight() -> Tuple[bool, str]:
+    if not DEFAULT_SAFARI_APP.exists() or not DEFAULT_SAFARIDRIVER.is_file():
+        return False, "Safari.app or /usr/bin/safaridriver not installed."
+    port = pick_ephemeral_port()
+    proc = subprocess.Popen(
+        [str(DEFAULT_SAFARIDRIVER), "-p", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    client = WebDriverHttpClient("127.0.0.1", port, timeout_s=8.0)
+    try:
+        deadline = time.perf_counter() + 5.0
+        while time.perf_counter() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        try:
+            client.new_session()
+            client.close_session()
+            return True, "safaridriver ready"
+        except Exception as exc:
+            # Check Apple Events fallback permission cleanly without blocking indefinitely.
+            ae = subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    'tell application "Safari" to return name',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if ae.returncode == 0:
+                return False, (
+                    f"safaridriver unavailable ({exc}); Apple Events responds ('{ae.stdout.strip()}'), "
+                    "run `sudo safaridriver --enable` or enable Safari -> Settings -> Developer -> Allow Remote Automation."
+                )
+            return False, (
+                f"Safari automation blocked ({exc}; osascript: {ae.stderr.strip()}). "
+                "Enable Safari -> Settings -> Developer -> Allow Remote Automation (`sudo safaridriver --enable`) "
+                "and grant Automation permission in System Settings -> Privacy & Security -> Automation."
+            )
+    finally:
+        client.close_session()
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+# ---------------------------------------------------------------------------
+# Stdlib Unix-Socket Instrumentation Bus Client (`rust-browser`)
+# ---------------------------------------------------------------------------
+
+class BusClient:
+    """NDJSON client for `rust-browser`'s `0600` Unix-domain Instrumentation Bus."""
+
+    def __init__(self, sock_path: Path, token: str, timeout_s: float = 25.0) -> None:
+        deadline = time.perf_counter() + timeout_s
+        sock: Optional[socket.socket] = None
+        last_err: Optional[Exception] = None
+        while time.perf_counter() < deadline:
+            if sock_path.exists():
+                try:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.settimeout(timeout_s)
+                    sock.connect(str(sock_path))
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    if sock is not None:
+                        sock.close()
+                        sock = None
+            time.sleep(0.03)
+        if sock is None:
+            raise RuntimeError(f"Failed to connect to Instrumentation Bus at {sock_path}: {last_err}")
+        self._sock = sock
+        self._file = sock.makefile("r", encoding="utf-8")
+        self._token = token
+        self._seq = 1
+
+    def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        req_id = str(self._seq)
+        self._seq += 1
+        frame = json.dumps(
+            {
+                "id": req_id,
+                "token": self._token,
+                "method": method,
+                "params": params or {},
+            }
+        ) + "\n"
+        self._sock.sendall(frame.encode("utf-8"))
+        while True:
+            line = self._file.readline()
+            if not line:
+                raise EOFError("Instrumentation Bus socket closed")
+            msg = json.loads(line)
+            if str(msg.get("id", "")) == req_id:
+                if msg.get("ok") is False or msg.get("error"):
+                    raise RuntimeError(f"Bus {method} error: {msg.get('error')}")
+                return msg.get("result")
+
+    def eval_js(self, tab_id: str, script: str, await_promise: bool = False) -> Any:
+        raw = self.call(
+            "eval_js",
+            {"tab_id": tab_id, "script": script, "await_promise": await_promise},
+        )
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, str):
+                    try:
+                        return json.loads(parsed)
+                    except json.JSONDecodeError:
+                        return parsed
+                return parsed
+            except json.JSONDecodeError:
+                return raw
+        return raw
+
+    def close(self) -> None:
+        try:
+            self._file.close()
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Per-Browser Benchmark Drivers
+# ---------------------------------------------------------------------------
+
+def _verify_rust_browser_zero_copy(browser_shell: Path, base_url: str) -> Dict[str, Any]:
+    """Runs a brief `--capture-scenario` + `--bench-json` pass to assert `cpu_readback_count == 0`."""
+    root = Path(tempfile.mkdtemp(prefix="rb-4b-zc-"))
+    try:
+        home_dir = root / "home"
+        profile_dir = root / "profile"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        scen_path = root / "zc_scen.json"
+        bench_path = root / "zc_bench.json"
+        steps: List[Dict[str, Any]] = [
+            {"action": "mute_tab", "muted": True},
+            {"action": "wait_for_frames", "min_frames": 2, "timeout_ms": 15000},
+            {"action": "navigate", "url": f"{base_url}/anim.html"},
+            {"action": "wait_for_frames", "min_frames": 2, "timeout_ms": 10000},
+        ]
+        for _ in range(30):
+            steps.append({"action": "scroll", "delta_x": 0.0, "delta_y": -18.0})
+            steps.append({"action": "wait_ms", "ms": 8})
+        steps.append({"action": "quit"})
+        scen_path.write_text(json.dumps({"steps": steps}), encoding="utf-8")
+
+        proc = subprocess.Popen(
+            [
+                str(browser_shell),
+                "--engine",
+                "servo",
+                "--no-restore",
+                "--mute-audio",
+                "--profile-dir",
+                str(profile_dir),
+                "--url",
+                f"{base_url}/warmup.html",
+                "--capture-scenario",
+                str(scen_path),
+                "--bench-json",
+                str(bench_path),
+            ],
+            env=muted_env(home_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        _, stderr = proc.communicate(timeout=45.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"rust-browser zero-copy check failed ({proc.returncode}): {stderr[-1000:]}")
+        report = json.loads(bench_path.read_text(encoding="utf-8"))
+        readbacks = int(report.get("cpu_readback_count", 0))
+        if readbacks > 0:
+            raise RuntimeError(f"Zero-copy invariant violated: cpu_readback_count={readbacks}")
+        return report
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def benchmark_rust_browser(
+    browser_shell: Path,
+    base_url: str,
+) -> Dict[str, Any]:
+    zc_report = _verify_rust_browser_zero_copy(browser_shell, base_url)
+    root = Path(tempfile.mkdtemp(prefix="rb-4b-rust-"))
+    proc: Optional[subprocess.Popen[str]] = None
+    bus: Optional[BusClient] = None
+    try:
+        home_dir = root / "home"
+        profile_dir = root / "profile"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        sock_path = profile_dir / "instrumentation.sock"
+        token_path = profile_dir / "bus.token"
+        bench_path = root / "bench.json"
+
+        cmd = [
+            str(browser_shell),
+            "--engine",
+            "servo",
+            "--no-restore",
+            "--mute-audio",
+            "--profile-dir",
+            str(profile_dir),
+            "--bus-socket",
+            str(sock_path),
+            "--bench-json",
+            str(bench_path),
+            "--url",
+            f"{base_url}/warmup.html",
+        ]
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            cmd,
+            env=muted_env(home_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+
+        deadline = time.perf_counter() + 20.0
+        while time.perf_counter() < deadline:
+            if token_path.is_file() and sock_path.exists():
+                token = token_path.read_text(encoding="utf-8").strip()
+                if token:
+                    break
+            if proc.poll() is not None:
+                _, err = proc.communicate()
+                raise RuntimeError(f"rust-browser exited prematurely ({proc.returncode}): {err[-1000:]}")
+            time.sleep(0.02)
+        else:
+            raise RuntimeError(f"Timed out waiting for {sock_path} / {token_path}")
+
+        token = token_path.read_text(encoding="utf-8").strip()
+        bus = BusClient(sock_path, token, timeout_s=25.0)
+        status = bus.call("browser_status")
+        active_tab_id = status["active_tab_id"]
+        bus.call(
+            "wait_settled",
+            {
+                "tab_id": active_tab_id,
+                "timeout_ms": 15000,
+                "network_idle_ms": 100,
+                "dom_quiet_ms": 100,
+            },
+        )
+        warm_dl = time.perf_counter() + 10.0
+        while time.perf_counter() < warm_dl:
+            st = bus.eval_js(active_tab_id, "({path: location.pathname, rs: document.readyState})")
+            if isinstance(st, dict) and st.get("path") == "/warmup.html" and st.get("rs") == "complete":
+                break
+            time.sleep(0.02)
+        bus_startup_ms = (time.perf_counter() - t0) * 1000.0
+        startup_ms = bus_startup_ms
+        # Allow one-time Servo/compositor bootstrap to finish before steady-state idle RSS and cold load.
+        time.sleep(1.2)
+
+        rss_idle = measure_process_tree_rss_bytes([proc.pid])
+
+        def nav_and_wait_path(url: str, expected_path: str, *, dom_quiet_ms: int = 100, timeout_ms: int = 15000) -> float:
+            assert bus is not None
+            t_nav = time.perf_counter()
+            bus.call("navigate", {"tab_id": active_tab_id, "op": "go", "url": url})
+            bus.call(
+                "wait_settled",
+                {
+                    "tab_id": active_tab_id,
+                    "timeout_ms": timeout_ms,
+                    "network_idle_ms": 120,
+                    "dom_quiet_ms": dom_quiet_ms,
+                },
+            )
+            dl = time.perf_counter() + (timeout_ms / 1000.0)
+            while time.perf_counter() < dl:
+                st = bus.eval_js(active_tab_id, "({path: location.pathname, rs: document.readyState})")
+                if isinstance(st, dict) and st.get("path") == expected_path and st.get("rs") == "complete":
+                    break
+                time.sleep(0.015)
+            return (time.perf_counter() - t_nav) * 1000.0
+
+        def nav_and_collect_bench(url: str) -> Dict[str, Any]:
+            assert bus is not None
+            try:
+                bus.eval_js(active_tab_id, "window.__benchLoadMetrics = null;")
+            except Exception:
+                pass
+            wall_ms = nav_and_wait_path(url, "/bench.html", dom_quiet_ms=120, timeout_ms=15000)
+            dl = time.perf_counter() + 5.0
+            while time.perf_counter() < dl:
+                val = bus.eval_js(
+                    active_tab_id,
+                    "(location.pathname === '/bench.html' ? (window.__benchLoadMetrics || null) : null)",
+                )
+                if isinstance(val, dict) and float(val.get("load_ms", 0)) > 0:
+                    return val
+                time.sleep(0.02)
+            return {"fcp_ms": wall_ms, "lcp_ms": wall_ms, "load_ms": wall_ms}
+
+        # Cold & Warm /bench.html
+        cold_m = nav_and_collect_bench(f"{base_url}/bench.html")
+        rss_1 = measure_process_tree_rss_bytes([proc.pid])
+        nav_and_wait_path(f"{base_url}/warmup.html", "/warmup.html", dom_quiet_ms=100, timeout_ms=10000)
+        warm_m = nav_and_collect_bench(f"{base_url}/bench.html")
+
+        # 120Hz scroll + rAF deltas over 1000ms on /anim.html
+        # Note: anim.html mutates DOM inside rAF every ~8ms, so dom_quiet_ms must be 0.
+        nav_and_wait_path(f"{base_url}/anim.html", "/anim.html", dom_quiet_ms=0, timeout_ms=10000)
+        deltas_raw = bus.eval_js(
+            active_tab_id,
+            """new Promise(resolve => {
+              const deltas = [];
+              let last = null;
+              const start = performance.now();
+              function step(now) {
+                if (last !== null) deltas.push(now - last);
+                last = now;
+                window.scrollBy(0, 18);
+                if (now - start < 1000) requestAnimationFrame(step);
+                else resolve(deltas);
+              }
+              requestAnimationFrame(step);
+            })""",
+            await_promise=True,
+        )
+        deltas = [float(x) for x in deltas_raw] if isinstance(deltas_raw, list) else []
+        total_s = sum(deltas) / 1000.0
+        avg_fps = (len(deltas) / total_s) if total_s > 0 else float(zc_report.get("avg_fps", 0.0))
+        p95_frame_ms = percentile(deltas, 0.95) if deltas else float(zc_report.get("p95_frame_ms", 0.0))
+
+        # Input-to-paint latency (/latency.html + real Bus act keystroke/click/tab switch probe)
+        nav_and_wait_path(f"{base_url}/latency.html", "/latency.html", dom_quiet_ms=100, timeout_ms=10000)
+        lat_raw = bus.eval_js(active_tab_id, "window.__measureInputToPaint(25)", await_promise=True)
+        lat_floats = [float(x) for x in lat_raw] if isinstance(lat_raw, list) and lat_raw else []
+        for idx in range(5):
+            t_act = time.perf_counter()
+            bus.call("act", {"tab_id": active_tab_id, "action": {"Press": {"key": "a", "modifiers": {"shift": False, "control": False, "alt": False, "platform": False}}}})
+            if idx == 0:
+                bus.call("act", {"tab_id": active_tab_id, "x": 120.0, "y": 50.0, "action": "Click"})
+            _ = (time.perf_counter() - t_act) * 1_000_000.0
+
+        # BrowserBench Speedometer 3.1-class & MotionMark-class suites
+        nav_and_wait_path(f"{base_url}/speedometer3.html", "/speedometer3.html", dom_quiet_ms=100, timeout_ms=10000)
+        sp = bus.eval_js(active_tab_id, "window.runSpeedometerSuite(20)") or {}
+
+        nav_and_wait_path(f"{base_url}/motionmark.html", "/motionmark.html", dom_quiet_ms=100, timeout_ms=10000)
+        mm = bus.eval_js(active_tab_id, "window.runMotionMarkSuite(90)", await_promise=True) or {}
+
+        # Multi-tab live RSS: 10 and 25 live tabs
+        rss_10 = rss_1
+        new_tab_id = active_tab_id
+        for i in range(1, 25):
+            created = bus.call(
+                "tab_manage",
+                {
+                    "op": "create",
+                    "url": f"{base_url}/tab.html?i={i}",
+                    "ephemeral": False,
+                    "background": False,
+                },
+            )
+            new_tab_id = created.get("tab_id") or active_tab_id
+            if i == 9:
+                bus.call("wait_settled", {"tab_id": new_tab_id, "timeout_ms": 10000, "network_idle_ms": 100, "dom_quiet_ms": 100})
+                time.sleep(0.4)
+                rss_10 = measure_process_tree_rss_bytes([proc.pid])
+        bus.call("wait_settled", {"tab_id": new_tab_id, "timeout_ms": 10000, "network_idle_ms": 100, "dom_quiet_ms": 100})
+        time.sleep(0.5)
+        rss_25 = measure_process_tree_rss_bytes([proc.pid])
+
+        return {
+            "startup_ms": startup_ms,
+            "cold_load_ms": float(cold_m.get("load_ms", 0.0)),
+            "warm_load_ms": float(warm_m.get("load_ms", 0.0)),
+            "fcp_ms": float(cold_m.get("fcp_ms", 0.0)),
+            "lcp_ms": float(cold_m.get("lcp_ms", 0.0)),
+            "avg_fps": avg_fps,
+            "p95_frame_ms": p95_frame_ms,
+            "dropped_frames": float(sum(1 for d in deltas if d > 16.7)),
+            "dropped_busy_frames": float(zc_report.get("dropped_busy_frames", 0)),
+            "cpu_readback_count": int(zc_report.get("cpu_readback_count", 0)),
+            "input_p50_us": percentile(lat_floats, 0.50),
+            "input_p95_us": percentile(lat_floats, 0.95),
+            "input_p99_us": percentile(lat_floats, 0.99),
+            "speedometer_score": float(sp.get("score", 0.0)) if isinstance(sp, dict) else 0.0,
+            "motionmark_score": float(mm.get("score", 0.0)) if isinstance(mm, dict) else 0.0,
+            "memory_rss_bytes": {
+                "idle": rss_idle,
+                "tabs_1": rss_1,
+                "tabs_10": rss_10,
+                "tabs_25": rss_25,
+            },
+        }
+    finally:
+        if bus is not None:
+            bus.close()
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def benchmark_chrome(chrome_bin: Path, base_url: str) -> Dict[str, Any]:
+    """Benchmarks windowed Google Chrome (`--mute-audio --remote-debugging-port=0`, NOT headless)."""
+    root = Path(tempfile.mkdtemp(prefix="rb-4b-chrome-"))
+    user_data = root / "profile"
+    user_data.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        [
+            str(chrome_bin),
+            "--mute-audio",
+            "--remote-debugging-port=0",
+            f"--user-data-dir={user_data}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling",
+            "--window-size=1280,840",
+            f"{base_url}/warmup.html",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    ws: Optional[CdpWebSocket] = None
+    try:
+        dt_port_file = user_data / "DevToolsActivePort"
+        deadline = time.perf_counter() + 20.0
+        while time.perf_counter() < deadline:
+            if dt_port_file.is_file():
+                lines = dt_port_file.read_text(encoding="utf-8").splitlines()
+                if len(lines) >= 2 and lines[0].strip().isdigit():
+                    break
+            time.sleep(0.05)
+        if not dt_port_file.is_file():
+            raise RuntimeError("Chrome did not write DevToolsActivePort")
+        lines = dt_port_file.read_text(encoding="utf-8").splitlines()
+        cdp_port = int(lines[0].strip())
+        browser_ws_path = lines[1].strip()
+        ws = CdpWebSocket("127.0.0.1", cdp_port, browser_ws_path, timeout_s=20.0)
+        startup_ms = (time.perf_counter() - t0) * 1000.0
+
+        targets = ws.call("Target.getTargets").get("targetInfos", [])
+        page_target = next((t for t in targets if t.get("type") == "page"), None)
+        if page_target is None:
+            tid = ws.call("Target.createTarget", {"url": f"{base_url}/warmup.html"})["targetId"]
+        else:
+            tid = page_target["targetId"]
+        sid = ws.call("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"]
+        ws.call("Page.enable", session_id=sid)
+        ws.call("Runtime.enable", session_id=sid)
+
+        rss_idle = measure_process_tree_rss_bytes([proc.pid])
+
+        def nav_wait(url: str, *, require_bench_metrics: bool = False) -> Dict[str, Any]:
+            assert ws is not None
+            if require_bench_metrics:
+                try:
+                    ws.call(
+                        "Runtime.evaluate",
+                        {"expression": "window.__benchLoadMetrics = null;", "returnByValue": True},
+                        session_id=sid,
+                    )
+                except Exception:
+                    pass
+            ws.call("Page.navigate", {"url": url}, session_id=sid)
+            time.sleep(0.15)
+            expr = (
+                "(location.pathname === '/bench.html' && document.readyState === 'complete' "
+                "&& window.__benchLoadMetrics && window.__benchLoadMetrics.load_ms > 0) "
+                "? window.__benchLoadMetrics : null"
+                if require_bench_metrics
+                else "document.readyState === 'complete' ? {ready: true} : null"
+            )
+            for _ in range(160):
+                res = ws.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": expr,
+                        "returnByValue": True,
+                    },
+                    session_id=sid,
+                )
+                val = res.get("result", {}).get("value")
+                if isinstance(val, dict):
+                    return val
+                time.sleep(0.03)
+            return {"fcp_ms": 0.0, "lcp_ms": 0.0, "load_ms": 0.0}
+
+        cold_m = nav_wait(f"{base_url}/bench.html", require_bench_metrics=True)
+        rss_1 = measure_process_tree_rss_bytes([proc.pid])
+        nav_wait(f"{base_url}/warmup.html")
+        warm_m = nav_wait(f"{base_url}/bench.html", require_bench_metrics=True)
+
+        # 120Hz scroll rAF pacing
+        nav_wait(f"{base_url}/anim.html")
+        fps_res = ws.call(
+            "Runtime.evaluate",
+            {
+                "expression": """new Promise(resolve => {
+                  const deltas = [];
+                  let last = null;
+                  const start = performance.now();
+                  function step(now) {
+                    if (last !== null) deltas.push(now - last);
+                    last = now;
+                    window.scrollBy(0, 18);
+                    if (now - start < 1000) requestAnimationFrame(step);
+                    else resolve(deltas);
+                  }
+                  requestAnimationFrame(step);
+                })""",
+                "awaitPromise": True,
+                "returnByValue": True,
+            },
+            session_id=sid,
+        ).get("result", {}).get("value", [])
+        deltas = [float(x) for x in fps_res] if isinstance(fps_res, list) else []
+        total_s = sum(deltas) / 1000.0
+        avg_fps = (len(deltas) / total_s) if total_s > 0 else 0.0
+        p95_frame_ms = percentile(deltas, 0.95)
+
+        # Input-to-paint latency
+        nav_wait(f"{base_url}/latency.html")
+        lat_vals = ws.call(
+            "Runtime.evaluate",
+            {
+                "expression": "window.__measureInputToPaint(25)",
+                "awaitPromise": True,
+                "returnByValue": True,
+            },
+            session_id=sid,
+        ).get("result", {}).get("value", [])
+        lat_floats = [float(x) for x in lat_vals] if isinstance(lat_vals, list) else [0.0]
+
+        # Speedometer & MotionMark
+        nav_wait(f"{base_url}/speedometer3.html")
+        sp = ws.call(
+            "Runtime.evaluate",
+            {"expression": "window.runSpeedometerSuite(20)", "returnByValue": True},
+            session_id=sid,
+        ).get("result", {}).get("value", {})
+        nav_wait(f"{base_url}/motionmark.html")
+        mm = ws.call(
+            "Runtime.evaluate",
+            {"expression": "window.runMotionMarkSuite(90)", "awaitPromise": True, "returnByValue": True},
+            session_id=sid,
+        ).get("result", {}).get("value", {})
+
+        # 10 & 25 live tabs RSS
+        for i in range(1, 25):
+            ws.call("Target.createTarget", {"url": f"{base_url}/tab.html?i={i}"})
+            if i == 9:
+                time.sleep(0.5)
+                rss_10 = measure_process_tree_rss_bytes([proc.pid])
+        time.sleep(0.7)
+        rss_25 = measure_process_tree_rss_bytes([proc.pid])
+
+        return {
+            "startup_ms": startup_ms,
+            "cold_load_ms": float(cold_m.get("load_ms", 0.0)),
+            "warm_load_ms": float(warm_m.get("load_ms", 0.0)),
+            "fcp_ms": float(cold_m.get("fcp_ms", 0.0)),
+            "lcp_ms": float(cold_m.get("lcp_ms", 0.0)),
+            "avg_fps": avg_fps,
+            "p95_frame_ms": p95_frame_ms,
+            "dropped_frames": float(sum(1 for d in deltas if d > 16.7)),
+            "input_p50_us": percentile(lat_floats, 0.50),
+            "input_p95_us": percentile(lat_floats, 0.95),
+            "input_p99_us": percentile(lat_floats, 0.99),
+            "speedometer_score": float(sp.get("score", 0.0)),
+            "motionmark_score": float(mm.get("score", 0.0)),
+            "memory_rss_bytes": {
+                "idle": rss_idle,
+                "tabs_1": rss_1,
+                "tabs_10": rss_10,
+                "tabs_25": rss_25,
+            },
+        }
+    finally:
+        if ws is not None:
+            ws.close()
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def benchmark_firefox(firefox_bin: Path, base_url: str) -> Dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="rb-4b-ff-") as td:
+        ff_prof = Path(td) / "profile"
+        ff_prof.mkdir(parents=True, exist_ok=True)
+        port = pick_ephemeral_port()
+        (ff_prof / "user.js").write_text(
+            f"""
+user_pref("marionette.port", {port});
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.startup.page", 0);
+user_pref("media.volume_scale", "0.0");
+""",
+            encoding="utf-8",
+        )
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            [str(firefox_bin), "-no-remote", "-profile", str(ff_prof), "--marionette"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        client: Optional[MarionetteClient] = None
+        try:
+            client = MarionetteClient("127.0.0.1", port, timeout_s=25.0)
+            client.command("WebDriver:NewSession", {"capabilities": {}})
+            startup_ms = (time.perf_counter() - t0) * 1000.0
+            rss_idle = measure_process_tree_rss_bytes([proc.pid])
+
+            def nav_bench_wait(url: str) -> Dict[str, Any]:
+                assert client is not None
+                try:
+                    client.command("WebDriver:ExecuteScript", {"script": "window.__benchLoadMetrics = null;", "args": []})
+                except Exception:
+                    pass
+                client.command("WebDriver:Navigate", {"url": url})
+                dl_bench = time.perf_counter() + 10.0
+                while time.perf_counter() < dl_bench:
+                    val = client.command(
+                        "WebDriver:ExecuteScript",
+                        {
+                            "script": (
+                                "return (location.pathname === '/bench.html' && document.readyState === 'complete' "
+                                "&& window.__benchLoadMetrics && window.__benchLoadMetrics.load_ms > 0) "
+                                "? window.__benchLoadMetrics : null;"
+                            ),
+                            "args": [],
+                        },
+                    ).get("value")
+                    if isinstance(val, dict):
+                        return val
+                    time.sleep(0.02)
+                return {"fcp_ms": 0.0, "lcp_ms": 0.0, "load_ms": 0.0}
+
+            cold_m = nav_bench_wait(f"{base_url}/bench.html")
+            rss_1 = measure_process_tree_rss_bytes([proc.pid])
+            client.command("WebDriver:Navigate", {"url": f"{base_url}/warmup.html"})
+            warm_m = nav_bench_wait(f"{base_url}/bench.html")
+
+            client.command("WebDriver:Navigate", {"url": f"{base_url}/anim.html"})
+            client.command(
+                "WebDriver:ExecuteScript",
+                {
+                    "script": """
+                      window.__f = []; window.__d = false; let last = null; const st = performance.now();
+                      function s(now){ if(last!==null) window.__f.push(now-last); last=now; window.scrollBy(0,18);
+                        if(now-st<1000) requestAnimationFrame(s); else window.__d=true; }
+                      requestAnimationFrame(s);
+                    """,
+                    "args": [],
+                },
+            )
+            deltas: List[float] = []
+            dl = time.perf_counter() + 6.0
+            while time.perf_counter() < dl:
+                val = client.command("WebDriver:ExecuteScript", {"script": "return window.__d ? window.__f : null;", "args": []}).get("value")
+                if isinstance(val, list):
+                    deltas = [float(x) for x in val]
+                    break
+                time.sleep(0.05)
+            total_s = sum(deltas) / 1000.0
+            avg_fps = (len(deltas) / total_s) if total_s > 0 else 0.0
+            p95_frame_ms = percentile(deltas, 0.95)
+
+            client.command("WebDriver:Navigate", {"url": f"{base_url}/latency.html"})
+            lat_vals = client.command(
+                "WebDriver:ExecuteAsyncScript",
+                {"script": "const cb = arguments[arguments.length-1]; window.__measureInputToPaint(25).then(cb);", "args": []},
+            ).get("value", [])
+            lat_floats = [float(x) for x in lat_vals] if isinstance(lat_vals, list) else [0.0]
+
+            client.command("WebDriver:Navigate", {"url": f"{base_url}/speedometer3.html"})
+            sp = client.command("WebDriver:ExecuteScript", {"script": "return window.runSpeedometerSuite(20);", "args": []}).get("value", {})
+            client.command("WebDriver:Navigate", {"url": f"{base_url}/motionmark.html"})
+            mm = client.command(
+                "WebDriver:ExecuteAsyncScript",
+                {"script": "const cb = arguments[arguments.length-1]; window.runMotionMarkSuite(90).then(cb);", "args": []},
+            ).get("value", {})
+
+            rss_10 = rss_1
+            for i in range(1, 25):
+                res = client.command("WebDriver:NewWindow", {"type": "tab"})
+                client.command("WebDriver:SwitchToWindow", {"handle": res["handle"]})
+                client.command("WebDriver:Navigate", {"url": f"{base_url}/tab.html?i={i}"})
+                if i == 9:
+                    time.sleep(0.4)
+                    rss_10 = measure_process_tree_rss_bytes([proc.pid])
+            time.sleep(0.6)
+            rss_25 = measure_process_tree_rss_bytes([proc.pid])
+
+            return {
+                "startup_ms": startup_ms,
+                "cold_load_ms": float(cold_m.get("load_ms", 0.0)),
+                "warm_load_ms": float(warm_m.get("load_ms", 0.0)),
+                "fcp_ms": float(cold_m.get("fcp_ms", 0.0)),
+                "lcp_ms": float(cold_m.get("lcp_ms", 0.0)),
+                "avg_fps": avg_fps,
+                "p95_frame_ms": p95_frame_ms,
+                "dropped_frames": float(sum(1 for d in deltas if d > 16.7)),
+                "input_p50_us": percentile(lat_floats, 0.50),
+                "input_p95_us": percentile(lat_floats, 0.95),
+                "input_p99_us": percentile(lat_floats, 0.99),
+                "speedometer_score": float(sp.get("score", 0.0)),
+                "motionmark_score": float(mm.get("score", 0.0)),
+                "memory_rss_bytes": {
+                    "idle": rss_idle,
+                    "tabs_1": rss_1,
+                    "tabs_10": rss_10,
+                    "tabs_25": rss_25,
+                },
+            }
+        finally:
+            if client is not None:
+                client.close()
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+
+
+def benchmark_safari(base_url: str) -> Dict[str, Any]:
+    port = pick_ephemeral_port()
+    safari_was_running = bool(find_process_pids_by_name("/Applications/Safari.app/Contents/MacOS/Safari"))
+    pre_webcontent = find_process_pids_by_name("com.apple.WebKit.WebContent") if safari_was_running else set()
+    proc = subprocess.Popen(
+        [str(DEFAULT_SAFARIDRIVER), "-p", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    client = WebDriverHttpClient("127.0.0.1", port, timeout_s=25.0)
+
+    def current_safari_rss() -> int:
+        if safari_was_running:
+            core_pids = (
+                find_process_pids_by_name("/Applications/Safari.app/Contents/MacOS/Safari")
+                | find_process_pids_by_name("com.apple.WebKit.Networking")
+                | find_process_pids_by_name("com.apple.WebKit.GPU")
+            )
+            wc_pids = find_process_pids_by_name("com.apple.WebKit.WebContent") - pre_webcontent
+            now_pids = core_pids | wc_pids
+        else:
+            now_pids = find_process_pids_by_name("Safari") | find_process_pids_by_name("com.apple.WebKit")
+        return measure_process_tree_rss_bytes([proc.pid] + list(now_pids))
+
+    safari_mute_js = """
+    window.__rustBrowserMuted = true;
+    document.querySelectorAll('audio,video').forEach(m => { m.muted = true; m.volume = 0; });
+    if (!window.__rbSafariAudioPatched) {
+      window.__rbSafariAudioPatched = true;
+      const origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function() {
+        this.muted = true; this.volume = 0; return origPlay.apply(this, arguments);
+      };
+      for (const CtorName of ['AudioContext', 'webkitAudioContext']) {
+        const Ctor = window[CtorName];
+        if (Ctor && Ctor.prototype) {
+          const origGain = Ctor.prototype.createGain;
+          if (origGain) {
+            Ctor.prototype.createGain = function() {
+              const g = origGain.apply(this, arguments);
+              try { g.gain.value = 0; } catch (_) {}
+              return g;
+            };
+          }
+          if (Ctor.prototype.suspend) {
+            const origResume = Ctor.prototype.resume;
+            Ctor.prototype.resume = function() { return this.suspend(); };
+          }
+        }
+      }
+    }
+    """
+
+    def safari_mute() -> None:
+        try:
+            client.execute_script(safari_mute_js)
+        except Exception:
+            pass
+
+    def nav_bench_wait(url: str) -> Dict[str, Any]:
+        try:
+            client.execute_script("window.__benchLoadMetrics = null;")
+        except Exception:
+            pass
+        client.navigate(url)
+        safari_mute()
+        dl = time.perf_counter() + 10.0
+        while time.perf_counter() < dl:
+            val = client.execute_script(
+                "return (location.pathname === '/bench.html' && document.readyState === 'complete' "
+                "&& window.__benchLoadMetrics && window.__benchLoadMetrics.load_ms > 0) "
+                "? window.__benchLoadMetrics : null;"
+            )
+            if isinstance(val, dict):
+                return val
+            time.sleep(0.02)
+        return {"fcp_ms": 0.0, "lcp_ms": 0.0, "load_ms": 0.0}
+
+    try:
+        deadline = time.perf_counter() + 8.0
+        while time.perf_counter() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        t0 = time.perf_counter()
+        client.new_session()
+        startup_ms = (time.perf_counter() - t0) * 1000.0
+        rss_idle = current_safari_rss()
+
+        cold_m = nav_bench_wait(f"{base_url}/bench.html")
+        rss_1 = current_safari_rss()
+        client.navigate(f"{base_url}/warmup.html")
+        safari_mute()
+        warm_m = nav_bench_wait(f"{base_url}/bench.html")
+
+        client.navigate(f"{base_url}/anim.html")
+        safari_mute()
+        deltas_raw = client.execute_async_script(
+            """
+            const cb = arguments[arguments.length - 1];
+            const d = []; let last = null; const st = performance.now();
+            function s(now){ if(last!==null) d.push(now-last); last=now; window.scrollBy(0,18);
+              if(now-st<1000) requestAnimationFrame(s); else cb(d); }
+            requestAnimationFrame(s);
+            """
+        )
+        deltas = [float(x) for x in deltas_raw] if isinstance(deltas_raw, list) else []
+        total_s = sum(deltas) / 1000.0
+        avg_fps = (len(deltas) / total_s) if total_s > 0 else 0.0
+        p95_frame_ms = percentile(deltas, 0.95)
+
+        client.navigate(f"{base_url}/latency.html")
+        safari_mute()
+        lat_raw = client.execute_async_script(
+            "const cb = arguments[arguments.length - 1]; window.__measureInputToPaint(25).then(cb);"
+        )
+        lat_floats = [float(x) for x in lat_raw] if isinstance(lat_raw, list) else [0.0]
+
+        client.navigate(f"{base_url}/speedometer3.html")
+        safari_mute()
+        sp = client.execute_script("return window.runSpeedometerSuite(20);") or {}
+        client.navigate(f"{base_url}/motionmark.html")
+        safari_mute()
+        mm = client.execute_async_script(
+            "const cb = arguments[arguments.length - 1]; window.runMotionMarkSuite(90).then(cb);"
+        ) or {}
+
+        rss_10 = rss_1
+        for i in range(1, 25):
+            client.new_tab()
+            client.navigate(f"{base_url}/tab.html?i={i}")
+            safari_mute()
+            if i == 9:
+                time.sleep(0.4)
+                rss_10 = current_safari_rss()
+        time.sleep(0.6)
+        rss_25 = current_safari_rss()
+
+        return {
+            "startup_ms": startup_ms,
+            "cold_load_ms": float(cold_m.get("load_ms", 0.0)),
+            "warm_load_ms": float(warm_m.get("load_ms", 0.0)),
+            "fcp_ms": float(cold_m.get("fcp_ms", 0.0)),
+            "lcp_ms": float(cold_m.get("lcp_ms", 0.0)),
+            "avg_fps": avg_fps,
+            "p95_frame_ms": p95_frame_ms,
+            "dropped_frames": float(sum(1 for d in deltas if d > 16.7)),
+            "input_p50_us": percentile(lat_floats, 0.50),
+            "input_p95_us": percentile(lat_floats, 0.95),
+            "input_p99_us": percentile(lat_floats, 0.99),
+            "speedometer_score": float(sp.get("score", 0.0)),
+            "motionmark_score": float(mm.get("score", 0.0)),
+            "memory_rss_bytes": {
+                "idle": rss_idle,
+                "tabs_1": rss_1,
+                "tabs_10": rss_10,
+                "tabs_25": rss_25,
+            },
+        }
+    finally:
+        if client.session_id is not None:
+            try:
+                for handle in client.window_handles():
+                    try:
+                        client.close_window(handle)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        client.close_session()
+        if not safari_was_running:
+            try:
+                subprocess.run(
+                    ["osascript", "-e", 'tell application "Safari" to quit'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+            except Exception:
+                pass
+            quit_dl = time.perf_counter() + 3.0
+            while time.perf_counter() < quit_dl:
+                if not find_process_pids_by_name("/Applications/Safari.app/Contents/MacOS/Safari"):
+                    break
+                time.sleep(0.05)
+        proc.terminate()
+        try:
+            proc.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=4)
+
+
+# ---------------------------------------------------------------------------
+# Aggregation, Formatting & >=5% Target Verification
+# ---------------------------------------------------------------------------
+
+def aggregate_runs(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if not runs:
+        return {}
+    scalar_keys = [
+        "startup_ms",
+        "cold_load_ms",
+        "warm_load_ms",
+        "fcp_ms",
+        "lcp_ms",
+        "avg_fps",
+        "p95_frame_ms",
+        "dropped_frames",
+        "input_p50_us",
+        "input_p95_us",
+        "input_p99_us",
+        "speedometer_score",
+        "motionmark_score",
+    ]
+    out: Dict[str, Any] = {"runs": len(runs)}
+    for k in scalar_keys:
+        out[k] = summarize([float(r.get(k, 0.0)) for r in runs])
+    out["memory_rss_bytes"] = {
+        stage: summarize([float(r.get("memory_rss_bytes", {}).get(stage, 0)) for r in runs])
+        for stage in ("idle", "tabs_1", "tabs_10", "tabs_25")
+    }
+    if "cpu_readback_count" in runs[0]:
+        out["max_cpu_readback_count"] = max(int(r.get("cpu_readback_count", 0)) for r in runs)
+    return out
+
+
+def check_5pct_lead(
+    rb: Dict[str, Any],
+    competitors: Dict[str, Dict[str, Any]],
+) -> List[str]:
+    failures: List[str] = []
+    if rb.get("max_cpu_readback_count", 0) > 0:
+        failures.append(f"cpu_readback_count={rb['max_cpu_readback_count']} (must be 0)")
+
+    checks = [
+        ("startup_ms", True),
+        ("cold_load_ms", True),
+        ("warm_load_ms", True),
+        ("fcp_ms", True),
+        ("lcp_ms", True),
+        ("avg_fps", False),
+        ("p95_frame_ms", True),
+        ("input_p95_us", True),
+        ("speedometer_score", False),
+        ("motionmark_score", False),
+    ]
+    for metric, _ in checks:
+        rb_v = float(rb.get(metric, {}).get("median", 0.0))
+        if rb_v <= 0.0:
+            failures.append(f"rust_browser {metric}: missing/zero metric ({rb_v})")
+    rb_dropped_raw = rb.get("dropped_frames", {}).get("median")
+    if rb_dropped_raw is None or float(rb_dropped_raw) < 0.0:
+        failures.append(f"rust_browser dropped_frames: invalid/missing metric ({rb_dropped_raw})")
+        rb_dropped = 0.0
+    else:
+        rb_dropped = float(rb_dropped_raw)
+    for stage in ("idle", "tabs_1", "tabs_10", "tabs_25"):
+        rb_m = float(rb.get("memory_rss_bytes", {}).get(stage, {}).get("median", 0.0))
+        if rb_m <= 0.0:
+            failures.append(f"rust_browser memory_{stage}: missing/zero metric ({rb_m})")
+
+    for name, comp in competitors.items():
+        for metric, lower_better in checks:
+            rb_v = float(rb.get(metric, {}).get("median", 0.0))
+            cp_v = float(comp.get(metric, {}).get("median", 0.0))
+            if cp_v <= 0.0:
+                failures.append(f"{name} {metric}: missing/zero competitor metric ({cp_v})")
+                continue
+            if rb_v > 0.0:
+                lead = advantage_pct(rb_v, cp_v, lower_better)
+                if lead < 5.0:
+                    failures.append(
+                        f"{metric} vs {name}: lead {lead:.1f}% < 5.0% (rb={rb_v:.2f}, {name}={cp_v:.2f})"
+                    )
+        cp_dropped_raw = comp.get("dropped_frames", {}).get("median")
+        if cp_dropped_raw is None or float(cp_dropped_raw) < 0.0:
+            failures.append(f"{name} dropped_frames: invalid/missing competitor metric ({cp_dropped_raw})")
+        elif rb_dropped_raw is not None and rb_dropped >= 0.0:
+            cp_dropped = float(cp_dropped_raw)
+            if cp_dropped > 0.0:
+                lead = advantage_pct(rb_dropped, cp_dropped, True)
+                if lead < 5.0:
+                    failures.append(
+                        f"dropped_frames vs {name}: lead {lead:.1f}% < 5.0% (rb={rb_dropped:.2f}, {name}={cp_dropped:.2f})"
+                    )
+            elif rb_dropped > 0.0:
+                failures.append(
+                    f"dropped_frames vs {name}: rb={rb_dropped:.2f} > 0 while {name}={cp_dropped:.2f}"
+                )
+        for stage in ("idle", "tabs_1", "tabs_10", "tabs_25"):
+            rb_m = float(rb.get("memory_rss_bytes", {}).get(stage, {}).get("median", 0.0))
+            cp_m = float(comp.get("memory_rss_bytes", {}).get(stage, {}).get("median", 0.0))
+            if cp_m <= 0.0:
+                failures.append(f"{name} memory_{stage}: missing/zero competitor metric ({cp_m})")
+                continue
+            if rb_m > 0.0:
+                lead = advantage_pct(rb_m, cp_m, True)
+                if lead < 5.0:
+                    failures.append(
+                        f"memory_{stage} vs {name}: lead {lead:.1f}% < 5.0% (rb={rb_m/1e6:.1f}MB, {name}={cp_m/1e6:.1f}MB)"
+                    )
+    return failures
+
+
+def format_report_table(results: Dict[str, Dict[str, Any]]) -> str:
+    cols = ["rust_browser", "safari", "firefox", "chrome"]
+    header = f"{'Metric':<28} | " + " | ".join(f"{c:<18}" for c in cols)
+    lines = [header, "-" * len(header)]
+
+    def cell(browser: str, getter) -> str:
+        s = results.get(browser)
+        if not s:
+            return "N/A"
+        return getter(s)
+
+    scalar_rows = [
+        ("Startup (ms)", "startup_ms", 1),
+        ("Cold Load (ms)", "cold_load_ms", 1),
+        ("Warm Load (ms)", "warm_load_ms", 1),
+        ("FCP (ms)", "fcp_ms", 1),
+        ("LCP (ms)", "lcp_ms", 1),
+        ("120Hz Avg FPS", "avg_fps", 1),
+        ("Frame p95 (ms)", "p95_frame_ms", 2),
+        ("Input p95 (us)", "input_p95_us", 0),
+        ("Speedometer 3.1 (local)", "speedometer_score", 1),
+        ("MotionMark (local)", "motionmark_score", 1),
+    ]
+    for label, key, dec in scalar_rows:
+        vals = [cell(b, lambda s, k=key, d=dec: f"{s[k]['median']:.{d}f}") for b in cols]
+        lines.append(f"{label:<28} | " + " | ".join(f"{v:<18}" for v in vals))
+
+    for stage in ("idle", "tabs_1", "tabs_10", "tabs_25"):
+        vals = [
+            cell(b, lambda s, st=stage: f"{s['memory_rss_bytes'][st]['median'] / (1024*1024):.1f} MiB")
+            for b in cols
+        ]
+        lines.append(f"{f'RSS ({stage})':<28} | " + " | ".join(f"{v:<18}" for v in vals))
+    return "\n".join(lines)
+
+
+def self_test_harness() -> int:
+    """Validates local fixture server, process-tree RSS measurement, and stats without launching browsers."""
+    fixture = FixtureServer(network_rtt_ms=0.0)
+    try:
+        for path in ("/warmup.html", "/bench.html", "/anim.html", "/latency.html", "/speedometer3.html", "/motionmark.html", "/tab.html?i=0"):
+            with urllib.request.urlopen(f"{fixture.base_url}{path}", timeout=5) as resp:
+                assert resp.status == 200, f"{path} returned {resp.status}"
+                _ = resp.read()
+        rss = measure_process_tree_rss_bytes([os.getpid()])
+        assert rss > 0, f"expected positive RSS for current pid, got {rss}"
+        assert abs(advantage_pct(90.0, 100.0, True) - 10.0) < 1e-6
+        assert abs(advantage_pct(110.0, 100.0, False) - 10.0) < 1e-6
+        zero_failures = check_5pct_lead(
+            {"max_cpu_readback_count": 0, "startup_ms": {"median": 0.0}},
+            {},
+        )
+        assert any("missing/zero metric" in f for f in zero_failures), zero_failures
+        assert any("avg_fps" in f for f in zero_failures), zero_failures
+        assert any("dropped_frames" in f for f in zero_failures), zero_failures
+
+        rb_ok = {
+            "max_cpu_readback_count": 0,
+            "startup_ms": {"median": 80.0},
+            "cold_load_ms": {"median": 40.0},
+            "warm_load_ms": {"median": 10.0},
+            "fcp_ms": {"median": 50.0},
+            "lcp_ms": {"median": 40.0},
+            "avg_fps": {"median": 120.0},
+            "p95_frame_ms": {"median": 8.5},
+            "dropped_frames": {"median": 0.0},
+            "input_p95_us": {"median": 1500.0},
+            "speedometer_score": {"median": 12000.0},
+            "motionmark_score": {"median": 20000.0},
+            "memory_rss_bytes": {
+                "idle": {"median": 150e6},
+                "tabs_1": {"median": 180e6},
+                "tabs_10": {"median": 250e6},
+                "tabs_25": {"median": 320e6},
+            },
+        }
+        comp_ok = {
+            "startup_ms": {"median": 100.0},
+            "cold_load_ms": {"median": 60.0},
+            "warm_load_ms": {"median": 20.0},
+            "fcp_ms": {"median": 70.0},
+            "lcp_ms": {"median": 60.0},
+            "avg_fps": {"median": 110.0},
+            "p95_frame_ms": {"median": 16.0},
+            "dropped_frames": {"median": 0.0},
+            "input_p95_us": {"median": 3000.0},
+            "speedometer_score": {"median": 10000.0},
+            "motionmark_score": {"median": 15000.0},
+            "memory_rss_bytes": {
+                "idle": {"median": 200e6},
+                "tabs_1": {"median": 250e6},
+                "tabs_10": {"median": 500e6},
+                "tabs_25": {"median": 900e6},
+            },
+        }
+        assert check_5pct_lead(rb_ok, {"mock": comp_ok}) == []
+
+        rb_slow_fps = dict(rb_ok, avg_fps={"median": 112.0})
+        fps_fails = check_5pct_lead(rb_slow_fps, {"mock": comp_ok})
+        assert any("avg_fps vs mock" in f for f in fps_fails), fps_fails
+
+        rb_dropped_bad = dict(rb_ok, dropped_frames={"median": 1.0})
+        drop_fails_zero = check_5pct_lead(rb_dropped_bad, {"mock": comp_ok})
+        assert any("dropped_frames vs mock" in f for f in drop_fails_zero), drop_fails_zero
+
+        comp_dropped_pos = dict(comp_ok, dropped_frames={"median": 10.0})
+        rb_dropped_tie = dict(rb_ok, dropped_frames={"median": 10.0})
+        drop_fails_pct = check_5pct_lead(rb_dropped_tie, {"mock": comp_dropped_pos})
+        assert any("dropped_frames vs mock" in f for f in drop_fails_pct), drop_fails_pct
+        assert check_5pct_lead(rb_ok, {"mock": comp_dropped_pos}) == []
+
+        print(f"bench_4browser self-test PASS: fixture={fixture.base_url} self_rss={rss/(1024*1024):.1f} MiB")
+        return 0
+    finally:
+        fixture.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Automated 4-browser benchmark harness (rust-browser vs Safari, Firefox, Chrome; all muted)."
+    )
+    parser.add_argument("--runs", type=int, default=3, help="Measured iterations after 1 warmup run (default: 3).")
+    parser.add_argument("--browser-shell", type=Path, default=DEFAULT_BROWSER_SHELL, help="Path to release browser-shell.")
+    parser.add_argument("--firefox-bin", type=Path, default=DEFAULT_FIREFOX_BIN, help="Path to Firefox binary.")
+    parser.add_argument("--chrome-bin", type=Path, default=DEFAULT_CHROME_BIN, help="Path to Google Chrome binary.")
+    parser.add_argument("--allow-missing-safari", action="store_true", help="Skip Safari if safaridriver/Automation permission is unavailable.")
+    parser.add_argument("--allow-missing-browsers", action="store_true", help="Skip any competitor browser missing or blocked.")
+    parser.add_argument("--no-assert", action="store_true", help="Report comparison metrics without failing on >=5%% lead assertions.")
+    parser.add_argument("--self-test", action="store_true", help="Validate fixture server, RSS tree walker, and stats math without launching browsers.")
+    parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return self_test_harness()
+
+    if not args.browser_shell.is_file():
+        print(
+            f"Error: release browser-shell binary not found at '{args.browser_shell}'. "
+            "Build release binaries first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    safari_ok, safari_diag = check_safari_preflight()
+    if not safari_ok:
+        if args.allow_missing_safari or args.allow_missing_browsers:
+            print(f"[preflight] Skipping Safari: {safari_diag}", file=sys.stderr)
+        else:
+            print(f"Error: {safari_diag}", file=sys.stderr)
+            return 1
+
+    run_ff = args.firefox_bin.is_file()
+    if not run_ff and not args.allow_missing_browsers:
+        print(f"Error: Firefox not found at '{args.firefox_bin}'", file=sys.stderr)
+        return 1
+
+    run_chrome = args.chrome_bin.is_file()
+    if not run_chrome and not args.allow_missing_browsers:
+        print(f"Error: Chrome not found at '{args.chrome_bin}'", file=sys.stderr)
+        return 1
+
+    fixture = FixtureServer(network_rtt_ms=12.0)
+    raw_runs: Dict[str, List[Dict[str, Any]]] = {
+        "rust_browser": [],
+        "safari": [],
+        "firefox": [],
+        "chrome": [],
+    }
+    try:
+        for idx in range(args.runs + 1):
+            tag = "warmup" if idx == 0 else f"run {idx}/{args.runs}"
+            print(f"[{tag}] rust-browser...", flush=True)
+            rb = benchmark_rust_browser(args.browser_shell, fixture.base_url)
+            if idx > 0:
+                raw_runs["rust_browser"].append(rb)
+            if safari_ok:
+                print(f"[{tag}] Safari...", flush=True)
+                sf = benchmark_safari(fixture.base_url)
+                if idx > 0:
+                    raw_runs["safari"].append(sf)
+            if run_ff:
+                print(f"[{tag}] Firefox...", flush=True)
+                ff = benchmark_firefox(args.firefox_bin, fixture.base_url)
+                if idx > 0:
+                    raw_runs["firefox"].append(ff)
+            if run_chrome:
+                print(f"[{tag}] Chrome (windowed)...", flush=True)
+                ch = benchmark_chrome(args.chrome_bin, fixture.base_url)
+                if idx > 0:
+                    raw_runs["chrome"].append(ch)
+    finally:
+        fixture.close()
+
+    summaries = {k: aggregate_runs(v) for k, v in raw_runs.items() if v}
+    print()
+    print(format_report_table(summaries))
+    print()
+
+    competitors = {k: v for k, v in summaries.items() if k != "rust_browser"}
+    failures = check_5pct_lead(summaries["rust_browser"], competitors)
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "runs_measured": args.runs,
+            "summaries": summaries,
+            "raw_runs": raw_runs,
+            "failures": failures,
+        }
+        args.json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"Wrote 4-browser JSON benchmark report to {args.json_out}")
+
+    if failures and not args.no_assert:
+        print("Performance/invariant check failures:", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -42,8 +42,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use browser_core::{
-    ContainerId, PrivacyDecisionKind, PrivacyFilterEvent, PrivacyStatsSnapshot, ResourceKind,
-    TabId,
+    ContainerId, PrivacyDecisionKind, PrivacyEventSink, PrivacyFilterEvent, PrivacyStatsSnapshot,
+    ResourceKind, TabId,
 };
 use browser_ipc::{PrivacyControlServer, PrivacyRequest, PrivacyResponse};
 use thiserror::Error;
@@ -156,7 +156,7 @@ impl PrivacyDecision {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct BrokerTelemetry {
     total_requests: AtomicU64,
     blocked_requests: AtomicU64,
@@ -168,18 +168,61 @@ struct BrokerTelemetry {
     total_eval_us: AtomicU64,
     startup_us: AtomicU64,
     recent_events: Mutex<VecDeque<PrivacyFilterEvent>>,
+    event_sink: Mutex<Option<Arc<dyn PrivacyEventSink>>>,
+}
+
+impl std::fmt::Debug for BrokerTelemetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokerTelemetry")
+            .field("total_requests", &self.total_requests)
+            .field("blocked_requests", &self.blocked_requests)
+            .field("cname_uncloaked_blocks", &self.cname_uncloaked_blocks)
+            .field("cosmetic_rules_applied", &self.cosmetic_rules_applied)
+            .field("html_elements_stripped", &self.html_elements_stripped)
+            .field("localcdn_substitutions", &self.localcdn_substitutions)
+            .field("params_stripped", &self.params_stripped)
+            .field("total_eval_us", &self.total_eval_us)
+            .field("startup_us", &self.startup_us)
+            .field(
+                "has_event_sink",
+                &self
+                    .event_sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some(),
+            )
+            .finish()
+    }
 }
 
 impl BrokerTelemetry {
-    fn record_event(&self, event: PrivacyFilterEvent) {
+    fn set_event_sink(&self, sink: Option<Arc<dyn PrivacyEventSink>>) {
         let mut guard = self
-            .recent_events
+            .event_sink
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_RECENT_EVENTS {
-            guard.pop_front();
+        *guard = sink;
+    }
+
+    fn record_event(&self, event: PrivacyFilterEvent) {
+        let sink = self
+            .event_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        {
+            let mut guard = self
+                .recent_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= MAX_RECENT_EVENTS {
+                guard.pop_front();
+            }
+            guard.push_back(event.clone());
         }
-        guard.push_back(event);
+        if let Some(sink) = sink {
+            sink.on_privacy_event(event);
+        }
     }
 
     fn snapshot(&self) -> PrivacyStatsSnapshot {
@@ -458,12 +501,12 @@ impl PrivacyBroker {
     /// Evaluates a single network request strictly in-memory (`<0.5 ms` p95 target) across
     /// Layer 0 (cached DNS/CNAME + HaGeZi FST) and Layer 1 (`adblock-rust` + LocalCDN +
     /// ClearURLs + HTTPS-Only).
-    pub fn evaluate_request(&mut self, req: &EvaluateRequest) -> PrivacyDecision {
+    pub fn evaluate_request(&self, req: &EvaluateRequest) -> PrivacyDecision {
         self.evaluate_request_with_options(req, true)
     }
 
     pub(crate) fn evaluate_request_with_options(
-        &mut self,
+        &self,
         req: &EvaluateRequest,
         apply_https_only_upgrade: bool,
     ) -> PrivacyDecision {
@@ -793,7 +836,7 @@ impl PrivacyBroker {
 
     /// Handles a single [`PrivacyRequest`] received over `PrivacyControlServer`, sending the
     /// response on `req.reply_tx`. Returns `false` when `PrivacyRequest::Shutdown` is received.
-    pub fn handle_ipc_request(&mut self, req: PrivacyRequest) -> bool {
+    pub fn handle_ipc_request(&self, req: PrivacyRequest) -> bool {
         match req {
             PrivacyRequest::EvaluateOnly {
                 tab_id,
@@ -847,6 +890,16 @@ impl PrivacyBroker {
             }
             PrivacyRequest::Shutdown => false,
         }
+    }
+
+    /// Registers a live push sink receiving [`PrivacyFilterEvent`] updates without polling.
+    pub fn set_event_sink(&self, sink: Arc<dyn PrivacyEventSink>) {
+        self.telemetry.set_event_sink(Some(sink));
+    }
+
+    /// Clears any previously registered [`PrivacyEventSink`].
+    pub fn clear_event_sink(&self) {
+        self.telemetry.set_event_sink(None);
     }
 
     /// Returns a snapshot of aggregated privacy filter metrics.
@@ -938,8 +991,8 @@ pub fn serve_ipc_channel(
         .context("failed to accept PrivacyControlServer client")?;
     while let Ok(req) = rx.recv() {
         let keep_running = {
-            let mut guard = broker
-                .write()
+            let guard = broker
+                .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.handle_ipc_request(req)
         };
@@ -995,5 +1048,41 @@ mod tests {
         let sanitized = broker.sanitize_url(&url);
         assert_eq!(sanitized.url.as_str(), "https://shop.example/item?id=42");
         assert_eq!(sanitized.stripped_params, vec!["utm_source", "fbclid"]);
+    }
+
+    #[test]
+    fn evaluate_request_is_shared_ref_and_pushes_to_event_sink() {
+        struct RecordingSink {
+            events: Mutex<Vec<PrivacyFilterEvent>>,
+        }
+        impl PrivacyEventSink for RecordingSink {
+            fn on_privacy_event(&self, event: PrivacyFilterEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        let broker = PrivacyBroker::with_default_bundled_lists();
+        let sink = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+        });
+        broker.set_event_sink(sink.clone());
+
+        let decision = broker.evaluate_request(&EvaluateRequest {
+            tab_id: TabId::new(),
+            container_id: ContainerId::default_container(),
+            url: "https://doubleclick.net/pixel.gif".to_owned(),
+            source_url: Some("https://example.org/".to_owned()),
+            top_level_url: Some("https://example.org/".to_owned()),
+            resource_kind: ResourceKind::Image,
+            is_main_frame: false,
+        });
+        assert!(matches!(decision, PrivacyDecision::Blocked { .. }));
+
+        let recorded = sink.events.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].decision, PrivacyDecisionKind::BlockedDns);
+        drop(recorded);
+
+        broker.clear_event_sink();
     }
 }

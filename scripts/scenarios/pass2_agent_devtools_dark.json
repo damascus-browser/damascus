@@ -1,0 +1,20 @@
+{
+  "steps": [
+    { "action": "mute_tab", "muted": true },
+    { "action": "set_theme", "mode": "Dark" },
+    { "action": "wait_ms", "ms": 300 },
+    {
+      "action": "open_container_tab",
+      "container": "ephemeral-agent-demo",
+      "url": "data:text/html,<title>Agent + DevTools Dark</title><style>body{font-family:system-ui,sans-serif;background:%230f172a;color:%23f8fafc;margin:0;padding:32px}h1{color:%2338bdf8}.card{background:%231e293b;border:1px solid %23334155;border-radius:12px;padding:20px;margin-top:16px}button,input{padding:10px 14px;border-radius:8px;border:1px solid %23475569;background:%230f172a;color:%23f8fafc;margin-right:8px}button{background:%232563eb;border-color:%233b82f6;font-weight:600}</style><h1>Rust Browser Agent Workspace</h1><p>Ephemeral agent container with Set-of-Mark and Split-Plane DevTools.</p><div class='card'><input id='search' type='text' value='privacy-broker' aria-label='Filter query'/><button id='run-btn' type='button'>Inspect Network</button><a id='docs-link' href='https://servo.org/'>Servo Engine</a></div>"
+    },
+    { "action": "wait_for_frames", "min_frames": 1, "timeout_ms": 8000 },
+    { "action": "wait_ms", "ms": 400 },
+    { "action": "key_press", "key": "F9" },
+    { "action": "wait_ms", "ms": 450 },
+    { "action": "key_press", "key": "F12" },
+    { "action": "wait_ms", "ms": 500 },
+    { "action": "capture_window", "path": "target/scenario_captures/pass2_agent_devtools_dark.png" },
+    { "action": "quit" }
+  ]
+}

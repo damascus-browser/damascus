@@ -431,6 +431,35 @@ where
     None
 }
 
+fn drain_pending_frames_and_events(host: &SpawnedServoHost) {
+    while host.shell.rx.try_recv().is_ok() {}
+    #[cfg(target_os = "macos")]
+    if let Some(ref rx) = host.surface_frames {
+        while rx.try_recv().is_ok() {}
+    }
+}
+
+fn wait_for_rendered_frame(host: &SpawnedServoHost, target_tab: TabId, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    #[cfg(target_os = "macos")]
+    if let Some(ref rx) = host.surface_frames {
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(frame) if frame.meta.tab_id == target_tab => return true,
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+        return false;
+    }
+
+    wait_for_event(&host.shell, timeout, |m| {
+        matches!(m, EngineToShell::FrameReady { frame } if frame.tab_id == target_tab)
+    })
+    .is_some()
+}
+
 fn shutdown_and_assert_clean(mut host: SpawnedServoHost) {
     host.shell
         .tx
@@ -1853,6 +1882,7 @@ fn test_9_window_open_request_create_new_and_privacy_decision_cache() {
     );
 
     // UpdateCosmeticRules bumps policy_gen and invalidates cache.
+    drain_pending_frames_and_events(&host);
     host.shell
         .tx
         .send(ShellToEngine::UpdateCosmeticRules {
@@ -1881,31 +1911,46 @@ fn test_9_window_open_request_create_new_and_privacy_decision_cache() {
         "UpdateCosmeticRules must invalidate local privacy cache"
     );
 
+    // Await a rendered frame after reload so layout & WebRender hit-testing for `#btn` are ready
+    // even under parallel `cargo test` CPU contention.
+    assert!(
+        wait_for_rendered_frame(&host, tab1, Duration::from_secs(10)),
+        "expected rendered frame after /opener reload before clicking #btn"
+    );
+
     // Click #btn to trigger window.open('/popup', '_blank') -> request_create_new -> OpenNewTabRequested.
-    for down in [true, false] {
-        let ev = if down {
-            InputEvent::PointerDown {
+    host.shell
+        .tx
+        .send(ShellToEngine::Input {
+            tab_id: tab1,
+            event: InputEvent::PointerMove { x: 60.0, y: 40.0 },
+        })
+        .expect("move onto #btn");
+    host.shell
+        .tx
+        .send(ShellToEngine::Input {
+            tab_id: tab1,
+            event: InputEvent::PointerDown {
                 x: 60.0,
                 y: 40.0,
                 button: MouseButton::Left,
                 modifiers: Modifiers::default(),
-            }
-        } else {
-            InputEvent::PointerUp {
+            },
+        })
+        .expect("pointer down #btn");
+    thread::sleep(Duration::from_millis(15));
+    host.shell
+        .tx
+        .send(ShellToEngine::Input {
+            tab_id: tab1,
+            event: InputEvent::PointerUp {
                 x: 60.0,
                 y: 40.0,
                 button: MouseButton::Left,
                 modifiers: Modifiers::default(),
-            }
-        };
-        host.shell
-            .tx
-            .send(ShellToEngine::Input {
-                tab_id: tab1,
-                event: ev,
-            })
-            .expect("click #btn");
-    }
+            },
+        })
+        .expect("pointer up #btn");
 
     assert!(
         wait_for_event(&host.shell, Duration::from_secs(10), |m| {

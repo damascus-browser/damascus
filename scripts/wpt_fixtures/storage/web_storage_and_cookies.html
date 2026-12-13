@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>WPT Storage: localStorage, sessionStorage, Cookies & IndexedDB</title>
+  <script src="/resources/testharness.js"></script>
+</head>
+<body>
+  <script>
+    test(() => {
+      localStorage.clear();
+      sessionStorage.clear();
+      localStorage.setItem("wpt_k", "v1");
+      sessionStorage.setItem("wpt_sk", "sv1");
+      assert_equals(localStorage.getItem("wpt_k"), "v1");
+      assert_equals(sessionStorage.getItem("wpt_sk"), "sv1");
+      localStorage.removeItem("wpt_k");
+      assert_equals(localStorage.getItem("wpt_k"), null);
+    }, "localStorage and sessionStorage CRUD operations");
+
+    test(() => {
+      document.cookie = "wpt_cookie=hello; path=/";
+      assert_true(document.cookie.includes("wpt_cookie=hello"));
+    }, "document.cookie read/write on HTTP origin");
+
+    promise_test(async () => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open("wpt_test_db", 1);
+        req.onupgradeneeded = () => {
+          req.result.createObjectStore("kv");
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction("kv", "readwrite");
+        tx.objectStore("kv").put("ok", "item1");
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      const val = await new Promise((resolve, reject) => {
+        const tx = db.transaction("kv", "readonly");
+        const getReq = tx.objectStore("kv").get("item1");
+        getReq.onsuccess = () => resolve(getReq.result);
+        getReq.onerror = () => reject(getReq.error);
+      });
+      assert_equals(val, "ok");
+      db.close();
+    }, "IndexedDB open, put, and get roundtrip");
+  </script>
+</body>
+</html>

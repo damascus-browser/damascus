@@ -2,7 +2,7 @@
 
 use crate::engine_process::EngineSelection;
 use anyhow::{Context, Result, bail};
-use browser_core::{TabGroupColor, ThemeMode};
+use browser_core::{BoundingBox, TabGroupColor, ThemeMode};
 use privacy_broker::PrivacyTier;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -104,6 +104,17 @@ pub struct NavTimingEntry {
     pub nav_start_to_complete_ms: u64,
 }
 
+/// Percentile summary (in microseconds) for interactive input-to-paint latency.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputLatencySummary {
+    #[serde(default)]
+    pub p50_us: u64,
+    #[serde(default)]
+    pub p95_us: u64,
+    #[serde(default)]
+    pub p99_us: u64,
+}
+
 /// Machine-readable performance telemetry emitted to `--bench-json <path>`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BenchTelemetryReport {
@@ -117,6 +128,18 @@ pub struct BenchTelemetryReport {
     pub zero_copy_frames: u64,
     pub dropped_busy_frames: u64,
     pub cpu_readback_count: u64,
+    #[serde(default)]
+    pub fcp_ms: Option<f64>,
+    #[serde(default)]
+    pub lcp_ms: Option<f64>,
+    #[serde(default)]
+    pub memory_rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub input_latencies_us: InputLatencySummary,
+    #[serde(default)]
+    pub speedometer_score: Option<f64>,
+    #[serde(default)]
+    pub motionmark_score: Option<f64>,
 }
 
 impl BenchTelemetryReport {
@@ -146,6 +169,27 @@ pub fn compute_p95_frame_ms(intervals_us: &[u64]) -> f64 {
     let idx = ((sorted.len() as f64) * 0.95).ceil() as usize;
     let clamped = idx.saturating_sub(1).min(sorted.len() - 1);
     (sorted[clamped] as f64) / 1000.0
+}
+
+/// Computes `p50`/`p95`/`p99` input-to-paint latency summary in microseconds.
+#[must_use]
+#[allow(dead_code)] // M4 helper ready for M5 main.rs telemetry wiring
+pub fn compute_input_latency_summary(samples_us: &[u64]) -> InputLatencySummary {
+    if samples_us.is_empty() {
+        return InputLatencySummary::default();
+    }
+    let mut sorted = samples_us.to_vec();
+    sorted.sort_unstable();
+    let pick = |pct: f64| -> u64 {
+        let idx = ((sorted.len() as f64) * pct).ceil() as usize;
+        let clamped = idx.saturating_sub(1).min(sorted.len() - 1);
+        sorted[clamped]
+    };
+    InputLatencySummary {
+        p50_us: pick(0.50),
+        p95_us: pick(0.95),
+        p99_us: pick(0.99),
+    }
 }
 
 /// Deterministic UI automation scenario loaded via `--capture-scenario <file.json>`.
@@ -294,6 +338,10 @@ pub enum ScenarioStep {
         muted: bool,
     },
     SaveSession,
+    ShowAutofillDemo {
+        origin: String,
+        field_rect: BoundingBox,
+    },
     CaptureWindow {
         path: PathBuf,
     },
@@ -595,5 +643,35 @@ mod tests {
 
         let p95 = compute_p95_frame_ms(&[8000, 8200, 8500, 16000, 8100]);
         assert!((p95 - 16.0).abs() < 0.01);
+
+        let lat = compute_input_latency_summary(&[1200, 800, 950, 2400, 1100]);
+        assert_eq!(lat.p50_us, 1100);
+        assert_eq!(lat.p95_us, 2400);
+        assert_eq!(lat.p99_us, 2400);
+
+        // Pass 1 `--bench-json` format without Pass 2 fields must deserialize cleanly.
+        let legacy_json = r#"{
+            "engine": "Servo",
+            "startup_to_first_frame_ms": 120,
+            "nav_start_to_complete_ms": 32,
+            "navigations": [],
+            "avg_fps": 120.0,
+            "p95_frame_ms": 8.5,
+            "total_frames": 240,
+            "zero_copy_frames": 240,
+            "dropped_busy_frames": 0,
+            "cpu_readback_count": 0
+        }"#;
+        let legacy_report: BenchTelemetryReport =
+            serde_json::from_str(legacy_json).expect("deserialize legacy BenchTelemetryReport");
+        assert_eq!(legacy_report.fcp_ms, None);
+        assert_eq!(legacy_report.lcp_ms, None);
+        assert_eq!(legacy_report.memory_rss_bytes, None);
+        assert_eq!(
+            legacy_report.input_latencies_us,
+            InputLatencySummary::default()
+        );
+        assert_eq!(legacy_report.speedometer_score, None);
+        assert_eq!(legacy_report.motionmark_score, None);
     }
 }

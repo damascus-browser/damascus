@@ -7,6 +7,7 @@ members = [
     "crates/engine-host",
     "crates/privacy-broker",
     "crates/credential-keepassxc",
+    "crates/agent-control",
 ]
 # Isolated engine package with its own Cargo.lock so `servo 0.9.0` (freetype-sys 0.23,
 # unicode-properties 0.1.5) never conflicts with `gpui 0.3.0` (freetype-sys 0.20,
@@ -19,12 +20,20 @@ version = "0.1.0"
 license = "AGPL-3.0-only"
 rust-version = "1.100"
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+debug = false
+
 [workspace.dependencies]
 # Internal workspace crates
 browser-core = { path = "crates/browser-core" }
 browser-ipc = { path = "crates/browser-ipc" }
 privacy-broker = { path = "crates/privacy-broker" }
 credential-keepassxc = { path = "crates/credential-keepassxc" }
+agent-control = { path = "crates/agent-control" }
 
 # UI Shell (Official GPUI 0.3.0 — no fork; `runtime_shaders` compiles Metal shaders at runtime without needing Xcode's optional MetalToolchain component)
 gpui = "0.3.0"
@@ -60,3 +69,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 webpki-roots = "1.0"
+
+# Agent Control (WebSocket/BiDi & HMAC/SHA2/Base64 auth)
+tokio-tungstenite = "0.30"
+tungstenite = "0.30"
+hmac = "0.13"
+sha2 = "0.11"
+base64 = "0.23"

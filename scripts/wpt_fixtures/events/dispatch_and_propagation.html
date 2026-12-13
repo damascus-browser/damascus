@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>WPT Events: Capture, Bubble, stopPropagation & preventDefault</title>
+  <script src="/resources/testharness.js"></script>
+</head>
+<body>
+  <div id="outer"><button id="inner">Go</button></div>
+  <script>
+    test(() => {
+      const outer = document.getElementById("outer");
+      const inner = document.getElementById("inner");
+      const order = [];
+      outer.addEventListener("click", () => order.push("outer-capture"), { capture: true });
+      inner.addEventListener("click", () => order.push("inner-target"));
+      outer.addEventListener("click", () => order.push("outer-bubble"));
+      inner.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      assert_array_equals(order, ["outer-capture", "inner-target", "outer-bubble"]);
+    }, "DOM Event capture -> target -> bubble ordering");
+
+    test(() => {
+      const box = document.createElement("div");
+      const child = document.createElement("span");
+      box.appendChild(child);
+      let parentCalled = false;
+      box.addEventListener("custom", () => { parentCalled = true; });
+      child.addEventListener("custom", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+      });
+      const ev = new CustomEvent("custom", { bubbles: true, cancelable: true });
+      const notCancelled = child.dispatchEvent(ev);
+      assert_false(notCancelled);
+      assert_false(parentCalled);
+    }, "stopPropagation and preventDefault semantics");
+
+    test(() => {
+      const et = new EventTarget();
+      let detail = null;
+      et.addEventListener("x", (e) => { detail = e.detail; }, { once: true });
+      et.dispatchEvent(new CustomEvent("x", { detail: 42 }));
+      et.dispatchEvent(new CustomEvent("x", { detail: 99 }));
+      assert_equals(detail, 42);
+    }, "EventTarget { once: true } fires only once");
+  </script>
+</body>
+</html>

@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 FIRST_PARTY_CRATES: Set[str] = {
+    "agent-control",
     "browser-core",
     "browser-ipc",
     "browser-shell",

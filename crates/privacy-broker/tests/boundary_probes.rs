@@ -615,7 +615,7 @@ fn clearurls_nested_redirects_missing_params_and_localhost_https_exemption() {
     }
 
     // 5. Redirector unwrapping to localhost HTTP keeps HTTP (does NOT upgrade to HTTPS)
-    let mut broker = PrivacyBroker::new(PrivacyPolicy::default());
+    let broker = PrivacyBroker::new(PrivacyPolicy::default());
     let redir_to_local = broker.evaluate_request(&EvaluateRequest {
         tab_id: TabId::new(),
         container_id: ContainerId::default_container(),

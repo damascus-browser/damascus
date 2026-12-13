@@ -11,11 +11,19 @@ edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.100"
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+debug = false
+
 [features]
 default = ["media-gstreamer"]
 media-gstreamer = ["servo/media-gstreamer"]
 
 [dependencies]
+accesskit_consumer = "0.35"
 anyhow = "1"
 browser-core = { path = "../../crates/browser-core" }
 browser-ipc = { path = "../../crates/browser-ipc" }

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>WPT Media: Muted Playback & rAF Monotonicity</title>
+  <script src="/resources/testharness.js"></script>
+</head>
+<body>
+  <audio id="aud"></audio>
+  <video id="vid" playsinline></video>
+  <script>
+    test(() => {
+      const aud = document.getElementById("aud");
+      const vid = document.getElementById("vid");
+      assert_true(
+        Boolean(aud.muted || aud.volume === 0 || window.__rustBrowserTabMuted || window.__rustBrowserMuted),
+        "audio element is muted by browser hook"
+      );
+      assert_true(
+        Boolean(vid.muted || vid.volume === 0 || window.__rustBrowserTabMuted || window.__rustBrowserMuted),
+        "video element is muted by browser hook"
+      );
+      assert_equals(typeof aud.play, "function");
+      assert_equals(typeof vid.pause, "function");
+    }, "HTMLMediaElement muted invariant under automated mute hook");
+
+    promise_test(async () => {
+      const t1 = await new Promise((r) => requestAnimationFrame(r));
+      const t2 = await new Promise((r) => requestAnimationFrame(r));
+      assert_greater_than(t2, t1 - 0.001, "rAF timestamps are monotonic");
+    }, "requestAnimationFrame delivers monotonic frame timestamps");
+  </script>
+</body>
+</html>

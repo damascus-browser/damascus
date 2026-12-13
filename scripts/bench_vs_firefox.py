@@ -733,6 +733,10 @@ def benchmark_browser_shell_iteration(
             "zero_copy_frames": float(report.get("zero_copy_frames", 0)),
             "total_frames": float(report.get("total_frames", 0)),
             "cpu_readback_count": int(report.get("cpu_readback_count", 0)),
+            "fcp_ms": report.get("fcp_ms"),
+            "lcp_ms": report.get("lcp_ms"),
+            "memory_rss_bytes": report.get("memory_rss_bytes"),
+            "input_latencies_us": report.get("input_latencies_us"),
             "live_navs": live_navs,
         }
     finally:
@@ -812,7 +816,7 @@ def format_table(
     dropped_p95 = rust_summary.get("dropped_busy_frames", {}).get("p95", 0.0)
     readbacks = rust_summary.get("max_cpu_readback_count", 0)
     lines.append(
-        f"{'Dropped Busy Frames (3-buf)':<34} | {f'{dropped_med:.0f} / {dropped_p95:.0f}':<26} | {'-':<26}"
+        f"{'Dropped Busy Frames (4-buf)':<34} | {f'{dropped_med:.0f} / {dropped_p95:.0f}':<26} | {'-':<26}"
     )
     lines.append(
         f"{'CPU Readbacks (must be 0)':<34} | {f'{readbacks}':<26} | {'-':<26}"

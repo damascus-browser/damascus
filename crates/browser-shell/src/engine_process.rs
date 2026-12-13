@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use browser_core::{
     ContainerId, ContextMenuActionKind, EngineKind, FindInPageQuery, InputEvent, MediaCommand,
-    ResolvedTheme, TabId, ViewportSize,
+    NetworkInterceptRule, ResolvedTheme, TabId, ViewportSize,
 };
 use browser_ipc::{
     EngineControlServer, EngineToShell, PrivacyControlServer, ShellControlChannel, ShellToEngine,
@@ -350,6 +350,7 @@ impl EngineProcess {
 
         let exe_path = resolve_engine_binary(selection);
         let mut cmd = Command::new(&exe_path);
+        cmd.stdout(std::process::Stdio::null());
         cmd.arg("--control-server")
             .arg(control_server.server_name());
 
@@ -362,7 +363,8 @@ impl EngineProcess {
             cmd.arg("--sandbox");
         }
 
-        if should_mute_audio(mute_audio) {
+        let muted = should_mute_audio(mute_audio);
+        if muted {
             cmd.env("GST_AUDIO_SINK", "fakesink");
             cmd.env("GST_PLUGIN_FEATURE_RANK", "osxaudiosink:NONE,fakesink:MAX");
             cmd.env("RUST_BROWSER_MUTE_AUDIO", "1");
@@ -435,8 +437,8 @@ impl EngineProcess {
                         return;
                     };
                     while let Ok(req) = rx.recv() {
-                        let mut guard = broker
-                            .write()
+                        let guard = broker
+                            .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if !guard.handle_ipc_request(req) {
                             break;
@@ -481,6 +483,12 @@ impl EngineProcess {
                 initial_url,
             })
             .context("failed to send ShellToEngine::Init")?;
+        if muted {
+            let _ = control_tx.send(ShellToEngine::SetMuted {
+                tab_id,
+                muted: true,
+            });
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = mpsc::channel();
@@ -594,6 +602,7 @@ pub struct EngineSupervisor {
     processes: HashMap<ContainerId, EngineProcess>,
     container_proxy_ports: HashMap<ContainerId, u16>,
     tab_containers: HashMap<TabId, ContainerId>,
+    network_intercepts: Vec<NetworkInterceptRule>,
     active_tab_id: TabId,
     viewport: ViewportSize,
     theme: ResolvedTheme,
@@ -658,6 +667,7 @@ impl EngineSupervisor {
             processes: HashMap::new(),
             container_proxy_ports: HashMap::new(),
             tab_containers: HashMap::new(),
+            network_intercepts: Vec::new(),
             active_tab_id: initial_tab,
             viewport,
             theme,
@@ -763,6 +773,12 @@ impl EngineSupervisor {
                 theme,
                 initial_url,
             });
+            if self.mute_audio {
+                proc.send(ShellToEngine::SetMuted {
+                    tab_id,
+                    muted: true,
+                });
+            }
         } else {
             let container_proxy_addr = match self
                 .privacy
@@ -794,6 +810,11 @@ impl EngineSupervisor {
                 },
                 self.mute_audio,
             )?;
+            if !self.network_intercepts.is_empty() {
+                proc.send(ShellToEngine::SetNetworkIntercepts {
+                    rules: self.network_intercepts.clone(),
+                });
+            }
             self.processes.insert(container_id.clone(), proc);
         }
         self.tab_containers.insert(tab_id, container_id);
@@ -960,6 +981,32 @@ impl EngineSupervisor {
                 suggested_filename,
             });
         }
+    }
+
+    /// Returns the OS PIDs of all currently live container renderer processes.
+    #[must_use]
+    pub fn active_pids(&self) -> Vec<u32> {
+        self.processes.values().map(|p| p.child.id()).collect()
+    }
+
+    /// Sends a Pass 2 [`ShellToEngine`] control/inspection message to the process owning `tab_id`.
+    pub fn send_to_tab(&self, tab_id: TabId, msg: ShellToEngine) {
+        if let Some(proc) = self.process_for_tab(tab_id) {
+            proc.send(msg);
+        }
+    }
+
+    /// Broadcasts a [`ShellToEngine`] message to every active container renderer process.
+    pub fn broadcast(&self, msg: ShellToEngine) {
+        for proc in self.processes.values() {
+            proc.send(msg.clone());
+        }
+    }
+
+    /// Installs synchronous network intercept rules across all active and future container processes.
+    pub fn set_network_intercepts(&mut self, rules: Vec<NetworkInterceptRule>) {
+        self.network_intercepts = rules.clone();
+        self.broadcast(ShellToEngine::SetNetworkIntercepts { rules });
     }
 
     /// Drains IPC events and zero-copy surface frames from all container processes into the

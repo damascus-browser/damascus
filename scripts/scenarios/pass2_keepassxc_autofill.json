@@ -1,0 +1,23 @@
+{
+  "steps": [
+    { "action": "mute_tab", "muted": true },
+    { "action": "set_theme", "mode": "Dark" },
+    { "action": "wait_ms", "ms": 300 },
+    {
+      "action": "navigate",
+      "url": "data:text/html,<title>KeePassXC Autofill Sign In</title><style>body{font-family:system-ui,sans-serif;background:%230b1120;color:%23e2e8f0;margin:0;padding:40px}.card{max-width:420px;background:%231e293b;border:1px solid %23334155;border-radius:14px;padding:24px}label{display:block;font-size:13px;color:%2394a3b8;margin-top:12px;margin-bottom:6px}input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid %23475569;background:%230f172a;color:%23f8fafc;font-size:14px}button{margin-top:18px;width:100%;padding:11px;border-radius:8px;border:none;background:%2338bdf8;color:%230f172a;font-weight:700}</style><div class='card'><h2>Sign in to GitHub</h2><form action='/session' method='post'><label for='login'>Username or email address</label><input id='login' name='login' type='text' autocomplete='username' value='octocat'/><label for='password'>Password</label><input id='password' name='password' type='password' autocomplete='current-password'/><button type='submit'>Sign in</button></form></div>"
+    },
+    { "action": "wait_for_frames", "min_frames": 1, "timeout_ms": 8000 },
+    { "action": "wait_ms", "ms": 400 },
+    { "action": "click", "x": 180, "y": 235 },
+    { "action": "wait_ms", "ms": 300 },
+    {
+      "action": "show_autofill_demo",
+      "origin": "https://github.com/login",
+      "field_rect": { "x": 64.0, "y": 222.0, "width": 372.0, "height": 38.0 }
+    },
+    { "action": "wait_ms", "ms": 300 },
+    { "action": "capture_window", "path": "target/scenario_captures/pass2_keepassxc_autofill.png" },
+    { "action": "quit" }
+  ]
+}

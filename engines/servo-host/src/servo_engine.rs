@@ -1,14 +1,19 @@
 //! Servo `v0.9+` runtime, multi-tab lifecycle, input translation, privacy interception,
 //! cosmetic rule swapping, HTML5 media control, and nonce-authenticated EME detection.
 
+use crate::devtools_bridge::{self, DevtoolsBridgeState, PickDispatch};
+use crate::dom_bridge::{self, DomBridgeState, InternalConsoleMarker};
+use crate::form_detector;
 use crate::rendering_context::SurfmanIosurfaceRenderingContext;
 use anyhow::{Context, Result, anyhow};
 use browser_core::{
-    ContainerId, ContextMenuActionKind, ContextMenuPayload, DrmDetectionInfo, DrmHandoffTarget,
-    DrmTrigger, EngineBackend, EngineError, EngineKind, FindInPageQuery, FindInPageResult,
-    InputEvent, MediaCommand, MediaPlaybackState, MouseButton, NavigationState,
-    PrivacyDecisionKind, RenderedFrameMeta, ResolvedTheme, ResourceKind, RgbaColor, TabId,
-    TabMediaState, ViewportSize, normalize_address_input,
+    ContainerId, ContextMenuActionKind, ContextMenuPayload, CookieRecord, DomAxSnapshot,
+    DrmDetectionInfo, DrmHandoffTarget, DrmTrigger, EngineBackend, EngineError,
+    EngineKind, FindInPageQuery, FindInPageResult, InputEvent, InterceptAction, MediaCommand,
+    MediaPlaybackState, MouseButton, NavigationState, NetworkEntry, NetworkInterceptRule,
+    PrivacyDecisionKind, RenderedFrameMeta, ResolvedTheme, ResourceKind, RgbaColor,
+    SettledResult, StorageSnapshot, TabId, TabMediaState, ViewportSize, WaitSettledOptions,
+    normalize_address_input,
 };
 use browser_ipc::privacy_channel::{PrivacyBrokerClient, PrivacyResponse};
 use browser_ipc::{EngineControlChannel, EngineToShell, ShellToEngine};
@@ -22,14 +27,14 @@ use keyboard_types::{Code, Key, KeyState, Location, Modifiers as ServoModifiers}
 use serde::Deserialize;
 use servo::user_contents::UserStyleSheet;
 use servo::{
-    ConsoleLogLevel, DevicePoint, EmbedderControl, EventLoopWaker, ImeEvent,
-    InputEvent as ServoInputEvent, JSValue, KeyboardEvent as ServoKeyboardEvent, LoadStatus,
-    MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState,
-    MouseButton as ServoMouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
-    NavigationRequest, Opts, PixelFormat, Preferences, RenderingContext, Servo, ServoBuilder,
-    ServoDelegate, ServoError, SimpleDialog, Theme, UserContentManager, UserScript, WebResourceLoad,
-    WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint,
-    WheelDelta, WheelEvent, WheelMode,
+    AllowOrDenyRequest, ConsoleLogLevel, CookieSource, DevicePoint, EmbedderControl,
+    EventLoopWaker, ImeEvent, InputEvent as ServoInputEvent, JSValue,
+    KeyboardEvent as ServoKeyboardEvent, LoadStatus, MediaSessionActionType, MediaSessionEvent,
+    MediaSessionPlaybackState, MouseButton as ServoMouseButton, MouseButtonAction,
+    MouseButtonEvent, MouseMoveEvent, NavigationRequest, Opts, PixelFormat, Preferences,
+    RenderingContext, Servo, ServoBuilder, ServoDelegate, ServoError, SimpleDialog, StorageType,
+    Theme, UserContentManager, UserScript, WebResourceLoad, WebResourceResponse, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -39,7 +44,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 use url::Url;
 use uuid::Uuid;
@@ -51,7 +56,9 @@ const PRIVACY_WORKER_COUNT: usize = 4;
 const PRIVACY_CACHE_CAPACITY: usize = 4096;
 const HTTP_DISK_CACHE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
 const COSMETIC_STYLESHEET_URL: &str = "https://cosmetic.internal/rules.css";
-const EME_MARKER_PREFIX: &str = "__RUST_BROWSER_EME__:";
+const ANIM_SAFETY_FALLBACK_INTERVAL: Duration = Duration::from_millis(25);
+const WAIT_SETTLED_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const PENDING_BRIDGE_RPC_TTL: Duration = Duration::from_secs(30);
 
 /// CLI configuration for the out-of-process `servo-host` daemon.
 #[derive(Clone, Debug)]
@@ -65,6 +72,7 @@ pub struct ServoHostConfig {
     pub container_dir: Option<PathBuf>,
     pub ephemeral: bool,
     pub proxy_port: Option<u16>,
+    pub mute_audio: bool,
     pub sandbox_self_test: bool,
 }
 
@@ -129,9 +137,13 @@ struct TabWebViewState {
     muted: bool,
     suspended: bool,
     constellation_ready: bool,
+    awaiting_nav_start: bool,
     pending_navigation: Option<Url>,
     pending_popup_parent: Option<TabId>,
     eme_nonce: String,
+    autofill_nonce: String,
+    webauthn_nonce: String,
+    dom_bridge: DomBridgeState,
     top_level_url: Option<String>,
     last_url: String,
     last_nav: NavigationState,
@@ -238,6 +250,9 @@ impl PrivacyDecisionCache {
 
 struct PendingLoadMeta {
     load: WebResourceLoad,
+    tab_id: TabId,
+    method: String,
+    started_at: Instant,
     policy_gen: u64,
     url: String,
     host: String,
@@ -245,8 +260,46 @@ struct PendingLoadMeta {
     resource_kind: ResourceKind,
 }
 
+enum PendingBridgeRpcKind {
+    EvalJs {
+        request_id: u64,
+        tab_id: TabId,
+    },
+    CaptureSnapshot {
+        request_id: u64,
+        tab_id: TabId,
+        fallback_url: String,
+        fallback_title: String,
+        include_dom: bool,
+        include_ax: bool,
+        prev_snapshot_id: Option<u64>,
+    },
+    ActOnElementRef {
+        request_id: u64,
+        tab_id: TabId,
+    },
+}
+
+struct PendingBridgeRpc {
+    created_at: Instant,
+    kind: PendingBridgeRpcKind,
+}
+
+struct PendingWaitSettled {
+    request_id: u64,
+    tab_id: TabId,
+    options: WaitSettledOptions,
+    started_at: Instant,
+    deadline: Instant,
+    probe_in_flight: bool,
+    last_probe_at: Option<Instant>,
+    last_inflight: usize,
+}
+
 struct SharedEngineState {
     control_tx: ipc_channel::ipc::IpcSender<EngineToShell>,
+    waker: ServoWaker,
+    in_spin: Cell<bool>,
     rendering_context: Rc<SurfmanIosurfaceRenderingContext>,
     privacy_client: Option<PrivacyBrokerClient>,
     privacy_job_tx: Option<Sender<PrivacyEvalJob>>,
@@ -257,8 +310,18 @@ struct SharedEngineState {
     default_muted: bool,
     pending_loads: RefCell<HashMap<u64, PendingLoadMeta>>,
     next_load_id: AtomicU64,
+    next_network_id: AtomicU64,
+    next_bridge_token: AtomicU64,
     privacy_policy_gen: Cell<u64>,
     privacy_cache: RefCell<PrivacyDecisionCache>,
+    network_intercepts: RefCell<Vec<NetworkInterceptRule>>,
+    pending_bridge_rpcs: RefCell<HashMap<u64, PendingBridgeRpc>>,
+    pending_wait_settled: RefCell<Vec<PendingWaitSettled>>,
+    pending_deferred_js: RefCell<Vec<(TabId, String)>>,
+    pending_follow_up_picks: RefCell<Vec<(TabId, u64, f32, f32)>>,
+    pending_webauthn_tabs: RefCell<HashMap<Uuid, TabId>>,
+    devtools_bridge: RefCell<DevtoolsBridgeState>,
+    devtools_enabled: Arc<AtomicBool>,
     last_context_menu_request: RefCell<Option<(TabId, Instant)>>,
 }
 
@@ -288,6 +351,9 @@ impl SharedEngineState {
         };
 
         if let Some(target_url) = pending {
+            if let Some(tab) = self.tabs.borrow_mut().get_mut(&tab_id) {
+                tab.awaiting_nav_start = true;
+            }
             self.fetch_and_swap_cosmetic_for_url(tab_id, &target_url);
             webview.load(target_url);
             true
@@ -342,6 +408,54 @@ impl SharedEngineState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_network_observed(
+        &self,
+        tab_id: TabId,
+        method: String,
+        url: String,
+        resource_kind: ResourceKind,
+        status: Option<u16>,
+        mime_type: Option<String>,
+        size_bytes: Option<u64>,
+        duration_ms: Option<u64>,
+        privacy_decision: Option<PrivacyDecisionKind>,
+        blocked_rule: Option<String>,
+    ) {
+        let id = self.next_network_id.fetch_add(1, Ordering::Relaxed);
+        self.emit(EngineToShell::NetworkObserved {
+            entry: NetworkEntry {
+                id,
+                timestamp_ms: now_epoch_ms(),
+                tab_id,
+                method,
+                url,
+                resource_kind,
+                status,
+                mime_type,
+                size_bytes,
+                duration_ms,
+                privacy_decision,
+                blocked_rule,
+            },
+        });
+    }
+
+    fn match_network_intercept_for_tab(&self, tab_id: TabId, url: &str) -> Option<InterceptAction> {
+        let tabs = self.tabs.borrow();
+        if let Some(tab) = tabs.get(&tab_id) {
+            return tab.dom_bridge.match_network_intercept(url);
+        }
+        drop(tabs);
+        let rules = self.network_intercepts.borrow();
+        if rules.is_empty() {
+            return None;
+        }
+        let mut temp = DomBridgeState::new("");
+        temp.set_network_intercepts(rules.clone());
+        temp.match_network_intercept(url)
+    }
+
     fn handle_load_web_resource(&self, maybe_webview: Option<WebView>, load: WebResourceLoad) {
         let scheme = load.request.url.scheme();
         if scheme != "http" && scheme != "https" {
@@ -351,6 +465,7 @@ impl SharedEngineState {
         }
 
         let url_str = load.request.url.to_string();
+        let method = load.request.method.to_string();
         let host = load
             .request
             .url
@@ -380,7 +495,7 @@ impl SharedEngineState {
                 .unwrap_or("<default>");
             info!(
                 %host,
-                method = %load.request.method,
+                %method,
                 %referer,
                 %origin,
                 %ua,
@@ -388,12 +503,6 @@ impl SharedEngineState {
                 "YouTube/googlevideo pre-flight request"
             );
         }
-
-        let Some(job_tx) = &self.privacy_job_tx else {
-            // No privacy broker wired -> DoNotIntercept.
-            drop(load);
-            return;
-        };
 
         let mut tab_id = self.active_tab_id.get().unwrap_or_default();
         let mut container_id = ContainerId::default_container();
@@ -415,6 +524,83 @@ impl SharedEngineState {
             }
         }
 
+        if let Some(action) = self.match_network_intercept_for_tab(tab_id, &url_str) {
+            match action {
+                InterceptAction::Block => {
+                    self.emit_network_observed(
+                        tab_id,
+                        method,
+                        url_str,
+                        resource_kind,
+                        Some(StatusCode::FORBIDDEN.as_u16()),
+                        None,
+                        None,
+                        Some(0),
+                        Some(PrivacyDecisionKind::BlockedAdblock),
+                        Some("network.addIntercept:Block".to_owned()),
+                    );
+                    let req_url = load.request.url.clone().into_url();
+                    let resp =
+                        WebResourceResponse::new(req_url).status_code(StatusCode::FORBIDDEN);
+                    load.intercept(resp).cancel();
+                    return;
+                }
+                InterceptAction::Fail => {
+                    self.emit_network_observed(
+                        tab_id,
+                        method,
+                        url_str,
+                        resource_kind,
+                        None,
+                        None,
+                        None,
+                        Some(0),
+                        Some(PrivacyDecisionKind::BlockedAdblock),
+                        Some("network.addIntercept:Fail".to_owned()),
+                    );
+                    let req_url = load.request.url.clone().into_url();
+                    let resp =
+                        WebResourceResponse::new(req_url).status_code(StatusCode::BAD_GATEWAY);
+                    load.intercept(resp).cancel();
+                    return;
+                }
+                InterceptAction::Allow => {
+                    self.emit_network_observed(
+                        tab_id,
+                        method,
+                        url_str,
+                        resource_kind,
+                        None,
+                        None,
+                        None,
+                        Some(0),
+                        Some(PrivacyDecisionKind::Allowed),
+                        None,
+                    );
+                    drop(load);
+                    return;
+                }
+            }
+        }
+
+        let Some(job_tx) = &self.privacy_job_tx else {
+            // No privacy broker wired -> DoNotIntercept.
+            self.emit_network_observed(
+                tab_id,
+                method,
+                url_str,
+                resource_kind,
+                None,
+                None,
+                None,
+                Some(0),
+                Some(PrivacyDecisionKind::Allowed),
+                None,
+            );
+            drop(load);
+            return;
+        };
+
         let top_level_host = top_level_url
             .as_deref()
             .and_then(|u| Url::parse(u).ok())
@@ -432,10 +618,34 @@ impl SharedEngineState {
         {
             match cached {
                 CachedPrivacyVerdict::Allow => {
+                    self.emit_network_observed(
+                        tab_id,
+                        method,
+                        url_str,
+                        resource_kind,
+                        None,
+                        None,
+                        None,
+                        Some(0),
+                        Some(PrivacyDecisionKind::Allowed),
+                        None,
+                    );
                     drop(load);
                     return;
                 }
                 CachedPrivacyVerdict::Blocked => {
+                    self.emit_network_observed(
+                        tab_id,
+                        method,
+                        url_str,
+                        resource_kind,
+                        Some(StatusCode::FORBIDDEN.as_u16()),
+                        None,
+                        None,
+                        Some(0),
+                        Some(PrivacyDecisionKind::BlockedAdblock),
+                        Some("privacy-cache".to_owned()),
+                    );
                     let req_url = load.request.url.clone().into_url();
                     let resp =
                         WebResourceResponse::new(req_url).status_code(StatusCode::FORBIDDEN);
@@ -461,6 +671,9 @@ impl SharedEngineState {
             load_id,
             PendingLoadMeta {
                 load,
+                tab_id,
+                method,
+                started_at: Instant::now(),
                 policy_gen,
                 url: url_str,
                 host,
@@ -470,7 +683,20 @@ impl SharedEngineState {
         );
         if let Err(err) = job_tx.send(job) {
             warn!(?err, "privacy worker pool disconnected; allowing load");
-            self.pending_loads.borrow_mut().remove(&load_id);
+            if let Some(meta) = self.pending_loads.borrow_mut().remove(&load_id) {
+                self.emit_network_observed(
+                    meta.tab_id,
+                    meta.method,
+                    meta.url,
+                    meta.resource_kind,
+                    None,
+                    None,
+                    None,
+                    Some(meta.started_at.elapsed().as_millis() as u64),
+                    Some(PrivacyDecisionKind::Allowed),
+                    None,
+                );
+            }
         }
     }
 
@@ -579,22 +805,52 @@ impl SharedEngineState {
         let Some(meta) = self.pending_loads.borrow_mut().remove(&load_id) else {
             return;
         };
+        let elapsed_ms = meta.started_at.elapsed().as_millis() as u64;
         let Some(response) = response else {
             // Drop -> DoNotIntercept.
+            self.emit_network_observed(
+                meta.tab_id,
+                meta.method,
+                meta.url,
+                meta.resource_kind,
+                None,
+                None,
+                None,
+                Some(elapsed_ms),
+                Some(PrivacyDecisionKind::Allowed),
+                None,
+            );
             drop(meta.load);
             return;
         };
 
         self.store_privacy_cache(&meta, &response);
+        let tab_id = meta.tab_id;
+        let method = meta.method;
+        let url_str = meta.url;
+        let host = meta.host;
+        let resource_kind = meta.resource_kind;
         let load = meta.load;
 
-        if meta.host.ends_with("googlevideo.com") || meta.url.contains("/youtubei/v1/player") {
-            info!(host = %meta.host, ?response, "YouTube/googlevideo privacy verdict");
+        if host.ends_with("googlevideo.com") || url_str.contains("/youtubei/v1/player") {
+            info!(%host, ?response, "YouTube/googlevideo privacy verdict");
         }
 
         let req_url = load.request.url.clone().into_url();
         match response {
-            PrivacyResponse::Blocked { .. } => {
+            PrivacyResponse::Blocked { event } => {
+                self.emit_network_observed(
+                    tab_id,
+                    method,
+                    url_str,
+                    resource_kind,
+                    Some(StatusCode::FORBIDDEN.as_u16()),
+                    None,
+                    None,
+                    Some(elapsed_ms),
+                    Some(event.decision),
+                    event.rule,
+                );
                 let resp = WebResourceResponse::new(req_url).status_code(StatusCode::FORBIDDEN);
                 load.intercept(resp).cancel();
             }
@@ -602,8 +858,25 @@ impl SharedEngineState {
                 status,
                 headers,
                 body,
-                ..
+                event,
             } => {
+                let mime_type = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.clone());
+                let size_bytes = Some(body.len() as u64);
+                self.emit_network_observed(
+                    tab_id,
+                    method,
+                    url_str,
+                    resource_kind,
+                    Some(status),
+                    mime_type,
+                    size_bytes,
+                    Some(elapsed_ms),
+                    Some(event.decision),
+                    event.rule,
+                );
                 let code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
                 let mut header_map = HeaderMap::new();
                 for (name, value) in headers {
@@ -621,7 +894,22 @@ impl SharedEngineState {
                 intercepted.send_body_data(body);
                 intercepted.finish();
             }
-            PrivacyResponse::RedirectSanitized { sanitized_url, .. } => {
+            PrivacyResponse::RedirectSanitized {
+                sanitized_url,
+                event,
+            } => {
+                self.emit_network_observed(
+                    tab_id,
+                    method,
+                    url_str,
+                    resource_kind,
+                    Some(StatusCode::TEMPORARY_REDIRECT.as_u16()),
+                    None,
+                    None,
+                    Some(elapsed_ms),
+                    Some(event.decision),
+                    event.rule,
+                );
                 let mut header_map = HeaderMap::new();
                 if let Ok(loc) = HeaderValue::from_str(&sanitized_url) {
                     header_map.insert(http::header::LOCATION, loc);
@@ -633,9 +921,34 @@ impl SharedEngineState {
                     drop(load);
                 }
             }
-            PrivacyResponse::Allow { .. }
-            | PrivacyResponse::CosmeticRules { .. }
-            | PrivacyResponse::FilteredHtml { .. } => {
+            PrivacyResponse::Allow { event } => {
+                self.emit_network_observed(
+                    tab_id,
+                    method,
+                    url_str,
+                    resource_kind,
+                    None,
+                    None,
+                    None,
+                    Some(elapsed_ms),
+                    Some(event.decision),
+                    event.rule,
+                );
+                drop(load);
+            }
+            PrivacyResponse::CosmeticRules { .. } | PrivacyResponse::FilteredHtml { .. } => {
+                self.emit_network_observed(
+                    tab_id,
+                    method,
+                    url_str,
+                    resource_kind,
+                    None,
+                    None,
+                    None,
+                    Some(elapsed_ms),
+                    Some(PrivacyDecisionKind::Allowed),
+                    None,
+                );
                 drop(load);
             }
         }
@@ -735,6 +1048,593 @@ impl SharedEngineState {
             }
         }
     }
+
+    fn alloc_bridge_token(&self) -> u64 {
+        self.next_bridge_token.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn resolve_bridge_rpc_sync(
+        &self,
+        bridge_token: u64,
+        res: std::result::Result<JSValue, servo::JavaScriptEvaluationError>,
+    ) {
+        let is_async = matches!(&res, Ok(JSValue::String(s)) if s == "__ASYNC__");
+        if is_async {
+            return;
+        }
+        let Some(entry) = self.pending_bridge_rpcs.borrow_mut().remove(&bridge_token) else {
+            return;
+        };
+        match entry.kind {
+            PendingBridgeRpcKind::EvalJs { request_id, tab_id } => {
+                let value_json = match res {
+                    Ok(JSValue::String(raw)) => parse_eval_envelope(&raw),
+                    Ok(other) => Ok(dom_bridge::js_value_to_json_string(&other)),
+                    Err(err) => Err(format!("{err:?}")),
+                };
+                self.emit(EngineToShell::JsEvalResult {
+                    request_id,
+                    tab_id,
+                    value_json,
+                });
+            }
+            PendingBridgeRpcKind::CaptureSnapshot {
+                request_id,
+                tab_id,
+                fallback_url,
+                fallback_title,
+                include_dom,
+                include_ax,
+                prev_snapshot_id,
+            } => {
+                let raw_json = match res {
+                    Ok(JSValue::String(raw)) => raw,
+                    Ok(other) => dom_bridge::js_value_to_json_string(&other),
+                    Err(_) => "{}".to_owned(),
+                };
+                let snapshot = {
+                    let mut tabs = self.tabs.borrow_mut();
+                    if let Some(tab) = tabs.get_mut(&tab_id) {
+                        tab.dom_bridge.finalize_snapshot(
+                            &raw_json,
+                            &fallback_url,
+                            &fallback_title,
+                            include_dom,
+                            include_ax,
+                            prev_snapshot_id,
+                        )
+                    } else {
+                        DomAxSnapshot::default()
+                    }
+                };
+                self.emit(EngineToShell::SnapshotCaptured {
+                    request_id,
+                    tab_id,
+                    snapshot,
+                });
+            }
+            PendingBridgeRpcKind::ActOnElementRef { request_id, tab_id } => {
+                let (ok, error) = match res {
+                    Ok(JSValue::String(raw)) => parse_act_result_json(&raw),
+                    Ok(_) => (false, Some("unexpected actOnRef return value".to_owned())),
+                    Err(err) => (false, Some(format!("{err:?}"))),
+                };
+                if ok && self.active_tab_id.get() == Some(tab_id) {
+                    self.needs_present.set(true);
+                }
+                self.emit(EngineToShell::ElementActionResult {
+                    request_id,
+                    tab_id,
+                    ok,
+                    error,
+                });
+            }
+        }
+    }
+
+    fn handle_bridge_console_payload(&self, tab_id: TabId, nonce: &str, payload: &str) {
+        let nonce_matches = self
+            .tabs
+            .borrow()
+            .get(&tab_id)
+            .is_some_and(|t| t.dom_bridge.bridge_nonce == nonce);
+        if !nonce_matches {
+            return;
+        }
+        let Some((kind, rest)) = payload.split_once(':') else {
+            return;
+        };
+        let Some((token_str, json_str)) = rest.split_once(':') else {
+            return;
+        };
+        let Ok(bridge_token) = token_str.parse::<u64>() else {
+            return;
+        };
+        let Some(entry) = self.pending_bridge_rpcs.borrow_mut().remove(&bridge_token) else {
+            return;
+        };
+        match (kind, entry.kind) {
+            ("eval", PendingBridgeRpcKind::EvalJs { request_id, tab_id }) => {
+                let value_json = parse_eval_envelope(json_str);
+                self.emit(EngineToShell::JsEvalResult {
+                    request_id,
+                    tab_id,
+                    value_json,
+                });
+            }
+            (
+                "snap",
+                PendingBridgeRpcKind::CaptureSnapshot {
+                    request_id,
+                    tab_id,
+                    fallback_url,
+                    fallback_title,
+                    include_dom,
+                    include_ax,
+                    prev_snapshot_id,
+                },
+            ) => {
+                #[derive(Deserialize)]
+                struct SnapEnvelope {
+                    #[serde(default)]
+                    json: String,
+                }
+                let raw_json = serde_json::from_str::<SnapEnvelope>(json_str)
+                    .map(|e| e.json)
+                    .unwrap_or_else(|_| "{}".to_owned());
+                let snapshot = {
+                    let mut tabs = self.tabs.borrow_mut();
+                    if let Some(tab) = tabs.get_mut(&tab_id) {
+                        tab.dom_bridge.finalize_snapshot(
+                            &raw_json,
+                            &fallback_url,
+                            &fallback_title,
+                            include_dom,
+                            include_ax,
+                            prev_snapshot_id,
+                        )
+                    } else {
+                        DomAxSnapshot::default()
+                    }
+                };
+                self.emit(EngineToShell::SnapshotCaptured {
+                    request_id,
+                    tab_id,
+                    snapshot,
+                });
+            }
+            ("act", PendingBridgeRpcKind::ActOnElementRef { request_id, tab_id }) => {
+                #[derive(Deserialize)]
+                struct ActEnvelope {
+                    #[serde(default)]
+                    json: String,
+                }
+                let raw_json = serde_json::from_str::<ActEnvelope>(json_str)
+                    .map(|e| e.json)
+                    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"invalid act payload\"}".to_owned());
+                let (ok, error) = parse_act_result_json(&raw_json);
+                if ok && self.active_tab_id.get() == Some(tab_id) {
+                    self.needs_present.set(true);
+                }
+                self.emit(EngineToShell::ElementActionResult {
+                    request_id,
+                    tab_id,
+                    ok,
+                    error,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn expire_stale_bridge_rpcs(&self, now: Instant) {
+        let expired_tokens: Vec<u64> = self
+            .pending_bridge_rpcs
+            .borrow()
+            .iter()
+            .filter_map(|(&tok, rpc)| {
+                (now.saturating_duration_since(rpc.created_at) >= PENDING_BRIDGE_RPC_TTL)
+                    .then_some(tok)
+            })
+            .collect();
+        for tok in expired_tokens {
+            if let Some(rpc) = self.pending_bridge_rpcs.borrow_mut().remove(&tok) {
+                match rpc.kind {
+                    PendingBridgeRpcKind::EvalJs { request_id, tab_id } => {
+                        self.emit(EngineToShell::JsEvalResult {
+                            request_id,
+                            tab_id,
+                            value_json: Err("EvalJs promise timed out".to_owned()),
+                        });
+                    }
+                    PendingBridgeRpcKind::CaptureSnapshot {
+                        request_id,
+                        tab_id,
+                        fallback_url,
+                        fallback_title,
+                        include_dom,
+                        include_ax,
+                        prev_snapshot_id,
+                    } => {
+                        let snapshot = self
+                            .tabs
+                            .borrow_mut()
+                            .get_mut(&tab_id)
+                            .map(|t| {
+                                t.dom_bridge.finalize_snapshot(
+                                    "{}",
+                                    &fallback_url,
+                                    &fallback_title,
+                                    include_dom,
+                                    include_ax,
+                                    prev_snapshot_id,
+                                )
+                            })
+                            .unwrap_or_default();
+                        self.emit(EngineToShell::SnapshotCaptured {
+                            request_id,
+                            tab_id,
+                            snapshot,
+                        });
+                    }
+                    PendingBridgeRpcKind::ActOnElementRef { request_id, tab_id } => {
+                        self.emit(EngineToShell::ElementActionResult {
+                            request_id,
+                            tab_id,
+                            ok: false,
+                            error: Some("element action timed out".to_owned()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn cleanup_tab_pending_rpcs(&self, tab_id: TabId) {
+        let tokens: Vec<u64> = self
+            .pending_bridge_rpcs
+            .borrow()
+            .iter()
+            .filter_map(|(&tok, rpc)| {
+                let matches = match &rpc.kind {
+                    PendingBridgeRpcKind::EvalJs { tab_id: tid, .. }
+                    | PendingBridgeRpcKind::CaptureSnapshot { tab_id: tid, .. }
+                    | PendingBridgeRpcKind::ActOnElementRef { tab_id: tid, .. } => *tid == tab_id,
+                };
+                matches.then_some(tok)
+            })
+            .collect();
+        for tok in tokens {
+            if let Some(rpc) = self.pending_bridge_rpcs.borrow_mut().remove(&tok) {
+                match rpc.kind {
+                    PendingBridgeRpcKind::EvalJs { request_id, tab_id } => {
+                        self.emit(EngineToShell::JsEvalResult {
+                            request_id,
+                            tab_id,
+                            value_json: Err("tab closed".to_owned()),
+                        });
+                    }
+                    PendingBridgeRpcKind::CaptureSnapshot {
+                        request_id, tab_id, ..
+                    } => {
+                        self.emit(EngineToShell::SnapshotCaptured {
+                            request_id,
+                            tab_id,
+                            snapshot: DomAxSnapshot::default(),
+                        });
+                    }
+                    PendingBridgeRpcKind::ActOnElementRef { request_id, tab_id } => {
+                        self.emit(EngineToShell::ElementActionResult {
+                            request_id,
+                            tab_id,
+                            ok: false,
+                            error: Some("tab closed".to_owned()),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut drained_wait = Vec::new();
+        {
+            let mut waits = self.pending_wait_settled.borrow_mut();
+            let mut idx = 0;
+            while idx < waits.len() {
+                if waits[idx].tab_id == tab_id {
+                    drained_wait.push(waits.swap_remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for w in drained_wait {
+            self.emit(EngineToShell::SettledResult {
+                request_id: w.request_id,
+                tab_id,
+                settled: false,
+                inflight_requests: w.last_inflight,
+                elapsed_ms: w.started_at.elapsed().as_millis() as u64,
+            });
+        }
+
+        self.pending_deferred_js
+            .borrow_mut()
+            .retain(|(tid, _)| *tid != tab_id);
+        self.pending_follow_up_picks
+            .borrow_mut()
+            .retain(|(tid, _, _, _)| *tid != tab_id);
+        self.pending_webauthn_tabs
+            .borrow_mut()
+            .retain(|_, tid| *tid != tab_id);
+        self.devtools_bridge.borrow_mut().remove_tab(tab_id);
+    }
+
+    fn pending_loads_for_tab(&self, tab_id: TabId) -> usize {
+        self.pending_loads
+            .borrow()
+            .values()
+            .filter(|m| m.tab_id == tab_id)
+            .count()
+    }
+
+    fn next_wait_settled_deadline(&self, now: Instant) -> Option<Instant> {
+        let waits = self.pending_wait_settled.borrow();
+        let mut earliest: Option<Instant> = None;
+        for w in waits.iter() {
+            let next_poll = if w.probe_in_flight {
+                w.deadline
+            } else {
+                let poll_at = w
+                    .last_probe_at
+                    .map_or(now, |ts| ts + WAIT_SETTLED_POLL_INTERVAL);
+                poll_at.min(w.deadline)
+            };
+            earliest = Some(earliest.map_or(next_poll, |cur| cur.min(next_poll)));
+        }
+        earliest
+    }
+
+    fn poll_wait_settled(self: &Rc<Self>, now: Instant) {
+        let len = self.pending_wait_settled.borrow().len();
+        if len == 0 {
+            return;
+        }
+
+        let mut finished: Vec<SettledResult> = Vec::new();
+        let mut finish_req_ids: Vec<(u64, TabId)> = Vec::new();
+        let mut to_probe: Vec<(u64, TabId, WebView, WaitSettledOptions)> = Vec::new();
+
+        {
+            let mut waits = self.pending_wait_settled.borrow_mut();
+            let tabs = self.tabs.borrow();
+            let mut idx = 0;
+            while idx < waits.len() {
+                let req_id = waits[idx].request_id;
+                let tab_id = waits[idx].tab_id;
+                let pending_loads = self.pending_loads_for_tab(tab_id);
+                waits[idx].last_inflight = pending_loads;
+
+                let Some(tab) = tabs.get(&tab_id) else {
+                    let w = waits.swap_remove(idx);
+                    finished.push(SettledResult {
+                        settled: false,
+                        inflight_requests: pending_loads,
+                        elapsed_ms: w.started_at.elapsed().as_millis() as u64,
+                    });
+                    finish_req_ids.push((req_id, tab_id));
+                    continue;
+                };
+
+                if now >= waits[idx].deadline {
+                    let w = waits.swap_remove(idx);
+                    finished.push(SettledResult {
+                        settled: false,
+                        inflight_requests: pending_loads,
+                        elapsed_ms: w.started_at.elapsed().as_millis() as u64,
+                    });
+                    finish_req_ids.push((req_id, tab_id));
+                    continue;
+                }
+
+                let nav_ready = tab.constellation_ready
+                    && !tab.awaiting_nav_start
+                    && tab.pending_navigation.is_none()
+                    && tab
+                        .webview
+                        .as_ref()
+                        .is_some_and(|wv| wv.load_status() == LoadStatus::Complete);
+
+                if nav_ready
+                    && !waits[idx].probe_in_flight
+                    && waits[idx].last_probe_at.is_none_or(|ts| {
+                        now.saturating_duration_since(ts) >= WAIT_SETTLED_POLL_INTERVAL
+                    })
+                    && let Some(wv) = tab.webview.clone()
+                {
+                    waits[idx].probe_in_flight = true;
+                    waits[idx].last_probe_at = Some(now);
+                    to_probe.push((req_id, tab_id, wv, waits[idx].options));
+                }
+
+                idx += 1;
+            }
+        }
+
+        for ((request_id, tab_id), res) in finish_req_ids.into_iter().zip(finished) {
+            self.emit(EngineToShell::SettledResult {
+                request_id,
+                tab_id,
+                settled: res.settled,
+                inflight_requests: res.inflight_requests,
+                elapsed_ms: res.elapsed_ms,
+            });
+        }
+
+        for (request_id, tab_id, wv, options) in to_probe {
+            let shared_cb = self.clone();
+            wv.clone()
+                .evaluate_javascript(dom_bridge::build_wait_settled_probe_js(), move |res| {
+                let pending_loads = shared_cb.pending_loads_for_tab(tab_id);
+                let sample = match res {
+                    Ok(val) => dom_bridge::parse_wait_settled_probe(&val, &options, pending_loads),
+                    Err(_) => dom_bridge::WaitSettledSample {
+                        settled: false,
+                        inflight_requests: pending_loads,
+                        ..Default::default()
+                    },
+                };
+
+                let nav_complete = shared_cb.tabs.borrow().get(&tab_id).is_some_and(|t| {
+                    t.constellation_ready
+                        && !t.awaiting_nav_start
+                        && t.pending_navigation.is_none()
+                        && t.webview
+                            .as_ref()
+                            .is_some_and(|w| w.load_status() == LoadStatus::Complete)
+                });
+                let settled = sample.settled && nav_complete;
+
+                let mut done_result: Option<(u64, TabId, SettledResult)> = None;
+                {
+                    let mut waits = shared_cb.pending_wait_settled.borrow_mut();
+                    if let Some(pos) = waits.iter().position(|w| w.request_id == request_id) {
+                        let timed_out = Instant::now() >= waits[pos].deadline;
+                        if settled || timed_out {
+                            let w = waits.swap_remove(pos);
+                            done_result = Some((
+                                request_id,
+                                tab_id,
+                                SettledResult {
+                                    settled,
+                                    inflight_requests: sample.inflight_requests,
+                                    elapsed_ms: w.started_at.elapsed().as_millis() as u64,
+                                },
+                            ));
+                        } else {
+                            waits[pos].probe_in_flight = false;
+                            waits[pos].last_inflight = sample.inflight_requests;
+                        }
+                    }
+                }
+
+                if let Some((request_id, tab_id, res)) = done_result {
+                    if res.settled {
+                        shared_cb.pending_deferred_js.borrow_mut().push((
+                            tab_id,
+                            dom_bridge::build_wait_settled_release_js().to_owned(),
+                        ));
+                        if !shared_cb.in_spin.get() {
+                            shared_cb.waker.wake();
+                        }
+                        if shared_cb.active_tab_id.get() == Some(tab_id) {
+                            wv.paint();
+                            shared_cb.rendering_context.present();
+                        }
+                    }
+                    shared_cb.emit(EngineToShell::SettledResult {
+                        request_id,
+                        tab_id,
+                        settled: res.settled,
+                        inflight_requests: res.inflight_requests,
+                        elapsed_ms: res.elapsed_ms,
+                    });
+                }
+            });
+        }
+    }
+
+    fn dispatch_pick_element_at(
+        self: &Rc<Self>,
+        tab_id: TabId,
+        request_id: Option<u64>,
+        x: f32,
+        y: f32,
+        is_hover_query: bool,
+    ) {
+        let maybe_wv = self
+            .tabs
+            .borrow()
+            .get(&tab_id)
+            .and_then(|t| t.webview.clone());
+        let Some(wv) = maybe_wv else {
+            if is_hover_query {
+                let follow_up = self
+                    .devtools_bridge
+                    .borrow_mut()
+                    .complete_pick(tab_id, Instant::now());
+                if let Some((next_req, nx, ny)) = follow_up {
+                    self.dispatch_pick_element_at(tab_id, Some(next_req), nx, ny, true);
+                }
+            }
+            self.emit(EngineToShell::ElementPicked {
+                request_id,
+                tab_id,
+                info: None,
+            });
+            return;
+        };
+
+        let shared_cb = self.clone();
+        wv.evaluate_javascript(devtools_bridge::build_pick_element_at_script(x, y), move |res| {
+            let info = match res {
+                Ok(val) => devtools_bridge::parse_picked_element_result(&val)
+                    .ok()
+                    .flatten(),
+                Err(_) => None,
+            };
+            shared_cb.emit(EngineToShell::ElementPicked {
+                request_id,
+                tab_id,
+                info,
+            });
+
+            if is_hover_query {
+                let follow_up = shared_cb
+                    .devtools_bridge
+                    .borrow_mut()
+                    .complete_pick(tab_id, Instant::now());
+                if let Some((next_req, nx, ny)) = follow_up {
+                    shared_cb
+                        .pending_follow_up_picks
+                        .borrow_mut()
+                        .push((tab_id, next_req, nx, ny));
+                    if !shared_cb.in_spin.get() {
+                        shared_cb.waker.wake();
+                    }
+                }
+            }
+        });
+    }
+
+    fn drain_ready_picks(self: &Rc<Self>, now: Instant) {
+        let ready = self.devtools_bridge.borrow_mut().drain_ready_picks(now);
+        for (tab_id, request_id, x, y) in ready {
+            self.dispatch_pick_element_at(tab_id, Some(request_id), x, y, true);
+        }
+    }
+
+    /// Dispatches JS evaluations and follow-up hover picks queued inside `evaluate_javascript`
+    /// callbacks once `servo.spin_event_loop()` has exited and released `javascript_evaluator`.
+    fn drain_deferred_after_spin(self: &Rc<Self>) -> bool {
+        let deferred_js = std::mem::take(&mut *self.pending_deferred_js.borrow_mut());
+        let had_deferred = !deferred_js.is_empty();
+        if had_deferred {
+            let tabs = self.tabs.borrow();
+            for (tab_id, script) in deferred_js {
+                if let Some(wv) = tabs.get(&tab_id).and_then(|t| t.webview.as_ref()) {
+                    wv.evaluate_javascript(script, |_| {});
+                }
+            }
+        }
+
+        let follow_up_picks = std::mem::take(&mut *self.pending_follow_up_picks.borrow_mut());
+        let had_picks = !follow_up_picks.is_empty();
+        for (tab_id, request_id, x, y) in follow_up_picks {
+            self.dispatch_pick_element_at(tab_id, Some(request_id), x, y, true);
+        }
+
+        had_deferred || had_picks
+    }
 }
 
 struct EngineServoDelegate {
@@ -750,8 +1650,44 @@ impl ServoDelegate for EngineServoDelegate {
         });
     }
 
+    fn notify_devtools_server_started(&self, port: u16, token: String) {
+        let info = self
+            .shared
+            .devtools_bridge
+            .borrow_mut()
+            .on_devtools_started(port, token);
+        info!(
+            host = %info.host,
+            port = info.port,
+            "Servo DevTools RDP server started"
+        );
+        self.shared.emit(EngineToShell::DevtoolsStarted { info });
+    }
+
+    fn request_devtools_connection(&self, request: AllowOrDenyRequest) {
+        if self.shared.devtools_enabled.load(Ordering::Acquire) {
+            request.allow();
+        } else {
+            request.deny();
+        }
+    }
+
     fn load_web_resource(&self, load: WebResourceLoad) {
         self.shared.handle_load_web_resource(None, load);
+    }
+
+    fn show_console_message(&self, level: ConsoleLogLevel, message: String) {
+        if dom_bridge::strip_internal_console_marker(&message).is_some()
+            || form_detector::is_internal_credential_marker(&message)
+        {
+            return;
+        }
+        if let Some(tab_id) = self.shared.active_tab_id.get()
+            && let Some(entry) = dom_bridge::console_entry_from_servo(tab_id, level, message)
+        {
+            debug!(?level, msg = %entry.message, "servo console");
+            self.shared.emit(EngineToShell::ConsoleLogged { entry });
+        }
     }
 }
 
@@ -780,6 +1716,12 @@ impl WebViewDelegate for EngineWebViewDelegate {
         }
         if self.shared.mark_constellation_ready_and_flush(&webview) {
             return;
+        }
+        if webview.load_status() == LoadStatus::Complete
+            && let Some(tab_id) = self.shared.tab_id_for_webview(webview.id())
+            && let Some(tab) = self.shared.tabs.borrow_mut().get_mut(&tab_id)
+        {
+            tab.awaiting_nav_start = false;
         }
         self.shared.sync_nav_state(&webview);
     }
@@ -826,6 +1768,12 @@ impl WebViewDelegate for EngineWebViewDelegate {
         {
             return;
         }
+        if matches!(status, LoadStatus::Started | LoadStatus::Complete)
+            && let Some(tab_id) = self.shared.tab_id_for_webview(webview.id())
+            && let Some(tab) = self.shared.tabs.borrow_mut().get_mut(&tab_id)
+        {
+            tab.awaiting_nav_start = false;
+        }
         self.shared.sync_nav_state(&webview);
     }
 
@@ -839,6 +1787,12 @@ impl WebViewDelegate for EngineWebViewDelegate {
         }
         if self.shared.mark_constellation_ready_and_flush(&webview) {
             return;
+        }
+        if webview.load_status() == LoadStatus::Complete
+            && let Some(tab_id) = self.shared.tab_id_for_webview(webview.id())
+            && let Some(tab) = self.shared.tabs.borrow_mut().get_mut(&tab_id)
+        {
+            tab.awaiting_nav_start = false;
         }
         self.shared.sync_nav_state(&webview);
     }
@@ -868,6 +1822,9 @@ impl WebViewDelegate for EngineWebViewDelegate {
         };
         if self.shared.active_tab_id.get() == Some(tab_id) {
             self.shared.needs_present.set(true);
+            if !self.shared.in_spin.get() {
+                self.shared.waker.wake();
+            }
         }
     }
 
@@ -962,6 +1919,11 @@ impl WebViewDelegate for EngineWebViewDelegate {
         }
         let child_tab_id = TabId::new();
         let eme_nonce = Uuid::new_v4().simple().to_string();
+        let bridge_nonce = Uuid::new_v4().simple().to_string();
+        let autofill_nonce = Uuid::new_v4().simple().to_string();
+        let webauthn_nonce = Uuid::new_v4().simple().to_string();
+        let mut dom_bridge = DomBridgeState::new(bridge_nonce);
+        dom_bridge.set_network_intercepts(self.shared.network_intercepts.borrow().clone());
         let tab_state = TabWebViewState {
             tab_id: child_tab_id,
             container_id,
@@ -971,9 +1933,13 @@ impl WebViewDelegate for EngineWebViewDelegate {
             muted: default_muted,
             suspended: false,
             constellation_ready: true,
+            awaiting_nav_start: false,
             pending_navigation: None,
             pending_popup_parent: Some(parent_tab_id),
             eme_nonce,
+            autofill_nonce,
+            webauthn_nonce,
+            dom_bridge,
             top_level_url: None,
             last_url: "about:blank".to_owned(),
             last_nav: NavigationState::default(),
@@ -1082,58 +2048,142 @@ impl WebViewDelegate for EngineWebViewDelegate {
     }
 
     fn notify_closed(&self, webview: WebView) {
-        if let Some(tab_id) = self.shared.webview_to_tab.borrow_mut().remove(&webview.id())
-            && let Some(tab) = self.shared.tabs.borrow_mut().get_mut(&tab_id)
-        {
-            tab.webview = None;
+        if let Some(tab_id) = self.shared.webview_to_tab.borrow_mut().remove(&webview.id()) {
+            if let Some(tab) = self.shared.tabs.borrow_mut().get_mut(&tab_id) {
+                tab.webview = None;
+            }
+            self.shared.cleanup_tab_pending_rpcs(tab_id);
         }
     }
 
     fn notify_crashed(&self, webview: WebView, reason: String, _backtrace: Option<String>) {
         let tab_id = self.shared.tab_id_for_webview(webview.id());
+        if let Some(tid) = tab_id {
+            self.shared.cleanup_tab_pending_rpcs(tid);
+        }
         self.shared.emit(EngineToShell::Error {
             tab_id,
             message: format!("page crashed: {reason}"),
         });
     }
 
-    fn show_console_message(&self, webview: WebView, level: ConsoleLogLevel, message: String) {
-        if let Some(rest) = message.strip_prefix(EME_MARKER_PREFIX) {
-            if let Some((candidate_nonce, payload_json)) = rest.split_once(':')
-                && let Some(tab_id) = self.shared.tab_id_for_webview(webview.id())
-            {
-                let (nonce_matches, fallback_url) = {
-                    let tabs = self.shared.tabs.borrow();
-                    tabs.get(&tab_id)
-                        .map(|t| (t.eme_nonce == candidate_nonce, t.last_url.clone()))
-                        .unwrap_or((false, String::new()))
-                };
+    fn notify_accessibility_tree_update(
+        &self,
+        webview: WebView,
+        tree_update: servo::accesskit::TreeUpdate,
+    ) {
+        if let Some(tab_id) = self.shared.tab_id_for_webview(webview.id())
+            && let Some(tab) = self.shared.tabs.borrow_mut().get_mut(&tab_id)
+        {
+            tab.dom_bridge.push_accesskit_update(tree_update);
+        }
+    }
 
-                if nonce_matches
-                    && let Ok(parsed) = serde_json::from_str::<EmeConsolePayload>(payload_json)
-                {
-                    let real_url = webview
-                        .url()
-                        .map(|u| u.to_string())
-                        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                        .unwrap_or(fallback_url);
-                    if real_url.starts_with("http://") || real_url.starts_with("https://") {
-                        self.shared.emit(EngineToShell::DrmDetected {
-                            info: DrmDetectionInfo {
-                                tab_id,
-                                url: real_url,
-                                key_system: parsed.key_system,
-                                trigger: DrmTrigger::RequestMediaKeySystemAccess,
-                                recommended_target: DrmHandoffTarget::default_for_current_os(),
-                            },
-                        });
+    fn show_console_message(&self, webview: WebView, level: ConsoleLogLevel, message: String) {
+        let tab_id = self.shared.tab_id_for_webview(webview.id());
+
+        if let Some(marker) = dom_bridge::strip_internal_console_marker(&message) {
+            match marker {
+                InternalConsoleMarker::Eme { nonce, payload } => {
+                    if let Some(tab_id) = tab_id {
+                        let (nonce_matches, fallback_url) = {
+                            let tabs = self.shared.tabs.borrow();
+                            tabs.get(&tab_id)
+                                .map(|t| (t.eme_nonce == nonce, t.last_url.clone()))
+                                .unwrap_or((false, String::new()))
+                        };
+
+                        if nonce_matches
+                            && let Ok(parsed) = serde_json::from_str::<EmeConsolePayload>(&payload)
+                        {
+                            let real_url = webview
+                                .url()
+                                .map(|u| u.to_string())
+                                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                                .unwrap_or(fallback_url);
+                            if real_url.starts_with("http://") || real_url.starts_with("https://") {
+                                self.shared.emit(EngineToShell::DrmDetected {
+                                    info: DrmDetectionInfo {
+                                        tab_id,
+                                        url: real_url,
+                                        key_system: parsed.key_system,
+                                        trigger: DrmTrigger::RequestMediaKeySystemAccess,
+                                        recommended_target: DrmHandoffTarget::default_for_current_os(),
+                                    },
+                                });
+                            }
+                        }
                     }
                 }
+                InternalConsoleMarker::Autofill { .. } => {
+                    if let Some(tab_id) = tab_id {
+                        let expected_nonce = self
+                            .shared
+                            .tabs
+                            .borrow()
+                            .get(&tab_id)
+                            .map(|t| t.autofill_nonce.clone());
+                        if let Some(expected_nonce) = expected_nonce {
+                            let real_url = webview.url();
+                            if let Some(event) = form_detector::parse_and_validate_autofill_marker(
+                                tab_id,
+                                &expected_nonce,
+                                real_url.as_ref(),
+                                &message,
+                            ) {
+                                self.shared
+                                    .emit(EngineToShell::AutofillFormDetected { event });
+                            }
+                        }
+                    }
+                }
+                InternalConsoleMarker::WebAuthn { .. } => {
+                    if let Some(tab_id) = tab_id {
+                        let expected_nonce = self
+                            .shared
+                            .tabs
+                            .borrow()
+                            .get(&tab_id)
+                            .map(|t| t.webauthn_nonce.clone());
+                        if let Some(expected_nonce) = expected_nonce {
+                            let real_url = webview.url();
+                            if let Some(request) = form_detector::parse_and_validate_webauthn_marker(
+                                tab_id,
+                                &expected_nonce,
+                                real_url.as_ref(),
+                                &message,
+                            ) {
+                                self.shared
+                                    .pending_webauthn_tabs
+                                    .borrow_mut()
+                                    .insert(request.request_id, tab_id);
+                                self.shared
+                                    .emit(EngineToShell::WebAuthnRequested { request });
+                            }
+                        }
+                    }
+                }
+                InternalConsoleMarker::Bridge { nonce, payload } => {
+                    if let Some(tab_id) = tab_id {
+                        self.shared
+                            .handle_bridge_console_payload(tab_id, &nonce, &payload);
+                    }
+                }
+                InternalConsoleMarker::MalformedInternal => {}
             }
             return;
         }
 
+        if form_detector::is_internal_credential_marker(&message) {
+            return;
+        }
+
         debug!(?level, %message, "page console");
+        if let Some(tab_id) = tab_id
+            && let Some(entry) = dom_bridge::console_entry_from_servo(tab_id, level, message)
+        {
+            self.shared.emit(EngineToShell::ConsoleLogged { entry });
+        }
     }
 }
 
@@ -1210,9 +2260,17 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         preferences.network_https_proxy_uri = String::new();
     }
 
+    let devtools_bridge = DevtoolsBridgeState::probe_and_init()
+        .context("failed to initialize Servo DevTools bridge")?;
+    let devtools_port = devtools_bridge.sandbox_devtools_port();
+    let devtools_enabled = devtools_bridge.devtools_enabled_flag();
+
     preferences.user_agent = compat_firefox_user_agent().to_owned();
+    preferences.accessibility_enabled = true;
+    devtools_bridge.apply_preferences(&mut preferences);
     preferences.dom_intersection_observer_enabled = true;
     preferences.dom_adoptedstylesheet_enabled = true;
+    preferences.largest_contentful_paint_enabled = false;
     preferences.dom_web_animations_enabled = true;
     preferences.dom_visual_viewport_enabled = true;
     preferences.dom_fontface_enabled = true;
@@ -1232,16 +2290,42 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.network_http_disk_cache = http_disk_cache_path;
     preferences.network_http_disk_cache_size = http_disk_cache_size;
 
+    // M4 performance & memory tuning
+    preferences.js_mem_gc_per_zone_enabled = true;
+    preferences.js_mem_gc_compacting_enabled = false;
+    preferences.js_mem_gc_incremental_enabled = true;
+    preferences.js_mem_gc_urgent_threshold_mb = 32;
+    preferences.js_mem_gc_high_frequency_low_limit_mb = 128;
+    preferences.js_mem_gc_high_frequency_high_limit_mb = 512;
+    preferences.js_mem_gc_malloc_threshold_base_mb = 64;
+    preferences.js_mem_gc_empty_chunk_count_min = 0;
+    preferences.js_baseline_jit_unsafe_eager_compilation_enabled = false;
+    preferences.js_ion_unsafe_eager_compilation_enabled = false;
+    preferences.js_timers_minimum_duration = 0;
+    preferences.dom_canvas_msg_buffer_size = 256;
+    preferences.dom_servoparser_async_html_tokenizer_enabled = true;
+    preferences.layout_threads = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(3)
+        .clamp(2, 4);
+    preferences.layout_parallelism_job_size_minimum = 16;
+    preferences.thread_pool_canvas_workers = 4;
+    preferences.thread_pool_webrender_workers_max = 6;
+    preferences.network_http_cache_size = 16384;
+    preferences.gfx_precache_shaders = true;
+    preferences.perf_thread_boost_enabled = true;
+
     let servo = ServoBuilder::default()
         .opts(opts)
         .preferences(preferences)
-        .event_loop_waker(Box::new(waker))
+        .event_loop_waker(Box::new(waker.clone()))
         .build();
 
     if config.sandbox {
         let sandbox_cfg = browser_ipc::sandbox::SandboxConfig {
             container_dir: Some(active_container_dir),
             proxy_port: effective_proxy_port,
+            devtools_port,
             extra_read_paths: Vec::new(),
         };
         browser_ipc::sandbox::apply_renderer_sandbox(&sandbox_cfg)
@@ -1258,6 +2342,8 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
 
     let shared = Rc::new(SharedEngineState {
         control_tx: control.tx.clone(),
+        waker,
+        in_spin: Cell::new(false),
         rendering_context: rendering_context.clone(),
         privacy_client,
         privacy_job_tx,
@@ -1265,11 +2351,21 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         webview_to_tab: RefCell::new(HashMap::new()),
         active_tab_id: Cell::new(None),
         needs_present: Cell::new(false),
-        default_muted: env_mute_audio_enabled(),
+        default_muted: config.mute_audio || env_mute_audio_enabled(),
         pending_loads: RefCell::new(HashMap::new()),
         next_load_id: AtomicU64::new(1),
+        next_network_id: AtomicU64::new(1),
+        next_bridge_token: AtomicU64::new(1),
         privacy_policy_gen: Cell::new(0),
         privacy_cache: RefCell::new(PrivacyDecisionCache::new(PRIVACY_CACHE_CAPACITY)),
+        network_intercepts: RefCell::new(Vec::new()),
+        pending_bridge_rpcs: RefCell::new(HashMap::new()),
+        pending_wait_settled: RefCell::new(Vec::new()),
+        pending_deferred_js: RefCell::new(Vec::new()),
+        pending_follow_up_picks: RefCell::new(Vec::new()),
+        pending_webauthn_tabs: RefCell::new(HashMap::new()),
+        devtools_bridge: RefCell::new(devtools_bridge),
+        devtools_enabled,
         last_context_menu_request: RefCell::new(None),
     });
 
@@ -1307,21 +2403,50 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     let mut telemetry_count: u64 = 0;
     let mut running = true;
     let mut needs_spin = false;
+    let mut next_tick: Option<Instant> = None;
 
     while running {
+        let now = Instant::now();
         let is_animating = shared
             .active_tab_id
             .get()
             .and_then(|id| shared.tabs.borrow().get(&id).map(|t| t.animating))
             .unwrap_or(false);
 
-        let first_msg = if needs_spin || wake_pending.load(Ordering::Acquire) {
+        let anim_deadline = if is_animating {
+            Some(*next_tick.get_or_insert_with(|| now + ANIM_SAFETY_FALLBACK_INTERVAL))
+        } else {
+            next_tick = None;
+            None
+        };
+
+        let wait_settled_deadline = shared.next_wait_settled_deadline(now);
+        let picker_deadline = shared
+            .devtools_bridge
+            .borrow()
+            .next_hover_pick_delay(now)
+            .map(|d| now + d);
+
+        let earliest_deadline = [anim_deadline, wait_settled_deadline, picker_deadline]
+            .into_iter()
+            .flatten()
+            .min();
+
+        let first_msg = if needs_spin
+            || wake_pending.load(Ordering::Acquire)
+            || shared.needs_present.get()
+        {
             wake_rx.try_recv().ok()
-        } else if is_animating {
-            match wake_rx.recv_timeout(Duration::from_millis(8)) {
-                Ok(msg) => Some(msg),
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        } else if let Some(deadline) = earliest_deadline {
+            let timeout = deadline.saturating_duration_since(now);
+            if timeout.is_zero() {
+                wake_rx.try_recv().ok()
+            } else {
+                match wake_rx.recv_timeout(timeout) {
+                    Ok(msg) => Some(msg),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
             }
         } else {
             match wake_rx.recv() {
@@ -1330,6 +2455,25 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
             }
         };
         needs_spin = false;
+
+        if is_animating {
+            let post_wait = Instant::now();
+            if let Some(prev_tick) = next_tick
+                && post_wait >= prev_tick
+            {
+                let mut advanced = prev_tick + ANIM_SAFETY_FALLBACK_INTERVAL;
+                if post_wait.saturating_duration_since(prev_tick)
+                    > ANIM_SAFETY_FALLBACK_INTERVAL * 4
+                {
+                    advanced = post_wait + ANIM_SAFETY_FALLBACK_INTERVAL;
+                } else {
+                    while advanced <= post_wait {
+                        advanced += ANIM_SAFETY_FALLBACK_INTERVAL;
+                    }
+                }
+                next_tick = Some(advanced);
+            }
+        }
 
         let mut pending_resizes: HashMap<TabId, ViewportSize> = HashMap::new();
         let mut control_msgs = Vec::new();
@@ -1343,6 +2487,10 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
                 WakeMsg::Control(cmd) => match cmd {
                     ShellToEngine::Resize { tab_id, viewport } => {
                         pending_resizes.insert(tab_id, viewport);
+                    }
+                    ShellToEngine::Input { .. } => {
+                        needs_spin = true;
+                        control_msgs.push(cmd);
                     }
                     other => control_msgs.push(other),
                 },
@@ -1376,8 +2524,18 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
             handle_resize_tab(&shared, tab_id, viewport);
         }
 
+        let loop_now = Instant::now();
+        shared.drain_ready_picks(loop_now);
+        shared.poll_wait_settled(loop_now);
+        shared.expire_stale_bridge_rpcs(loop_now);
+
         wake_pending.store(false, Ordering::Release);
+        shared.in_spin.set(true);
         servo.spin_event_loop();
+        shared.in_spin.set(false);
+        if shared.drain_deferred_after_spin() {
+            needs_spin = true;
+        }
 
         // Drain any privacy results or wakeups that arrived during `spin_event_loop`.
         for msg in wake_rx.try_iter() {
@@ -1461,6 +2619,9 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     shared.emit(EngineToShell::ShutdownAck);
 
     // Drop pending loads, tabs/WebViews, Servo, then RenderingContext in safe order.
+    shared.pending_bridge_rpcs.borrow_mut().clear();
+    shared.pending_wait_settled.borrow_mut().clear();
+    shared.pending_webauthn_tabs.borrow_mut().clear();
     shared.pending_loads.borrow_mut().clear();
     shared.tabs.borrow_mut().clear();
     shared.webview_to_tab.borrow_mut().clear();
@@ -1582,8 +2743,12 @@ fn handle_control_command(
                 tabs.get_mut(&tab_id).map(|t| {
                     if !t.constellation_ready && t.pending_navigation.is_none() {
                         t.pending_navigation = Url::parse(&t.last_url).ok();
+                        t.awaiting_nav_start = true;
                         (None, t.last_url.clone())
                     } else {
+                        if t.webview.is_some() {
+                            t.awaiting_nav_start = true;
+                        }
                         (t.webview.clone(), t.last_url.clone())
                     }
                 })
@@ -1606,6 +2771,9 @@ fn handle_control_command(
             if let Some((Some(webview), target)) = maybe
                 && webview.can_go_back()
             {
+                if let Some(tab) = shared.tabs.borrow_mut().get_mut(&tab_id) {
+                    tab.awaiting_nav_start = true;
+                }
                 if let Some(target_url) = target {
                     shared.fetch_and_swap_cosmetic_for_url(tab_id, &target_url);
                 }
@@ -1623,6 +2791,9 @@ fn handle_control_command(
             if let Some((Some(webview), target)) = maybe
                 && webview.can_go_forward()
             {
+                if let Some(tab) = shared.tabs.borrow_mut().get_mut(&tab_id) {
+                    tab.awaiting_nav_start = true;
+                }
                 if let Some(target_url) = target {
                     shared.fetch_and_swap_cosmetic_for_url(tab_id, &target_url);
                 }
@@ -1709,6 +2880,545 @@ fn handle_control_command(
         ShellToEngine::Shutdown => {
             return false;
         }
+        ShellToEngine::EvalJs {
+            request_id,
+            tab_id,
+            script,
+            await_promise,
+        } => {
+            let webview = shared
+                .tabs
+                .borrow()
+                .get(&tab_id)
+                .and_then(|t| t.webview.clone());
+            let Some(wv) = webview else {
+                shared.emit(EngineToShell::JsEvalResult {
+                    request_id,
+                    tab_id,
+                    value_json: Err("tab has no active WebView".to_owned()),
+                });
+                return true;
+            };
+
+            if !await_promise {
+                let shared_cb = shared.clone();
+                wv.evaluate_javascript(script, move |res| {
+                    let value_json = match res {
+                        Ok(val) => Ok(dom_bridge::js_value_to_json_string(&val)),
+                        Err(err) => Err(format!("{err:?}")),
+                    };
+                    shared_cb.emit(EngineToShell::JsEvalResult {
+                        request_id,
+                        tab_id,
+                        value_json,
+                    });
+                });
+            } else {
+                let bridge_token = shared.alloc_bridge_token();
+                shared.pending_bridge_rpcs.borrow_mut().insert(
+                    bridge_token,
+                    PendingBridgeRpc {
+                        created_at: Instant::now(),
+                        kind: PendingBridgeRpcKind::EvalJs { request_id, tab_id },
+                    },
+                );
+                let script_json =
+                    serde_json::to_string(&script).unwrap_or_else(|_| "\"\"".to_owned());
+                let js = format!(
+                    "(() => {{\
+                        const safeJson = (v) => {{\
+                            if (v === undefined) return 'null';\
+                            try {{ const s = JSON.stringify(v); return s === undefined ? 'null' : s; }}\
+                            catch (_) {{ return JSON.stringify(String(v)); }}\
+                        }};\
+                        try {{\
+                            const res = (0, eval)({script_json});\
+                            const isPromiseLike = res instanceof Promise\
+                                || Object.prototype.toString.call(res) === '[object Promise]'\
+                                || (typeof res === 'object' && res !== null && Object.prototype.hasOwnProperty.call(res, 'then') && typeof res.then === 'function');\
+                            if (isPromiseLike) {{\
+                                if (window.__rustBrowserBridge && typeof window.__rustBrowserBridge._emitDebug === 'function') {{\
+                                    Promise.resolve(res).then(\
+                                        (v) => window.__rustBrowserBridge._emitDebug('eval:{bridge_token}', {{ ok: true, valueJson: safeJson(v) }}),\
+                                        (e) => window.__rustBrowserBridge._emitDebug('eval:{bridge_token}', {{ ok: false, error: String(e) }})\
+                                    );\
+                                    return '__ASYNC__';\
+                                }}\
+                            }}\
+                            return JSON.stringify({{ ok: true, valueJson: safeJson(res) }});\
+                        }} catch (e) {{\
+                            return JSON.stringify({{ ok: false, error: String(e) }});\
+                        }}\
+                    }})()"
+                );
+                let shared_cb = shared.clone();
+                wv.evaluate_javascript(js, move |res| {
+                    shared_cb.resolve_bridge_rpc_sync(bridge_token, res);
+                });
+            }
+        }
+        ShellToEngine::CaptureSnapshot {
+            request_id,
+            tab_id,
+            include_dom,
+            include_ax,
+            prev_snapshot_id,
+        } => {
+            let (webview, fallback_url, fallback_title, enable_ax_now) = {
+                let mut tabs = shared.tabs.borrow_mut();
+                let Some(tab) = tabs.get_mut(&tab_id) else {
+                    drop(tabs);
+                    shared.emit(EngineToShell::SnapshotCaptured {
+                        request_id,
+                        tab_id,
+                        snapshot: DomAxSnapshot::default(),
+                    });
+                    return true;
+                };
+                let enable_ax_now = include_ax && !tab.dom_bridge.accessibility_active;
+                if enable_ax_now {
+                    tab.dom_bridge.accessibility_active = true;
+                }
+                (
+                    tab.webview.clone(),
+                    tab.last_url.clone(),
+                    tab.last_nav.title.clone(),
+                    enable_ax_now,
+                )
+            };
+
+            let Some(wv) = webview else {
+                shared.emit(EngineToShell::SnapshotCaptured {
+                    request_id,
+                    tab_id,
+                    snapshot: DomAxSnapshot::default(),
+                });
+                return true;
+            };
+
+            if enable_ax_now {
+                wv.set_accessibility_active(true);
+            }
+
+            let bridge_token = shared.alloc_bridge_token();
+            shared.pending_bridge_rpcs.borrow_mut().insert(
+                bridge_token,
+                PendingBridgeRpc {
+                    created_at: Instant::now(),
+                    kind: PendingBridgeRpcKind::CaptureSnapshot {
+                        request_id,
+                        tab_id,
+                        fallback_url,
+                        fallback_title,
+                        include_dom,
+                        include_ax,
+                        prev_snapshot_id,
+                    },
+                },
+            );
+
+            let capture_expr = dom_bridge::build_capture_snapshot_js(include_dom, include_ax);
+            let js = format!(
+                "(() => {{\
+                    const fallback = JSON.stringify({{ url: String(location.href || ''), title: String(document.title || ''), refs: [], root: null }});\
+                    try {{\
+                        if (!window.__rustBrowserBridge) return fallback;\
+                        const res = {capture_expr};\
+                        if (res && typeof res.then === 'function') {{\
+                            res.then(\
+                                (jsonStr) => window.__rustBrowserBridge._emitDebug('snap:{bridge_token}', {{ json: jsonStr }}),\
+                                () => window.__rustBrowserBridge._emitDebug('snap:{bridge_token}', {{ json: fallback }})\
+                            );\
+                            return '__ASYNC__';\
+                        }}\
+                        return typeof res === 'string' ? res : fallback;\
+                    }} catch (_) {{\
+                        return fallback;\
+                    }}\
+                }})()"
+            );
+            let shared_cb = shared.clone();
+            wv.evaluate_javascript(js, move |res| {
+                shared_cb.resolve_bridge_rpc_sync(bridge_token, res);
+            });
+        }
+        ShellToEngine::ActOnElementRef {
+            request_id,
+            tab_id,
+            ref_id,
+            frame_path,
+            action,
+        } => {
+            let webview = {
+                let tabs = shared.tabs.borrow();
+                tabs.get(&tab_id).and_then(|t| t.webview.clone())
+            };
+            let Some(wv) = webview else {
+                shared.emit(EngineToShell::ElementActionResult {
+                    request_id,
+                    tab_id,
+                    ok: false,
+                    error: Some("tab has no active WebView".to_owned()),
+                });
+                return true;
+            };
+
+            let bridge_token = shared.alloc_bridge_token();
+            shared.pending_bridge_rpcs.borrow_mut().insert(
+                bridge_token,
+                PendingBridgeRpc {
+                    created_at: Instant::now(),
+                    kind: PendingBridgeRpcKind::ActOnElementRef { request_id, tab_id },
+                },
+            );
+
+            let act_expr = dom_bridge::build_act_on_ref_js(&ref_id, &frame_path, &action);
+            let js = format!(
+                "(() => {{\
+                    try {{\
+                        if (!window.__rustBrowserBridge) return JSON.stringify({{ ok: false, error: 'bridge not initialized' }});\
+                        const res = {act_expr};\
+                        if (res && typeof res.then === 'function') {{\
+                            res.then(\
+                                (resJson) => window.__rustBrowserBridge._emitDebug('act:{bridge_token}', {{ json: resJson }}),\
+                                (err) => window.__rustBrowserBridge._emitDebug('act:{bridge_token}', {{ json: JSON.stringify({{ ok: false, error: String(err) }}) }})\
+                            );\
+                            return '__ASYNC__';\
+                        }}\
+                        return typeof res === 'string' ? res : JSON.stringify({{ ok: false, error: 'unexpected actOnRef result' }});\
+                    }} catch (err) {{\
+                        return JSON.stringify({{ ok: false, error: String(err) }});\
+                    }}\
+                }})()"
+            );
+            let shared_cb = shared.clone();
+            wv.evaluate_javascript(js, move |res| {
+                shared_cb.resolve_bridge_rpc_sync(bridge_token, res);
+            });
+        }
+        ShellToEngine::WaitSettled {
+            request_id,
+            tab_id,
+            options,
+        } => {
+            let has_webview = shared
+                .tabs
+                .borrow()
+                .get(&tab_id)
+                .is_some_and(|t| t.webview.is_some());
+            if !has_webview {
+                shared.emit(EngineToShell::SettledResult {
+                    request_id,
+                    tab_id,
+                    settled: false,
+                    inflight_requests: 0,
+                    elapsed_ms: 0,
+                });
+                return true;
+            }
+            let now = Instant::now();
+            shared.pending_wait_settled.borrow_mut().push(PendingWaitSettled {
+                request_id,
+                tab_id,
+                options,
+                started_at: now,
+                deadline: now + Duration::from_millis(options.timeout_ms),
+                probe_in_flight: false,
+                last_probe_at: None,
+                last_inflight: shared.pending_loads_for_tab(tab_id),
+            });
+            shared.poll_wait_settled(now);
+        }
+        ShellToEngine::QueryStorage { request_id, tab_id } => {
+            let (webview, last_url) = {
+                let tabs = shared.tabs.borrow();
+                match tabs.get(&tab_id) {
+                    Some(t) => (t.webview.clone(), t.last_url.clone()),
+                    None => (None, String::new()),
+                }
+            };
+            let current_url = webview
+                .as_ref()
+                .and_then(|wv| wv.url())
+                .or_else(|| Url::parse(&last_url).ok());
+            let cookies: Vec<CookieRecord> = match current_url.as_ref() {
+                Some(u) if u.scheme() == "http" || u.scheme() == "https" => servo
+                    .site_data_manager()
+                    .cookies_for_url(u.clone(), CookieSource::HTTP)
+                    .into_iter()
+                    .map(|c| CookieRecord {
+                        name: c.name().to_owned(),
+                        value: c.value().to_owned(),
+                        domain: c.domain().unwrap_or_default().to_owned(),
+                        path: c.path().unwrap_or("/").to_owned(),
+                        http_only: c.http_only().unwrap_or(false),
+                        secure: c.secure().unwrap_or(false),
+                        same_site: c.same_site().map(|s| s.to_string()),
+                        expires_epoch_secs: c.expires_datetime().map(|dt| dt.unix_timestamp()),
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let fallback_origin = current_url
+                .as_ref()
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_default();
+
+            let Some(wv) = webview else {
+                shared.emit(EngineToShell::StorageQueried {
+                    request_id,
+                    tab_id,
+                    storage: StorageSnapshot {
+                        origin: fallback_origin,
+                        cookies,
+                        local_storage: Vec::new(),
+                        session_storage: Vec::new(),
+                    },
+                });
+                return true;
+            };
+
+            let shared_cb = shared.clone();
+            wv.evaluate_javascript(dom_bridge::build_query_web_storage_js(), move |res| {
+                #[derive(Default, Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct RawWebStorage {
+                    #[serde(default)]
+                    origin: String,
+                    #[serde(default)]
+                    local_storage: Vec<(String, String)>,
+                    #[serde(default)]
+                    session_storage: Vec<(String, String)>,
+                }
+                let parsed: RawWebStorage = match res {
+                    Ok(JSValue::String(s)) => serde_json::from_str(&s).unwrap_or_default(),
+                    _ => RawWebStorage::default(),
+                };
+                let origin = if parsed.origin.is_empty() {
+                    fallback_origin
+                } else {
+                    parsed.origin
+                };
+                shared_cb.emit(EngineToShell::StorageQueried {
+                    request_id,
+                    tab_id,
+                    storage: StorageSnapshot {
+                        origin,
+                        cookies,
+                        local_storage: parsed.local_storage,
+                        session_storage: parsed.session_storage,
+                    },
+                });
+            });
+        }
+        ShellToEngine::SetCookie {
+            request_id,
+            tab_id,
+            url,
+            cookie,
+        } => {
+            let result: Result<(), String> = (|| {
+                let parsed_url =
+                    Url::parse(&url).map_err(|e| format!("invalid cookie url '{url}': {e}"))?;
+                let header = build_cookie_header_for_servo(&cookie)?;
+                let parsed_cookie = header
+                    .parse()
+                    .map_err(|e| format!("invalid cookie attributes: {e}"))?;
+                servo
+                    .site_data_manager()
+                    .set_cookie_for_url(parsed_url, parsed_cookie, None);
+                Ok(())
+            })();
+            shared.emit(EngineToShell::CookieOpResult {
+                request_id,
+                tab_id,
+                ok: result.is_ok(),
+                error: result.err(),
+            });
+        }
+        ShellToEngine::DeleteCookies {
+            request_id,
+            tab_id,
+            url,
+            name,
+        } => {
+            let result: Result<(), String> = if url.is_none() && name.is_none() {
+                servo.site_data_manager().clear_cookies(None);
+                Ok(())
+            } else {
+                let fallback_url = shared
+                    .tabs
+                    .borrow()
+                    .get(&tab_id)
+                    .and_then(|t| t.webview.as_ref().and_then(|w| w.url()).or_else(|| Url::parse(&t.last_url).ok()));
+                let target_url = match url.as_deref() {
+                    Some(raw) => Url::parse(raw)
+                        .map_err(|e| format!("invalid cookie url '{raw}': {e}")),
+                    None => fallback_url
+                        .ok_or_else(|| "no URL available for DeleteCookies".to_owned()),
+                };
+                match target_url {
+                    Ok(parsed_url) => {
+                        let existing = servo
+                            .site_data_manager()
+                            .cookies_for_url(parsed_url.clone(), CookieSource::HTTP);
+                        for existing_cookie in existing {
+                            if name.as_deref().is_none_or(|n| existing_cookie.name() == n) {
+                                let mut removal = format!(
+                                    "{}=; Path={}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                                    existing_cookie.name(),
+                                    existing_cookie.path().unwrap_or("/")
+                                );
+                                if existing_cookie.http_only() == Some(true) {
+                                    removal.push_str("; HttpOnly");
+                                }
+                                if existing_cookie.secure() == Some(true) {
+                                    removal.push_str("; Secure");
+                                }
+                                if let Ok(parsed_removal) = removal.parse() {
+                                    servo.site_data_manager().set_cookie_for_url(
+                                        parsed_url.clone(),
+                                        parsed_removal,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            shared.emit(EngineToShell::CookieOpResult {
+                request_id,
+                tab_id,
+                ok: result.is_ok(),
+                error: result.err(),
+            });
+        }
+        ShellToEngine::ClearStorage {
+            request_id,
+            tab_id,
+            origin,
+        } => {
+            let (webview, last_url) = {
+                let tabs = shared.tabs.borrow();
+                match tabs.get(&tab_id) {
+                    Some(t) => (t.webview.clone(), t.last_url.clone()),
+                    None => (None, String::new()),
+                }
+            };
+            let site_host = origin
+                .as_deref()
+                .and_then(|o| Url::parse(o).ok().or_else(|| Url::parse(&format!("https://{o}")).ok()))
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .or_else(|| Url::parse(&last_url).ok().and_then(|u| u.host_str().map(str::to_owned)));
+            if let Some(host) = site_host.as_deref() {
+                servo
+                    .site_data_manager()
+                    .clear_site_data(&[host], StorageType::all());
+            } else if origin.is_none() {
+                servo.site_data_manager().clear_cookies(None);
+            }
+            if let Some(wv) = webview {
+                wv.evaluate_javascript(
+                    "try { window.localStorage && localStorage.clear(); window.sessionStorage && sessionStorage.clear(); } catch (_) {}",
+                    |_| {},
+                );
+            }
+            shared.emit(EngineToShell::CookieOpResult {
+                request_id,
+                tab_id,
+                ok: true,
+                error: None,
+            });
+        }
+        ShellToEngine::SetNetworkIntercepts { rules } => {
+            *shared.network_intercepts.borrow_mut() = rules.clone();
+            for tab in shared.tabs.borrow_mut().values_mut() {
+                tab.dom_bridge.set_network_intercepts(rules.clone());
+            }
+        }
+        ShellToEngine::FillCredential { tab_id, payload } => {
+            let maybe = shared
+                .tabs
+                .borrow()
+                .get(&tab_id)
+                .map(|t| (t.autofill_nonce.clone(), t.webview.clone()));
+            if let Some((autofill_nonce, Some(wv))) = maybe {
+                let js = form_detector::build_fill_credential_script(&autofill_nonce, &payload);
+                wv.evaluate_javascript(js, |_| {});
+                if shared.active_tab_id.get() == Some(tab_id) {
+                    shared.needs_present.set(true);
+                }
+            }
+        }
+        ShellToEngine::SetElementPickerActive { tab_id, active } => {
+            shared
+                .devtools_bridge
+                .borrow_mut()
+                .set_element_picker_active(tab_id, active);
+            if let Some(wv) = shared
+                .tabs
+                .borrow()
+                .get(&tab_id)
+                .and_then(|t| t.webview.clone())
+            {
+                wv.evaluate_javascript(devtools_bridge::build_picker_suppression_script(active), |_| {});
+            }
+        }
+        ShellToEngine::PickElementAt {
+            request_id,
+            tab_id,
+            x,
+            y,
+        } => {
+            let dispatch = shared.devtools_bridge.borrow_mut().schedule_pick_at(
+                tab_id,
+                request_id,
+                x,
+                y,
+                Instant::now(),
+            );
+            if let PickDispatch::DispatchNow { request_id, x, y } = dispatch {
+                shared.dispatch_pick_element_at(tab_id, Some(request_id), x, y, true);
+            }
+        }
+        ShellToEngine::ResolveWebAuthn { response } => {
+            let target_tab_id = shared
+                .pending_webauthn_tabs
+                .borrow_mut()
+                .remove(&response.request_id)
+                .or_else(|| shared.active_tab_id.get());
+            if let Some(tab_id) = target_tab_id {
+                let maybe = shared
+                    .tabs
+                    .borrow()
+                    .get(&tab_id)
+                    .map(|t| (t.webauthn_nonce.clone(), t.webview.clone()));
+                if let Some((webauthn_nonce, Some(wv))) = maybe {
+                    let js =
+                        form_detector::build_resolve_webauthn_script(&webauthn_nonce, &response);
+                    wv.evaluate_javascript(js, |_| {});
+                }
+            }
+        }
+        ShellToEngine::EnableDevtools { enabled } => {
+            shared.devtools_bridge.borrow().set_devtools_enabled(enabled);
+        }
+        ShellToEngine::SetAccessibilityActive { tab_id, active } => {
+            let webview = {
+                let mut tabs = shared.tabs.borrow_mut();
+                let Some(tab) = tabs.get_mut(&tab_id) else {
+                    return true;
+                };
+                tab.dom_bridge.accessibility_active = active;
+                tab.webview.clone()
+            };
+            if let Some(wv) = webview {
+                wv.set_accessibility_active(active);
+            }
+        }
     }
     true
 }
@@ -1737,6 +3447,11 @@ fn create_or_replace_tab(
     };
 
     let eme_nonce = Uuid::new_v4().simple().to_string();
+    let bridge_nonce = Uuid::new_v4().simple().to_string();
+    let autofill_nonce = Uuid::new_v4().simple().to_string();
+    let webauthn_nonce = Uuid::new_v4().simple().to_string();
+    let mut dom_bridge = DomBridgeState::new(bridge_nonce);
+    dom_bridge.set_network_intercepts(shared.network_intercepts.borrow().clone());
     let url_str = parsed_url.to_string();
     let initial_nav = NavigationState {
         url: url_str.clone(),
@@ -1756,9 +3471,13 @@ fn create_or_replace_tab(
         muted: default_muted,
         suspended: false,
         constellation_ready: false,
+        awaiting_nav_start: false,
         pending_navigation: None,
         pending_popup_parent: None,
         eme_nonce,
+        autofill_nonce,
+        webauthn_nonce,
+        dom_bridge,
         top_level_url: (parsed_url.scheme() == "http" || parsed_url.scheme() == "https")
             .then(|| url_str.clone()),
         last_url: url_str,
@@ -1812,7 +3531,17 @@ fn build_webview_for_tab(
     url: Url,
     is_active: bool,
 ) {
-    let (viewport, theme, eme_nonce, muted, zoom_factor) = {
+    let (
+        viewport,
+        theme,
+        eme_nonce,
+        bridge_nonce,
+        autofill_nonce,
+        webauthn_nonce,
+        ax_active,
+        muted,
+        zoom_factor,
+    ) = {
         let tabs = shared.tabs.borrow();
         let Some(tab) = tabs.get(&tab_id) else {
             return;
@@ -1821,6 +3550,10 @@ fn build_webview_for_tab(
             tab.viewport,
             tab.theme,
             tab.eme_nonce.clone(),
+            tab.dom_bridge.bridge_nonce.clone(),
+            tab.autofill_nonce.clone(),
+            tab.webauthn_nonce.clone(),
+            tab.dom_bridge.accessibility_active,
             tab.muted,
             tab.zoom_factor,
         )
@@ -1831,6 +3564,18 @@ fn build_webview_for_tab(
     ucm.add_script(eme_script);
     let document_all_script = Rc::new(UserScript::from(build_compat_document_all_script()));
     ucm.add_script(document_all_script);
+    let dom_bridge_script = Rc::new(UserScript::from(dom_bridge::build_dom_bridge_userscript(
+        &bridge_nonce,
+    )));
+    ucm.add_script(dom_bridge_script);
+    let form_detector_script = Rc::new(UserScript::from(
+        form_detector::build_form_detector_userscript(&autofill_nonce),
+    ));
+    ucm.add_script(form_detector_script);
+    let webauthn_script = Rc::new(UserScript::from(form_detector::build_webauthn_hook_script(
+        &webauthn_nonce,
+    )));
+    ucm.add_script(webauthn_script);
 
     let mute_script = if muted {
         let script = Rc::new(UserScript::from(build_mute_script(true)));
@@ -1873,6 +3618,9 @@ fn build_webview_for_tab(
         .build();
 
     webview.notify_theme_change(map_theme(theme));
+    if ax_active {
+        webview.set_accessibility_active(true);
+    }
     if (zoom_factor - 1.0).abs() > f32::EPSILON {
         webview.set_page_zoom(zoom_factor);
     }
@@ -1904,6 +3652,7 @@ fn close_tab(shared: &Rc<SharedEngineState>, tab_id: TabId) {
     {
         shared.webview_to_tab.borrow_mut().remove(&wv.id());
     }
+    shared.cleanup_tab_pending_rpcs(tab_id);
 
     if shared.active_tab_id.get() == Some(tab_id) {
         let next = {
@@ -2104,9 +3853,13 @@ fn navigate_tab(shared: &Rc<SharedEngineState>, tab_id: TabId, raw_url: &str) {
         tab.last_url = url_str;
         if tab.webview.is_some() && !tab.constellation_ready {
             tab.pending_navigation = Some(parsed.clone());
+            tab.awaiting_nav_start = true;
             (None, false)
+        } else if tab.constellation_ready && tab.webview.is_some() {
+            tab.awaiting_nav_start = true;
+            (tab.webview.clone(), true)
         } else {
-            (tab.webview.clone(), tab.constellation_ready)
+            (None, false)
         }
     };
 
@@ -2399,6 +4152,9 @@ fn apply_context_menu_action(
             if let Some((Some(webview), target)) = maybe
                 && webview.can_go_back()
             {
+                if let Some(tab) = shared.tabs.borrow_mut().get_mut(&tab_id) {
+                    tab.awaiting_nav_start = true;
+                }
                 if let Some(target_url) = target {
                     shared.fetch_and_swap_cosmetic_for_url(tab_id, &target_url);
                 }
@@ -2416,6 +4172,9 @@ fn apply_context_menu_action(
             if let Some((Some(webview), target)) = maybe
                 && webview.can_go_forward()
             {
+                if let Some(tab) = shared.tabs.borrow_mut().get_mut(&tab_id) {
+                    tab.awaiting_nav_start = true;
+                }
                 if let Some(target_url) = target {
                     shared.fetch_and_swap_cosmetic_for_url(tab_id, &target_url);
                 }
@@ -2428,8 +4187,12 @@ fn apply_context_menu_action(
                 tabs.get_mut(&tab_id).map(|t| {
                     if !t.constellation_ready && t.pending_navigation.is_none() {
                         t.pending_navigation = Url::parse(&t.last_url).ok();
+                        t.awaiting_nav_start = true;
                         (None, t.last_url.clone())
                     } else {
+                        if t.webview.is_some() {
+                            t.awaiting_nav_start = true;
+                        }
                         (t.webview.clone(), t.last_url.clone())
                     }
                 })
@@ -2490,6 +4253,19 @@ fn apply_context_menu_action(
 }
 
 fn apply_tab_input(shared: &Rc<SharedEngineState>, tab_id: TabId, event: InputEvent) {
+    if shared.devtools_bridge.borrow().is_element_picker_active(tab_id) {
+        match event {
+            InputEvent::PointerDown { x, y, .. } => {
+                shared.dispatch_pick_element_at(tab_id, None, x, y, false);
+                return;
+            }
+            InputEvent::PointerUp { .. } => {
+                return;
+            }
+            _ => {}
+        }
+    }
+
     let (webview, scale_factor) = {
         let tabs = shared.tabs.borrow();
         let Some(tab) = tabs.get(&tab_id) else {
@@ -3035,13 +4811,14 @@ fn build_compat_document_all_script() -> &'static str {
 #[must_use]
 pub fn build_eme_hook_script(nonce: &str) -> String {
     let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_owned());
+    let eme_marker = dom_bridge::EME_MARKER_PREFIX;
     format!(
         "(() => {{\
             const emitDebug = (typeof console !== 'undefined' && typeof console.debug === 'function')\
                 ? console.debug.bind(console)\
                 : (() => {{}});\
             const nonce = {nonce_json};\
-            const marker = '{EME_MARKER_PREFIX}';\
+            const marker = '{eme_marker}';\
             if (typeof window !== 'undefined' && !window.__rustBrowserEmeInstalled) {{\
                 Object.defineProperty(window, '__rustBrowserEmeInstalled', {{ value: true, configurable: false }});\
                 const emeHook = function(keySystem, _supportedConfigurations) {{\
@@ -3231,6 +5008,127 @@ fn encode_servo_image_as_png(image: &servo::Image) -> Option<Vec<u8>> {
         .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
         .ok()?;
     Some(png)
+}
+
+fn parse_eval_envelope(raw: &str) -> std::result::Result<String, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct EvalEnvelope {
+        ok: bool,
+        #[serde(default)]
+        value_json: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    }
+
+    match serde_json::from_str::<EvalEnvelope>(raw) {
+        Ok(env) if env.ok => Ok(env.value_json.unwrap_or_else(|| "null".to_owned())),
+        Ok(env) => Err(env.error.unwrap_or_else(|| "JS evaluation failed".to_owned())),
+        Err(_) => Ok(serde_json::to_string(raw).unwrap_or_else(|_| "null".to_owned())),
+    }
+}
+
+fn parse_act_result_json(raw: &str) -> (bool, Option<String>) {
+    #[derive(Deserialize)]
+    struct ActResult {
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    match serde_json::from_str::<ActResult>(raw) {
+        Ok(parsed) => (parsed.ok, parsed.error),
+        Err(err) => (false, Some(format!("invalid actOnRef payload: {err}"))),
+    }
+}
+
+fn sanitize_cookie_attr(raw: &str) -> std::result::Result<&str, String> {
+    if raw.chars().any(|c| matches!(c, ';' | '\r' | '\n' | '\0')) {
+        return Err("cookie attribute contains forbidden control or ';' character".to_owned());
+    }
+    Ok(raw)
+}
+
+fn build_cookie_header_for_servo(cookie: &CookieRecord) -> std::result::Result<String, String> {
+    if cookie.name.is_empty()
+        || cookie
+            .name
+            .chars()
+            .any(|c| matches!(c, '=' | ';' | '\r' | '\n' | '\0'))
+    {
+        return Err(format!("invalid cookie name '{}'", cookie.name));
+    }
+    if cookie
+        .value
+        .chars()
+        .any(|c| matches!(c, ';' | '\r' | '\n' | '\0'))
+    {
+        return Err("cookie value contains forbidden character".to_owned());
+    }
+
+    let mut header = format!("{}={}", cookie.name, cookie.value);
+    if !cookie.domain.is_empty() {
+        let dom = sanitize_cookie_attr(&cookie.domain)?;
+        header.push_str(&format!("; Domain={dom}"));
+    }
+    if !cookie.path.is_empty() {
+        let path = sanitize_cookie_attr(&cookie.path)?;
+        header.push_str(&format!("; Path={path}"));
+    }
+    if cookie.http_only {
+        header.push_str("; HttpOnly");
+    }
+    if cookie.secure {
+        header.push_str("; Secure");
+    }
+    if let Some(ss) = &cookie.same_site {
+        match ss.trim().to_ascii_lowercase().as_str() {
+            "strict" => header.push_str("; SameSite=Strict"),
+            "lax" => header.push_str("; SameSite=Lax"),
+            "none" => header.push_str("; SameSite=None"),
+            _ => {}
+        }
+    }
+    if let Some(expires_epoch_secs) = cookie.expires_epoch_secs {
+        header.push_str(&format!("; Expires={}", format_http_date(expires_epoch_secs)));
+    }
+    Ok(header)
+}
+
+/// Formats a Unix epoch timestamp (seconds) as an RFC 7231 / IMF-fixdate string for `Expires=`.
+fn format_http_date(epoch_secs: i64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let clamped = epoch_secs.clamp(0, 253_402_300_799);
+    let days_since_epoch = clamped.div_euclid(86_400);
+    let sec_of_day = clamped.rem_euclid(86_400);
+    let hour = sec_of_day / 3_600;
+    let minute = (sec_of_day % 3_600) / 60;
+    let second = sec_of_day % 60;
+
+    let weekday = DAYS[(days_since_epoch.rem_euclid(7)) as usize];
+    // Howard Hinnant civil_from_days algorithm (epoch 1970-01-01 -> +719468).
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let month_name = MONTHS[(m - 1) as usize];
+
+    format!("{weekday}, {d:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT")
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// In-process single-tab adapter implementing `browser_core::EngineBackend` for library/test callers.
@@ -3817,6 +5715,7 @@ mod tests {
             container_dir: Some(provided.path().to_path_buf()),
             ephemeral: true,
             proxy_port: None,
+            mute_audio: false,
             sandbox_self_test: false,
         };
         let (owned_tmp, active_dir, cache_path, cache_size) =
@@ -3863,5 +5762,53 @@ mod tests {
         for evt in ["'play'", "'playing'", "'loadedmetadata'", "'volumechange'"] {
             assert!(script.contains(evt), "missing capture listener for {evt}");
         }
+    }
+
+    #[test]
+    fn cookie_header_builder_formats_httponly_secure_samesite_and_expires() {
+        let cookie = CookieRecord {
+            name: "sid".to_owned(),
+            value: "abc123".to_owned(),
+            domain: "example.org".to_owned(),
+            path: "/app".to_owned(),
+            http_only: true,
+            secure: true,
+            same_site: Some("Lax".to_owned()),
+            expires_epoch_secs: Some(1_700_000_000),
+        };
+        let header = build_cookie_header_for_servo(&cookie).expect("valid cookie");
+        assert!(header.contains("sid=abc123"));
+        assert!(header.contains("Domain=example.org"));
+        assert!(header.contains("Path=/app"));
+        assert!(header.contains("HttpOnly"));
+        assert!(header.contains("Secure"));
+        assert!(header.contains("SameSite=Lax"));
+        assert!(header.contains("Expires=Tue, 14 Nov 2023 22:13:20 GMT"));
+
+        let bad = CookieRecord {
+            name: "bad;name".to_owned(),
+            ..cookie
+        };
+        assert!(build_cookie_header_for_servo(&bad).is_err());
+    }
+
+    #[test]
+    fn eval_and_act_envelope_parsers_handle_ok_and_errors() {
+        assert_eq!(
+            parse_eval_envelope(r#"{"ok":true,"valueJson":"42"}"#),
+            Ok("42".to_owned())
+        );
+        assert_eq!(
+            parse_eval_envelope(r#"{"ok":false,"error":"ReferenceError"}"#),
+            Err("ReferenceError".to_owned())
+        );
+        assert_eq!(
+            parse_act_result_json(r#"{"ok":true,"error":null}"#),
+            (true, None)
+        );
+        assert_eq!(
+            parse_act_result_json(r#"{"ok":false,"error":"missing"}"#),
+            (false, Some("missing".to_owned()))
+        );
     }
 }

@@ -114,7 +114,7 @@ mod macos {
     use objc2_quartz_core::{
         CALayer, CATransaction, CATransform3D, CATransform3DIdentity, kCAGravityResize,
     };
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::ops::Range;
     use std::ptr::NonNull;
@@ -187,10 +187,26 @@ mod macos {
                 false
             }
 
+            #[unsafe(method(setFrame:))]
+            fn set_frame(&self, frame: NSRect) {
+                unsafe {
+                    let _: () = msg_send![super(self), setFrame: frame];
+                }
+                self.sync_content_layer_frame();
+            }
+
             #[unsafe(method(setFrameSize:))]
             fn set_frame_size(&self, new_size: NSSize) {
                 unsafe {
                     let _: () = msg_send![super(self), setFrameSize: new_size];
+                }
+                self.sync_content_layer_frame();
+            }
+
+            #[unsafe(method(setBoundsSize:))]
+            fn set_bounds_size(&self, new_size: NSSize) {
+                unsafe {
+                    let _: () = msg_send![super(self), setBoundsSize: new_size];
                 }
                 self.sync_content_layer_frame();
             }
@@ -660,6 +676,10 @@ mod macos {
         content_layer: Retained<CALayer>,
         /// Keeps the currently presented `IOSurface` retained while Core Animation displays it.
         current_surface: RefCell<Option<SharedIosurface>>,
+        last_bounds: Cell<Option<(f64, f64, f64, f64)>>,
+        last_scale_factor: Cell<Option<f32>>,
+        last_y_flipped: Cell<Option<bool>>,
+        last_background: Cell<Option<RgbaColor>>,
     }
 
     impl ViewportSurfaceHost {
@@ -684,6 +704,10 @@ mod macos {
                 ns_view,
                 content_layer,
                 current_surface: RefCell::new(None),
+                last_bounds: Cell::new(None),
+                last_scale_factor: Cell::new(None),
+                last_y_flipped: Cell::new(None),
+                last_background: Cell::new(Some(RgbaColor::DARK_BG)),
             })
         }
 
@@ -738,36 +762,100 @@ mod macos {
         }
 
         /// Presents a zero-copy `32BGRA` `IOSurface` frame onto the child `content_layer`
-        /// inside a disabled-actions `CATransaction`, applying a Y-flip transform when
-        /// `frame.meta.y_flipped` is true without touching the root backing layer.
-        pub fn present_frame(&self, frame: &ReceivedSurfaceFrame, cx: &mut App) {
+        /// inside a disabled-actions `CATransaction` without touching GPUI chrome or calling
+        /// `NativeView::set_background` unless the background color actually changed.
+        ///
+        /// Returns `true` if `frame.meta.background` changed since the previous frame.
+        pub fn present_surface_only(&self, frame: &ReceivedSurfaceFrame) -> bool {
+            let bounds = self.ns_view.bounds();
+            let scale = f64::from(frame.meta.scale_factor).max(1.0);
+            let surf_w = f64::from(frame.meta.physical_width) / scale;
+            let surf_h = f64::from(frame.meta.physical_height) / scale;
+            let target_frame = if surf_w <= 0.0
+                || surf_h <= 0.0
+                || ((bounds.size.width - surf_w).abs() <= 2.0
+                    && (bounds.size.height - surf_h).abs() <= 2.0)
+            {
+                bounds
+            } else {
+                // Keep 1:1 non-stretched aspect pinned to top edge of non-flipped NSView until bounds catch up.
+                NSRect::new(
+                    NSPoint::new(
+                        bounds.origin.x,
+                        bounds.origin.y + (bounds.size.height - surf_h),
+                    ),
+                    NSSize::new(surf_w, surf_h),
+                )
+            };
+
+            let target_key = (
+                target_frame.origin.x,
+                target_frame.origin.y,
+                target_frame.size.width,
+                target_frame.size.height,
+            );
+            let current_layer_frame = self.content_layer.frame();
+            let current_key = (
+                current_layer_frame.origin.x,
+                current_layer_frame.origin.y,
+                current_layer_frame.size.width,
+                current_layer_frame.size.height,
+            );
+            let frame_changed = self.last_bounds.get() != Some(target_key) || current_key != target_key;
+            let scale_changed = self.last_scale_factor.get() != Some(frame.meta.scale_factor);
+            let flip_changed = self.last_y_flipped.get() != Some(frame.meta.y_flipped);
+
             CATransaction::begin();
             CATransaction::setDisableActions(true);
 
-            self.content_layer.setFrame(self.ns_view.bounds());
+            if frame_changed {
+                self.content_layer.setFrame(target_frame);
+                self.last_bounds.set(Some(target_key));
+            }
+
             let contents_ptr = frame.surface.as_raw_ptr().cast::<AnyObject>();
             // SAFETY: `IOSurfaceRef` is a valid CoreFoundation/Objective-C object accepted by
             // `CALayer.setContents:` on macOS; `self.current_surface` keeps it retained.
             unsafe {
                 let _: () = msg_send![&*self.content_layer, setContents: contents_ptr];
             }
-            self.content_layer
-                .setContentsScale(f64::from(frame.meta.scale_factor));
-            let transform = if frame.meta.y_flipped {
-                CATransform3D::new_scale(1.0, -1.0, 1.0)
-            } else {
-                // SAFETY: `CATransform3DIdentity` is a static QuartzCore constant.
-                unsafe { CATransform3DIdentity }
-            };
-            self.content_layer.setTransform(transform);
+
+            if scale_changed {
+                self.content_layer
+                    .setContentsScale(f64::from(frame.meta.scale_factor));
+                self.last_scale_factor.set(Some(frame.meta.scale_factor));
+            }
+            if flip_changed {
+                let transform = if frame.meta.y_flipped {
+                    CATransform3D::new_scale(1.0, -1.0, 1.0)
+                } else {
+                    // SAFETY: `CATransform3DIdentity` is a static QuartzCore constant.
+                    unsafe { CATransform3DIdentity }
+                };
+                self.content_layer.setTransform(transform);
+                self.last_y_flipped.set(Some(frame.meta.y_flipped));
+            }
 
             CATransaction::commit();
 
             // Retain the new surface before releasing the previous one so Core Animation never sees
             // a dangling backing store during the swap.
             *self.current_surface.borrow_mut() = Some(frame.surface.clone());
-            self.native_view
-                .set_background(rgba_to_hsla(frame.meta.background), cx);
+
+            self.last_background.get() != Some(frame.meta.background)
+        }
+
+        /// Presents a zero-copy `32BGRA` `IOSurface` frame onto the child `content_layer`
+        /// inside a disabled-actions `CATransaction`, applying a Y-flip transform when
+        /// `frame.meta.y_flipped` is true without forcing GPUI chrome invalidation unless
+        /// the page background color actually changed.
+        pub fn present_frame(&self, frame: &ReceivedSurfaceFrame, cx: &mut App) {
+            let bg_changed = self.present_surface_only(frame);
+            if bg_changed {
+                self.last_background.set(Some(frame.meta.background));
+                self.native_view
+                    .set_background(rgba_to_hsla(frame.meta.background), cx);
+            }
         }
     }
 }
@@ -779,8 +867,10 @@ pub use macos::ViewportSurfaceHost;
 #[cfg(not(target_os = "macos"))]
 pub struct ViewportSurfaceHost {
     focus_handle: FocusHandle,
+    #[allow(dead_code)]
     input_sink: Arc<Mutex<Option<ViewportInputCallback>>>,
     gesture_sink: Arc<Mutex<Option<ViewportGestureCallback>>>,
+    #[allow(dead_code)]
     context_menu_sink: Arc<Mutex<Option<ViewportContextMenuCallback>>>,
 }
 
@@ -834,6 +924,11 @@ impl ViewportSurfaceHost {
     #[must_use]
     pub fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn present_surface_only(&self, _meta: &browser_core::RenderedFrameMeta) -> bool {
+        false
     }
 
     pub fn present_frame(&self, _meta: &browser_core::RenderedFrameMeta, _cx: &mut App) {}

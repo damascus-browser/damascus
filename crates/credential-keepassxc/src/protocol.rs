@@ -6,7 +6,35 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_opt_u32_or_str<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("errorCode out of u32 range")),
+        Some(serde_json::Value::String(s)) => {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                s.trim()
+                    .parse::<u32>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected errorCode integer or string, got {other}"
+        ))),
+    }
+}
 
 /// Outer encrypted wire envelope exchanged over the KeePassXC Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +50,30 @@ pub struct EncryptedEnvelope {
     /// Optional flag asking KeePassXC to prompt the user to unlock the database.
     #[serde(rename = "triggerUnlock", skip_serializing_if = "Option::is_none")]
     pub trigger_unlock: Option<String>,
+}
+
+/// Incoming server envelope from KeePassXC (supports both encrypted payloads and
+/// unencrypted error responses, as well as omitted `clientID` on server replies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerResponseEnvelope {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    #[serde(rename = "clientID", default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(
+        rename = "errorCode",
+        default,
+        deserialize_with = "deserialize_opt_u32_or_str"
+    )]
+    pub error_code: Option<u32>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// Database association identifier + shared identification public key.
@@ -44,6 +96,9 @@ pub enum KeePassXcRequest {
         #[serde(rename = "clientID")]
         client_id: String,
     },
+    /// Queries the active database's SHA-256 hash (also probes whether the vault is unlocked).
+    #[serde(rename = "get-databasehash")]
+    GetDatabaseHash,
     /// Associates this browser with the active KeePassXC database.
     #[serde(rename = "associate")]
     Associate {
@@ -95,6 +150,98 @@ pub enum KeePassXcRequest {
         origin: String,
         keys: Vec<AssociationKey>,
     },
+}
+
+/// Unencrypted `change-public-keys` handshake response from KeePassXC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangePublicKeysResponse {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(rename = "publicKey", default)]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    #[serde(default)]
+    pub success: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(
+        rename = "errorCode",
+        default,
+        deserialize_with = "deserialize_opt_u32_or_str"
+    )]
+    pub error_code: Option<u32>,
+}
+
+/// Decrypted `get-databasehash` response payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetDatabaseHashResponse {
+    #[serde(default)]
+    pub hash: Option<String>,
+    #[serde(default)]
+    pub success: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// Decrypted `associate` response payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssociateResponse {
+    #[serde(default)]
+    pub hash: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub success: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// Decrypted `test-associate` response payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestAssociateResponse {
+    #[serde(default)]
+    pub hash: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub success: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// Decrypted `set-login` response payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetLoginResponse {
+    #[serde(default)]
+    pub count: Option<usize>,
+    #[serde(default)]
+    pub hash: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub success: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// Common decrypted error fields returned inside KeePassXC JSON payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct KeePassXcErrorFields {
+    #[serde(default)]
+    pub success: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(
+        rename = "errorCode",
+        default,
+        deserialize_with = "deserialize_opt_u32_or_str"
+    )]
+    pub error_code: Option<u32>,
 }
 
 /// Login entry returned inside a `get-logins` response.
@@ -207,6 +354,10 @@ mod tests {
                 "change-public-keys",
             ),
             (
+                KeePassXcRequest::GetDatabaseHash,
+                "get-databasehash",
+            ),
+            (
                 KeePassXcRequest::Associate {
                     key: "session_pub".to_owned(),
                     id_key: "id_pub".to_owned(),
@@ -297,5 +448,17 @@ mod tests {
             Some(KeePassXcErrorCode::PasskeysError)
         );
         assert_eq!(KeePassXcErrorCode::from_code(999), None);
+
+        let err_str: ServerResponseEnvelope = serde_json::from_str(
+            r#"{"action":"get-databasehash","error":"Database not opened","errorCode":"1"}"#,
+        )
+        .expect("parse string errorCode");
+        assert_eq!(err_str.error_code, Some(1));
+
+        let err_num: ServerResponseEnvelope = serde_json::from_str(
+            r#"{"action":"get-logins","error":"No logins found","errorCode":15}"#,
+        )
+        .expect("parse numeric errorCode");
+        assert_eq!(err_num.error_code, Some(15));
     }
 }

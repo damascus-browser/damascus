@@ -45,9 +45,9 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 const FAMILY_AFFINITY_TTL: Duration = Duration::from_secs(300);
 const MAX_AFFINITY_ENTRIES: usize = 4_096;
-const POOL_MAX_IDLE_PER_HOST: usize = 8;
+const POOL_MAX_IDLE_PER_HOST: usize = 16;
 const POOL_MAX_HOSTS: usize = 256;
-const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+const POOL_IDLE_TTL: Duration = Duration::from_secs(90);
 
 /// IP address family used for RFC 8305 Happy Eyeballs racing and eTLD+1 affinity caching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +158,7 @@ impl UpstreamPool {
                 continue;
             }
             if is_socket_idle_healthy(&entry.stream) {
+                let _ = entry.stream.set_nodelay(true);
                 if queue.is_empty() {
                     guard.remove(&key);
                 }
@@ -426,6 +427,7 @@ struct ParsedHttpRequest {
     target: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    was_chunked: bool,
 }
 
 async fn handle_client(
@@ -433,32 +435,68 @@ async fn handle_client(
     state: Arc<ProxyState>,
     bound_container: Option<ContainerId>,
 ) -> Result<()> {
-    let req = match read_http_request(&mut client).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return Ok(()),
-        Err(err) => {
-            let _ = client
-                .write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
-            let _ = client.shutdown().await;
-            return Err(err);
+    let _ = client.set_nodelay(true);
+    let mut client_buf = Vec::with_capacity(2048);
+    loop {
+        let req = match read_http_request(&mut client, &mut client_buf).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                let _ = client
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = client.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        // Dedicated container ports enforce their bound ContainerId (cannot be spoofed by headers).
+        // Shared/default port honors an internal `Proxy-Authorization: Basic <base64(container_id)>`
+        // tag (stripped before upstream forwarding).
+        let container_id = bound_container
+            .clone()
+            .or_else(|| parse_container_from_proxy_auth(&req.headers))
+            .unwrap_or_else(ContainerId::default_container);
+
+        if req.method.eq_ignore_ascii_case("CONNECT") {
+            return handle_connect(client, &req.target, state, container_id, client_buf).await;
         }
-    };
 
-    // Dedicated container ports enforce their bound ContainerId (cannot be spoofed by headers).
-    // Shared/default port honors an internal `Proxy-Authorization: Basic <base64(container_id)>`
-    // tag (stripped before upstream forwarding).
-    let container_id = bound_container
-        .or_else(|| parse_container_from_proxy_auth(&req.headers))
-        .unwrap_or_else(ContainerId::default_container);
-
-    if req.method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(client, &req.target, state, container_id).await
-    } else {
-        handle_plain_http(client, req, state, container_id).await
+        let client_wants_keep_alive = client_requests_keep_alive(&req.headers);
+        let keep_open =
+            handle_plain_http(&mut client, req, &state, container_id, client_wants_keep_alive)
+                .await?;
+        if !keep_open {
+            let _ = client.shutdown().await;
+            return Ok(());
+        }
     }
+}
+
+fn client_requests_keep_alive(headers: &[(String, String)]) -> bool {
+    for name in ["connection", "proxy-connection"] {
+        for (_, val) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            if val
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+            {
+                return false;
+            }
+        }
+    }
+    for name in ["connection", "proxy-connection"] {
+        for (_, val) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            if val
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("keep-alive"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_container_from_proxy_auth(headers: &[(String, String)]) -> Option<ContainerId> {
@@ -482,6 +520,7 @@ async fn handle_connect(
     target: &str,
     state: Arc<ProxyState>,
     container_id: ContainerId,
+    buffered_client_bytes: Vec<u8>,
 ) -> Result<()> {
     let started = Instant::now();
     let (host, port) = match parse_host_port(target, 443) {
@@ -574,6 +613,10 @@ async fn handle_connect(
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
 
+    if !buffered_client_bytes.is_empty() {
+        upstream.write_all(&buffered_client_bytes).await?;
+    }
+
     let _ = tokio::io::copy_bidirectional_with_sizes(
         &mut client,
         &mut upstream,
@@ -585,11 +628,12 @@ async fn handle_connect(
 }
 
 async fn handle_plain_http(
-    mut client: TcpStream,
+    client: &mut TcpStream,
     req: ParsedHttpRequest,
-    state: Arc<ProxyState>,
+    state: &Arc<ProxyState>,
     container_id: ContainerId,
-) -> Result<()> {
+    client_wants_keep_alive: bool,
+) -> Result<bool> {
     let raw_url = build_request_url(&req.target, &req.headers)?;
     let parsed_url = Url::parse(&raw_url).context("invalid proxy HTTP URL")?;
     let host = parsed_url
@@ -600,7 +644,7 @@ async fn handle_plain_http(
         client
             .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await?;
-        return Ok(());
+        return Ok(false);
     }
 
     let referer = header_value(&req.headers, "referer").map(str::to_owned);
@@ -643,11 +687,17 @@ async fn handle_plain_http(
     };
 
     let decision = {
-        let mut guard = state
+        let guard = state
             .broker
-            .write()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.evaluate_request_with_options(&eval_req, false)
+    };
+
+    let client_conn_hdr = if client_wants_keep_alive {
+        "keep-alive"
+    } else {
+        "close"
     };
 
     let effective_url = match decision {
@@ -656,12 +706,12 @@ async fn handle_plain_http(
             let resp = format!(
                 "HTTP/1.1 403 Forbidden\r\n\
                  Content-Length: 0\r\n\
-                 Connection: close\r\n\
+                 Connection: {client_conn_hdr}\r\n\
                  X-Privacy-Broker: blocked\r\n\
                  X-Privacy-Block-Rule: {rule}\r\n\r\n"
             );
             client.write_all(resp.as_bytes()).await?;
-            return Ok(());
+            return Ok(client_wants_keep_alive);
         }
         PrivacyDecision::Substitute {
             status,
@@ -674,12 +724,13 @@ async fn handle_plain_http(
                 head.push_str(&format!("{k}: {v}\r\n"));
             }
             head.push_str(&format!(
-                "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                "Content-Length: {}\r\nConnection: {client_conn_hdr}\r\n\r\n",
                 body.len()
             ));
-            client.write_all(head.as_bytes()).await?;
-            client.write_all(&body).await?;
-            return Ok(());
+            let mut packet = head.into_bytes();
+            packet.extend_from_slice(&body);
+            client.write_all(&packet).await?;
+            return Ok(client_wants_keep_alive);
         }
         PrivacyDecision::RedirectSanitized { sanitized_url, .. } => {
             let sanitized = Url::parse(&sanitized_url).unwrap_or_else(|_| parsed_url.clone());
@@ -691,11 +742,10 @@ async fn handle_plain_http(
                     "HTTP/1.1 307 Temporary Redirect\r\n\
                      Location: {sanitized_url}\r\n\
                      Content-Length: 0\r\n\
-                     Connection: close\r\n\r\n"
+                     Connection: {client_conn_hdr}\r\n\r\n"
                 );
                 client.write_all(resp.as_bytes()).await?;
-                let _ = client.shutdown().await;
-                return Ok(());
+                return Ok(client_wants_keep_alive);
             }
             sanitized
         }
@@ -767,6 +817,9 @@ async fn handle_plain_http(
         if strip_yellowlist && matches!(lower.as_str(), "cookie" | "referer") {
             continue;
         }
+        if req.was_chunked && (lower == "transfer-encoding" || lower == "content-length") {
+            continue;
+        }
         if lower == "host" {
             has_host = true;
             if let Some(port) = effective_url.port() {
@@ -785,6 +838,9 @@ async fn handle_plain_http(
         } else {
             out_head.push_str(&format!("Host: {target_host}\r\n"));
         }
+    }
+    if req.was_chunked {
+        out_head.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
     }
     if preset.gpc_header {
         out_head.push_str("Sec-GPC: 1\r\n");
@@ -809,7 +865,7 @@ async fn handle_plain_http(
             Some(s) => s,
             None => {
                 from_pool = false;
-                match connect_upstream(&target_host, target_port, &resolution, &state, &container_id)
+                match connect_upstream(&target_host, target_port, &resolution, state, &container_id)
                     .await
                 {
                     Ok(s) => s,
@@ -820,18 +876,24 @@ async fn handle_plain_http(
                             msg.len()
                         );
                         client.write_all(resp.as_bytes()).await?;
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
             }
         };
 
         let write_ok = async {
-            conn.write_all(out_head.as_bytes()).await?;
-            if !req.body.is_empty() {
-                conn.write_all(&req.body).await?;
+            if req.body.is_empty() {
+                conn.write_all(out_head.as_bytes()).await
+            } else if req.body.len() <= 16 * 1024 {
+                let mut combined = Vec::with_capacity(out_head.len() + req.body.len());
+                combined.extend_from_slice(out_head.as_bytes());
+                combined.extend_from_slice(&req.body);
+                conn.write_all(&combined).await
+            } else {
+                conn.write_all(out_head.as_bytes()).await?;
+                conn.write_all(&req.body).await
             }
-            Ok::<(), std::io::Error>(())
         }
         .await;
 
@@ -841,15 +903,45 @@ async fn handle_plain_http(
         }
         write_ok?;
 
-        match read_http_response_head(&mut conn).await {
-            Ok((code, version, reason, headers, leftover)) => {
-                break (conn, code, version, reason, headers, leftover);
+        let mut resp_buf = Vec::with_capacity(4096);
+        let mut sent_1xx = false;
+        let mut interim_count = 0u8;
+        let head_res = loop {
+            match read_http_response_head_into(&mut conn, &mut resp_buf).await {
+                Ok((code, version, reason, headers)) => {
+                    if (100..200).contains(&code) && code != 101 {
+                        interim_count = interim_count.saturating_add(1);
+                        if interim_count > 8 {
+                            return Err(anyhow::anyhow!(
+                                "upstream sent too many 1xx informational responses"
+                            ));
+                        }
+                        let mut info_head = format!("HTTP/1.1 {code} {reason}\r\n");
+                        for (k, v) in &headers {
+                            info_head.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        info_head.push_str("\r\n");
+                        client.write_all(info_head.as_bytes()).await?;
+                        sent_1xx = true;
+                        continue;
+                    }
+                    break Ok((code, version, reason, headers));
+                }
+                Err(_) if from_pool && !sent_1xx => {
+                    break Err(());
+                }
+                Err(err) => return Err(err),
             }
-            Err(_) if from_pool => {
+        };
+
+        match head_res {
+            Ok((code, version, reason, headers)) => {
+                break (conn, code, version, reason, headers, resp_buf);
+            }
+            Err(()) => {
                 // Idle pooled connection was closed right as we wrote; retry with fresh socket.
                 continue;
             }
-            Err(err) => return Err(err),
         }
     };
 
@@ -866,15 +958,17 @@ async fn handle_plain_http(
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
     let is_uncompressed = header_value(&resp_headers, "content-encoding")
         .is_none_or(|ce| ce.trim().is_empty() || ce.eq_ignore_ascii_case("identity"));
+    let has_resp_te = header_value(&resp_headers, "transfer-encoding").is_some();
     let is_chunked = header_value(&resp_headers, "transfer-encoding")
         .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"));
-    let content_len = header_value(&resp_headers, "content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok());
+    let (content_len, has_resp_cl, has_conflicting_resp_cl) =
+        parse_content_length_headers(&resp_headers);
+    let has_conflicting_framing = (has_resp_te && has_resp_cl) || has_conflicting_resp_cl;
 
     if has_body && preset.html_filtering && is_html && is_uncompressed {
         let (mut resp_body, cleanly_framed) =
             read_full_http_body(&mut upstream, &resp_headers, leftover).await?;
-        if upstream_keep_alive && cleanly_framed {
+        if upstream_keep_alive && cleanly_framed && !has_conflicting_framing {
             state
                 .pool
                 .put(&container_id, &target_host, target_port, upstream);
@@ -897,6 +991,8 @@ async fn handle_plain_http(
             resp_body = filtered;
         }
 
+        let html_client_ka = client_wants_keep_alive && !has_conflicting_framing;
+        let html_conn_hdr = if html_client_ka { "keep-alive" } else { "close" };
         let mut client_head = format!("HTTP/1.1 {status_code} {reason}\r\n");
         for (k, v) in resp_headers {
             let lower = k.to_ascii_lowercase();
@@ -909,53 +1005,67 @@ async fn handle_plain_http(
             client_head.push_str(&format!("{k}: {v}\r\n"));
         }
         client_head.push_str(&format!(
-            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            "Content-Length: {}\r\nConnection: {html_conn_hdr}\r\n\r\n",
             resp_body.len()
         ));
 
-        client.write_all(client_head.as_bytes()).await?;
-        if !resp_body.is_empty() {
+        if resp_body.is_empty() {
+            client.write_all(client_head.as_bytes()).await?;
+        } else if resp_body.len() <= 64 * 1024 {
+            let mut packet = client_head.into_bytes();
+            packet.extend_from_slice(&resp_body);
+            client.write_all(&packet).await?;
+        } else {
+            client.write_all(client_head.as_bytes()).await?;
             client.write_all(&resp_body).await?;
         }
-        let _ = client.shutdown().await;
-        return Ok(());
+        return Ok(html_client_ka);
     }
 
     // Stream non-HTML / unfiltered response directly without buffering entire body in RAM
+    let client_can_keep_alive = client_wants_keep_alive
+        && !has_conflicting_framing
+        && (!has_body || is_chunked || content_len.is_some());
+    let stream_conn_hdr = if client_can_keep_alive {
+        "keep-alive"
+    } else {
+        "close"
+    };
     let mut client_head = format!("HTTP/1.1 {status_code} {reason}\r\n");
     for (k, v) in &resp_headers {
-        if k.eq_ignore_ascii_case("connection") {
+        if k.eq_ignore_ascii_case("connection")
+            || (is_chunked && k.eq_ignore_ascii_case("content-length"))
+        {
             continue;
         }
         client_head.push_str(&format!("{k}: {v}\r\n"));
     }
-    client_head.push_str("Connection: close\r\n\r\n");
+    client_head.push_str(&format!("Connection: {stream_conn_hdr}\r\n\r\n"));
     client.write_all(client_head.as_bytes()).await?;
 
     let cleanly_framed = if has_body {
-        if content_len.is_some() {
-            stream_response_body(&mut upstream, &mut client, leftover, content_len).await?
-        } else if is_chunked {
-            stream_chunked_response_body(&mut upstream, &mut client, leftover).await?
+        if is_chunked {
+            stream_chunked_response_body(&mut upstream, client, leftover).await?
+        } else if content_len.is_some() {
+            stream_response_body(&mut upstream, client, leftover, content_len).await?
         } else {
             if !leftover.is_empty() {
                 client.write_all(&leftover).await?;
             }
-            let _ = tokio::io::copy(&mut upstream, &mut client).await?;
+            let _ = tokio::io::copy(&mut upstream, client).await?;
             false
         }
     } else {
         leftover.is_empty()
     };
 
-    if upstream_keep_alive && cleanly_framed {
+    if upstream_keep_alive && cleanly_framed && !has_conflicting_framing {
         state
             .pool
             .put(&container_id, &target_host, target_port, upstream);
     }
 
-    let _ = client.shutdown().await;
-    Ok(())
+    Ok(client_can_keep_alive && cleanly_framed)
 }
 
 fn response_allows_keep_alive(http_version: u8, headers: &[(String, String)]) -> bool {
@@ -997,6 +1107,19 @@ async fn connect_upstream(
                 }
             }
         }
+    }
+
+    if ips.len() == 1 {
+        let addr = SocketAddr::new(ips[0], port);
+        let stream = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out connecting upstream {addr}"))?
+            .with_context(|| format!("failed to connect upstream {addr}"))?;
+        let _ = stream.set_nodelay(true);
+        state
+            .affinity
+            .record(container_id, host, IpFamily::from_ip(addr.ip()));
+        return Ok(stream);
     }
 
     if !ips.is_empty() {
@@ -1185,10 +1308,12 @@ fn etld_plus_one(host: &str) -> String {
     unbracketed[unbracketed.len() - last_two_len..].to_owned()
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRequest>> {
-    let mut buf = Vec::with_capacity(2048);
+async fn read_http_request(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> Result<Option<ParsedHttpRequest>> {
     let head_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
+        if let Some(pos) = find_header_end(buf) {
             break pos;
         }
         if buf.len() >= MAX_HEADER_BYTES {
@@ -1200,7 +1325,10 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
             if buf.is_empty() {
                 return Ok(None);
             }
-            bail!("unexpected EOF while reading HTTP request headers");
+            return Err(anyhow::Error::new(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading HTTP request headers",
+            )));
         }
         buf.extend_from_slice(&chunk[..n]);
     };
@@ -1227,35 +1355,114 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
         })
         .collect();
 
-    let content_len = header_value(&headers, "content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-
-    let mut body = buf[head_end..].to_vec();
-    while body.len() < content_len {
-        let mut chunk = vec![0u8; (content_len - body.len()).min(8192)];
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            break;
+    // RFC 9112 §6.3 framing validation:
+    // - Reject Transfer-Encoding + Content-Length present together.
+    // - Reject multiple differing or invalid Content-Length headers.
+    let mut te_tokens: Vec<String> = Vec::new();
+    for (_, v) in headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        for part in v.split(',') {
+            let trimmed = part.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                te_tokens.push(trimmed);
+            }
         }
-        body.extend_from_slice(&chunk[..n]);
     }
-    body.truncate(content_len);
+    let has_te = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
+
+    let mut cl_values: Vec<usize> = Vec::new();
+    for (_, v) in headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+    {
+        for part in v.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                bail!("empty Content-Length in HTTP request");
+            }
+            let parsed_len = trimmed
+                .parse::<usize>()
+                .context("invalid Content-Length in HTTP request")?;
+            cl_values.push(parsed_len);
+        }
+    }
+
+    if has_te && !cl_values.is_empty() {
+        bail!("conflicting Transfer-Encoding and Content-Length in HTTP request");
+    }
+    if cl_values.windows(2).any(|w| w[0] != w[1]) {
+        bail!("conflicting multiple Content-Length headers in HTTP request");
+    }
+
+    // Consume only the request header block; keep any trailing body + pipelined bytes in `buf`.
+    buf.drain(..head_end);
+
+    let (body, was_chunked) = if has_te {
+        if te_tokens.last().map(String::as_str) != Some("chunked")
+            || te_tokens.iter().filter(|t| t.as_str() == "chunked").count() != 1
+        {
+            bail!("unsupported Transfer-Encoding in HTTP request");
+        }
+        let decoded = read_chunked_request_body(stream, buf).await?;
+        (decoded, true)
+    } else if let Some(&content_len) = cl_values.first() {
+        while buf.len() < content_len {
+            let mut chunk = vec![0u8; (content_len - buf.len()).min(8192)];
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(anyhow::Error::new(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading HTTP request body",
+                )));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body: Vec<u8> = buf.drain(..content_len).collect();
+        (body, false)
+    } else {
+        (Vec::new(), false)
+    };
 
     Ok(Some(ParsedHttpRequest {
         method,
         target,
         headers,
         body,
+        was_chunked,
     }))
 }
 
-async fn read_http_response_head(
+async fn read_chunked_request_body(
     stream: &mut TcpStream,
-) -> Result<(u16, u8, String, Vec<(String, String)>, Vec<u8>)> {
-    let mut buf = Vec::with_capacity(4096);
+    buf: &mut Vec<u8>,
+) -> Result<Vec<u8>> {
+    loop {
+        if let Some((decoded, consumed)) = try_decode_chunked_with_len(buf)? {
+            buf.drain(..consumed);
+            return Ok(decoded);
+        }
+        let mut tmp = [0u8; 4096];
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(anyhow::Error::new(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading chunked HTTP request body",
+            )));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn read_http_response_head_into(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> Result<(u16, u8, String, Vec<(String, String)>)> {
     let head_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
+        if let Some(pos) = find_header_end(buf) {
             break pos;
         }
         if buf.len() >= MAX_HEADER_BYTES {
@@ -1292,7 +1499,35 @@ async fn read_http_response_head(
         })
         .collect();
 
-    Ok((code, version, reason, headers, buf[head_end..].to_vec()))
+    buf.drain(..head_end);
+    Ok((code, version, reason, headers))
+}
+
+fn parse_content_length_headers(headers: &[(String, String)]) -> (Option<usize>, bool, bool) {
+    let mut has_cl = false;
+    let mut conflicting = false;
+    let mut parsed_val: Option<usize> = None;
+    for (_, raw) in headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+    {
+        has_cl = true;
+        for part in raw.split(',') {
+            match part.trim().parse::<usize>() {
+                Ok(n) => match parsed_val {
+                    None => parsed_val = Some(n),
+                    Some(prev) if prev != n => conflicting = true,
+                    Some(_) => {}
+                },
+                Err(_) => conflicting = true,
+            }
+        }
+    }
+    if conflicting {
+        (None, has_cl, true)
+    } else {
+        (parsed_val, has_cl, false)
+    }
 }
 
 async fn read_full_http_body(
@@ -1451,22 +1686,43 @@ async fn stream_chunked_response_body(
 }
 
 fn try_decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
+    try_decode_chunked_with_len(data)
+        .ok()
+        .flatten()
+        .map(|(decoded, _)| decoded)
+}
+
+fn try_decode_chunked_with_len(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     loop {
-        let rel_crlf = data[pos..].windows(2).position(|w| w == b"\r\n")?;
-        let line = std::str::from_utf8(&data[pos..pos + rel_crlf]).ok()?;
-        let size_hex = line.split(';').next()?.trim();
-        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        let Some(rel_crlf) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let line = std::str::from_utf8(&data[pos..pos + rel_crlf])
+            .context("non-UTF8 chunk size line")?;
+        let size_hex = line
+            .split(';')
+            .next()
+            .map(str::trim)
+            .context("missing chunk size")?;
+        let size = usize::from_str_radix(size_hex, 16)
+            .with_context(|| format!("invalid chunk size '{size_hex}'"))?;
         pos += rel_crlf + 2;
         if size == 0 {
-            let _trailers_end = find_header_end(&data[pos - 2..])?;
-            return Some(out);
+            let Some(trailers_end) = find_header_end(&data[pos - 2..]) else {
+                return Ok(None);
+            };
+            let consumed = (pos - 2) + trailers_end;
+            return Ok(Some((out, consumed)));
         }
         if pos + size + 2 > data.len() {
-            return None;
+            return Ok(None);
         }
         out.extend_from_slice(&data[pos..pos + size]);
+        if &data[pos + size..pos + size + 2] != b"\r\n" {
+            bail!("missing CRLF after chunk payload");
+        }
         pos += size + 2;
     }
 }
@@ -1680,7 +1936,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upstream_http_pool_reuses_keep_alive_connections_bounded_to_8() {
+    async fn upstream_http_pool_reuses_keep_alive_connections_bounded_to_16() {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin_addr = origin.local_addr().unwrap();
         let accepted_tcp_conns = Arc::new(AtomicUsize::new(0));
@@ -1744,8 +2000,8 @@ mod tests {
             1
         );
 
-        // Verify pool cap <= 8 per host even if 12 connections are returned.
-        for _ in 0..12 {
+        // Verify pool cap <= POOL_MAX_IDLE_PER_HOST per host even if 20 connections are returned.
+        for _ in 0..20 {
             let s = TcpStream::connect(origin_addr).await.unwrap();
             proxy.state.pool.put(
                 &ContainerId::default_container(),
@@ -1754,13 +2010,264 @@ mod tests {
                 s,
             );
         }
-        assert!(
+        assert_eq!(
             proxy.state.pool.idle_count(
                 &ContainerId::default_container(),
                 "cap.example.test",
                 origin_addr.port()
-            ) <= POOL_MAX_IDLE_PER_HOST
+            ),
+            POOL_MAX_IDLE_PER_HOST
         );
+
+        // Verify client-side HTTP/1.1 keep-alive reuse when client sends `Connection: keep-alive`.
+        let mut ka_client = TcpStream::connect(proxy_addr).await.unwrap();
+        let req1 = format!(
+            "GET http://pool.example.test:{}/ka1 HTTP/1.1\r\nHost: pool.example.test:{}\r\nConnection: keep-alive\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        ka_client.write_all(req1.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n1 = ka_client.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n1]).contains("200 OK"));
+
+        let req2 = format!(
+            "GET http://pool.example.test:{}/ka2 HTTP/1.1\r\nHost: pool.example.test:{}\r\nConnection: close\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        ka_client.write_all(req2.as_bytes()).await.unwrap();
+        let mut tail = Vec::new();
+        ka_client.read_to_end(&mut tail).await.unwrap();
+        assert!(String::from_utf8_lossy(&tail).ends_with("ok"));
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn upstream_100_continue_followed_by_200_ok_reuses_pool() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin.accept().await {
+                accepted_clone.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = concat!(
+                            "HTTP/1.1 100 Continue\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mock = MockDnsLookup::new();
+        mock.add_ip("continue.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST), 120);
+        let mut broker = PrivacyBroker::default();
+        broker.set_dns_uncloaker(DnsUncloaker::with_mock(mock));
+        let broker = Arc::new(RwLock::new(broker));
+
+        let (proxy, proxy_addr, shutdown_tx) =
+            PrivacyBrokerProxy::start_handle(broker).await.unwrap();
+
+        for i in 0..2 {
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!(
+                "POST http://continue.example.test:{}/upload/{i} HTTP/1.1\r\nHost: continue.example.test:{}\r\nContent-Length: 4\r\n\r\nping",
+                origin_addr.port(),
+                origin_addr.port()
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let s = String::from_utf8_lossy(&resp);
+            assert!(s.contains("HTTP/1.1 100 Continue"), "missing 100 Continue: {s}");
+            assert!(s.contains("HTTP/1.1 200 OK"), "missing final 200 OK: {s}");
+            assert!(s.ends_with("ok"), "missing final body: {s}");
+        }
+
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            proxy.state.pool.idle_count(
+                &ContainerId::default_container(),
+                "continue.example.test",
+                origin_addr.port()
+            ),
+            1
+        );
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn streaming_chunked_overrides_conflicting_content_length_without_pooling() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: text/plain\r\n",
+                    "Transfer-Encoding: chunked\r\n",
+                    "Content-Length: 999\r\n",
+                    "\r\n",
+                    "5\r\nhello\r\n0\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mock = MockDnsLookup::new();
+        mock.add_ip("chunked.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST), 120);
+        let mut broker = PrivacyBroker::default();
+        broker.set_dns_uncloaker(DnsUncloaker::with_mock(mock));
+        let broker = Arc::new(RwLock::new(broker));
+
+        let (proxy, proxy_addr, shutdown_tx) =
+            PrivacyBrokerProxy::start_handle(broker).await.unwrap();
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "GET http://chunked.example.test:{}/data HTTP/1.1\r\nHost: chunked.example.test:{}\r\nConnection: keep-alive\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut resp))
+            .await
+            .expect("must finish chunked response without waiting for 999 Content-Length")
+            .unwrap();
+        let s = String::from_utf8_lossy(&resp);
+        assert!(s.contains("Transfer-Encoding: chunked"));
+        assert!(!s.contains("Content-Length: 999"));
+        assert!(s.contains("5\r\nhello\r\n0\r\n\r\n"));
+        assert_eq!(
+            proxy.state.pool.idle_count(
+                &ContainerId::default_container(),
+                "chunked.example.test",
+                origin_addr.port()
+            ),
+            0,
+            "conflicting framing must not return upstream socket to pool"
+        );
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_smuggled_requests_and_preserves_pipelined_keepalive() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin.accept().await {
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req_str.contains("hello") { "r1" } else { "r2" };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mock = MockDnsLookup::new();
+        mock.add_ip("smuggle.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST), 120);
+        let mut broker = PrivacyBroker::default();
+        broker.set_dns_uncloaker(DnsUncloaker::with_mock(mock));
+        let broker = Arc::new(RwLock::new(broker));
+
+        let (_proxy, proxy_addr, shutdown_tx) =
+            PrivacyBrokerProxy::start_handle(broker).await.unwrap();
+
+        // 1. Conflicting Transfer-Encoding + Content-Length -> 400 Bad Request, never hits upstream.
+        let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+        let bad1 = format!(
+            "POST http://smuggle.example.test:{}/ HTTP/1.1\r\nHost: smuggle.example.test:{}\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        c1.write_all(bad1.as_bytes()).await.unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        assert!(String::from_utf8_lossy(&r1).starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 2. Conflicting duplicate Content-Length -> 400 Bad Request.
+        let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+        let bad2 = format!(
+            "POST http://smuggle.example.test:{}/ HTTP/1.1\r\nHost: smuggle.example.test:{}\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\nhello",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        c2.write_all(bad2.as_bytes()).await.unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        assert!(String::from_utf8_lossy(&r2).starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 3. Truncated body on EOF -> 400 Bad Request, never forwards truncated body upstream.
+        let mut c3 = TcpStream::connect(proxy_addr).await.unwrap();
+        let bad3 = format!(
+            "POST http://smuggle.example.test:{}/ HTTP/1.1\r\nHost: smuggle.example.test:{}\r\nContent-Length: 10\r\n\r\nabcd",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        c3.write_all(bad3.as_bytes()).await.unwrap();
+        c3.shutdown().await.unwrap();
+        let mut r3 = Vec::new();
+        c3.read_to_end(&mut r3).await.unwrap();
+        assert!(String::from_utf8_lossy(&r3).starts_with("HTTP/1.1 400 Bad Request"));
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 0);
+
+        // 4. Pipelined keep-alive + Connection: close precedence over Proxy-Connection: keep-alive.
+        let mut c4 = TcpStream::connect(proxy_addr).await.unwrap();
+        let pipelined = format!(
+            concat!(
+                "POST http://smuggle.example.test:{}/p1 HTTP/1.1\r\nHost: smuggle.example.test:{}\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello",
+                "GET http://smuggle.example.test:{}/p2 HTTP/1.1\r\nHost: smuggle.example.test:{}\r\nProxy-Connection: keep-alive\r\nConnection: close\r\n\r\n"
+            ),
+            origin_addr.port(),
+            origin_addr.port(),
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        c4.write_all(pipelined.as_bytes()).await.unwrap();
+        let mut r4 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), c4.read_to_end(&mut r4))
+            .await
+            .expect("Connection: close must override Proxy-Connection: keep-alive")
+            .unwrap();
+        let s4 = String::from_utf8_lossy(&r4);
+        assert!(s4.contains("r1") && s4.contains("r2"), "pipelined replies missing: {s4}");
 
         let _ = shutdown_tx.send(());
     }

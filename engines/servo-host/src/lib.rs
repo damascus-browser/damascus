@@ -1,5 +1,8 @@
 //! Out-of-process Servo `v0.9+` renderer crate (`servo-host`).
 
+pub mod devtools_bridge;
+pub mod dom_bridge;
+pub mod form_detector;
 pub mod rendering_context;
 pub mod servo_engine;
 

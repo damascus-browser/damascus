@@ -1,10 +1,14 @@
 //! Strongly typed control messages exchanged between `browser-shell` and `engine-host` / `servo-host`.
 
 use browser_core::{
-    CompositingStats, ContainerId, ContextMenuActionKind, ContextMenuPayload, DrmDetectionInfo,
-    EngineKind, FindInPageQuery, FindInPageResult, FramePacingMetrics, InputEvent, MediaCommand,
-    NavigationState, RenderedFrameMeta, ResolvedTheme, TabId, TabMediaState, ViewportSize,
+    AutofillFillPayload, AutofillFormEvent, CompositingStats, ConsoleEntry, ContainerId,
+    ContextMenuActionKind, ContextMenuPayload, CookieRecord, DevtoolsServerInfo, DomAxSnapshot,
+    DrmDetectionInfo, EngineKind, FindInPageQuery, FindInPageResult, FramePacingMetrics,
+    InputEvent, MediaCommand, NavigationState, NetworkEntry, NetworkInterceptRule,
+    PickedElementInfo, RenderedFrameMeta, ResolvedTheme, StorageSnapshot, TabId, TabMediaState,
+    ViewportSize, WaitSettledOptions, WebAuthnCeremonyRequest, WebAuthnCeremonyResponse,
 };
+pub use browser_core::ElementAction;
 use serde::{Deserialize, Serialize};
 
 /// Control commands sent from `browser-shell` to an out-of-process renderer daemon.
@@ -87,6 +91,79 @@ pub enum ShellToEngine {
         url: String,
         suggested_filename: Option<String>,
     },
+    /// Evaluates JavaScript in the tab's active document and returns `JsEvalResult`.
+    EvalJs {
+        request_id: u64,
+        tab_id: TabId,
+        script: String,
+        await_promise: bool,
+    },
+    /// Captures a DOM + Accessibility tree snapshot (or diff) for the specified tab.
+    CaptureSnapshot {
+        request_id: u64,
+        tab_id: TabId,
+        include_dom: bool,
+        include_ax: bool,
+        prev_snapshot_id: Option<u64>,
+    },
+    /// Dispatches an action against an indexed `[eN]` element reference across Shadow DOM / iframes.
+    ActOnElementRef {
+        request_id: u64,
+        tab_id: TabId,
+        ref_id: String,
+        frame_path: Vec<u32>,
+        action: ElementAction,
+    },
+    /// Waits for page loads, network idle, and DOM mutation settle before returning `SettledResult`.
+    WaitSettled {
+        request_id: u64,
+        tab_id: TabId,
+        options: WaitSettledOptions,
+    },
+    /// Queries cookies, `localStorage`, and `sessionStorage` for the tab's current origin.
+    QueryStorage { request_id: u64, tab_id: TabId },
+    /// Sets a cookie (including `HttpOnly`) via Servo's cookie manager.
+    SetCookie {
+        request_id: u64,
+        tab_id: TabId,
+        url: String,
+        cookie: CookieRecord,
+    },
+    /// Deletes matching cookies for the specified URL/name via Servo's cookie manager.
+    DeleteCookies {
+        request_id: u64,
+        tab_id: TabId,
+        url: Option<String>,
+        name: Option<String>,
+    },
+    /// Clears site storage (cookies / web storage) for the specified tab/origin.
+    ClearStorage {
+        request_id: u64,
+        tab_id: TabId,
+        origin: Option<String>,
+    },
+    /// Installs synchronous network intercept rules enforced during resource loading.
+    SetNetworkIntercepts { rules: Vec<NetworkInterceptRule> },
+    /// Fills trusted credentials directly into detected form inputs without echoing secrets.
+    FillCredential {
+        tab_id: TabId,
+        payload: AutofillFillPayload,
+    },
+    /// Enables or disables Element Picker hover/click interception on a tab.
+    SetElementPickerActive { tab_id: TabId, active: bool },
+    /// Queries element metadata at viewport coordinates `(x, y)` for Element Picker.
+    PickElementAt {
+        request_id: u64,
+        tab_id: TabId,
+        x: f32,
+        y: f32,
+    },
+    /// Resolves a pending WebAuthn `navigator.credentials` ceremony.
+    ResolveWebAuthn { response: WebAuthnCeremonyResponse },
+    /// Enables or disables Servo's Firefox Remote Debugging Protocol connection acceptance.
+    EnableDevtools { enabled: bool },
+    /// Activates or deactivates AccessKit accessibility updates on a tab.
+    SetAccessibilityActive { tab_id: TabId, active: bool },
     /// Requests graceful shutdown of the renderer process.
     Shutdown,
 }
@@ -161,6 +238,325 @@ pub enum EngineToShell {
         tab_id: Option<TabId>,
         message: String,
     },
+    /// Result of [`ShellToEngine::EvalJs`].
+    JsEvalResult {
+        request_id: u64,
+        tab_id: TabId,
+        value_json: Result<String, String>,
+    },
+    /// Result of [`ShellToEngine::CaptureSnapshot`].
+    SnapshotCaptured {
+        request_id: u64,
+        tab_id: TabId,
+        snapshot: DomAxSnapshot,
+    },
+    /// Result of [`ShellToEngine::ActOnElementRef`].
+    ElementActionResult {
+        request_id: u64,
+        tab_id: TabId,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// Result of [`ShellToEngine::WaitSettled`].
+    SettledResult {
+        request_id: u64,
+        tab_id: TabId,
+        settled: bool,
+        inflight_requests: usize,
+        elapsed_ms: u64,
+    },
+    /// Result of [`ShellToEngine::QueryStorage`].
+    StorageQueried {
+        request_id: u64,
+        tab_id: TabId,
+        storage: StorageSnapshot,
+    },
+    /// Result of [`ShellToEngine::SetCookie`] or [`ShellToEngine::DeleteCookies`].
+    CookieOpResult {
+        request_id: u64,
+        tab_id: TabId,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// Live console log or uncaught exception entry emitted by the tab.
+    ConsoleLogged { entry: ConsoleEntry },
+    /// Network request observation emitted by the engine.
+    NetworkObserved { entry: NetworkEntry },
+    /// Detected login/TOTP form fields emitted for the GPUI autofill popover.
+    AutofillFormDetected { event: AutofillFormEvent },
+    /// Intercepted `navigator.credentials` WebAuthn ceremony awaiting shell resolution.
+    WebAuthnRequested { request: WebAuthnCeremonyRequest },
+    /// Servo Firefox RDP server started on loopback.
+    DevtoolsStarted { info: DevtoolsServerInfo },
+    /// Element Picker hover/selection inspection result.
+    ElementPicked {
+        request_id: Option<u64>,
+        tab_id: TabId,
+        info: Option<PickedElementInfo>,
+    },
     /// Acknowledges graceful shutdown before exit.
     ShutdownAck,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use browser_core::{
+        AxNodeSnapshot, BoundingBox, InterceptAction, Modifiers, PrivacyDecisionKind, ResourceKind,
+        WebAuthnKind,
+    };
+    use ipc_channel::ipc;
+    use uuid::Uuid;
+
+    #[test]
+    fn pass2_ipc_messages_roundtrip_and_redact_fill_credential_debug() {
+        let tab_id = TabId::new();
+        let (s2e_tx, s2e_rx) = ipc::channel::<ShellToEngine>().unwrap();
+        let (e2s_tx, e2s_rx) = ipc::channel::<EngineToShell>().unwrap();
+
+        let fill_msg = ShellToEngine::FillCredential {
+            tab_id,
+            payload: AutofillFillPayload {
+                tab_id,
+                origin: "https://vault.example".to_owned(),
+                username: "bob".to_owned(),
+                password: "ultra-secret-pw".to_owned(),
+                totp_code: Some("987654".to_owned()),
+                submit: true,
+            },
+        };
+        let fill_dbg = format!("{fill_msg:?}");
+        assert!(!fill_dbg.contains("ultra-secret-pw"));
+        assert!(!fill_dbg.contains("987654"));
+        assert!(fill_dbg.contains("[REDACTED]"));
+
+        let s2e_msgs = vec![
+            ShellToEngine::EvalJs {
+                request_id: 1,
+                tab_id,
+                script: "1 + 1".to_owned(),
+                await_promise: true,
+            },
+            ShellToEngine::CaptureSnapshot {
+                request_id: 2,
+                tab_id,
+                include_dom: true,
+                include_ax: true,
+                prev_snapshot_id: Some(1),
+            },
+            ShellToEngine::ActOnElementRef {
+                request_id: 3,
+                tab_id,
+                ref_id: "e1".to_owned(),
+                frame_path: vec![0, 2],
+                action: ElementAction::Press {
+                    key: "Enter".to_owned(),
+                    modifiers: Modifiers::default(),
+                },
+            },
+            ShellToEngine::WaitSettled {
+                request_id: 4,
+                tab_id,
+                options: WaitSettledOptions::default(),
+            },
+            ShellToEngine::QueryStorage {
+                request_id: 5,
+                tab_id,
+            },
+            ShellToEngine::SetCookie {
+                request_id: 6,
+                tab_id,
+                url: "https://example.org/".to_owned(),
+                cookie: CookieRecord {
+                    name: "sid".to_owned(),
+                    value: "v".to_owned(),
+                    domain: "example.org".to_owned(),
+                    path: "/".to_owned(),
+                    http_only: true,
+                    secure: true,
+                    same_site: Some("Lax".to_owned()),
+                    expires_epoch_secs: None,
+                },
+            },
+            ShellToEngine::DeleteCookies {
+                request_id: 7,
+                tab_id,
+                url: Some("https://example.org/".to_owned()),
+                name: Some("sid".to_owned()),
+            },
+            ShellToEngine::ClearStorage {
+                request_id: 8,
+                tab_id,
+                origin: Some("https://example.org".to_owned()),
+            },
+            ShellToEngine::SetNetworkIntercepts {
+                rules: vec![NetworkInterceptRule {
+                    intercept_id: Uuid::new_v4(),
+                    url_pattern: "*://ads.example/*".to_owned(),
+                    action: InterceptAction::Block,
+                }],
+            },
+            fill_msg,
+            ShellToEngine::SetElementPickerActive {
+                tab_id,
+                active: true,
+            },
+            ShellToEngine::PickElementAt {
+                request_id: 9,
+                tab_id,
+                x: 40.0,
+                y: 80.0,
+            },
+            ShellToEngine::ResolveWebAuthn {
+                response: WebAuthnCeremonyResponse {
+                    request_id: Uuid::new_v4(),
+                    credential_json: Ok("{}".to_owned()),
+                },
+            },
+            ShellToEngine::EnableDevtools { enabled: true },
+            ShellToEngine::SetAccessibilityActive {
+                tab_id,
+                active: true,
+            },
+        ];
+
+        let expected_s2e_count = s2e_msgs.len();
+        for msg in s2e_msgs {
+            s2e_tx.send(msg).unwrap();
+        }
+        for _ in 0..expected_s2e_count {
+            let received = s2e_rx.recv().unwrap();
+            assert!(!matches!(received, ShellToEngine::Shutdown));
+        }
+
+        let e2s_msgs = vec![
+            EngineToShell::JsEvalResult {
+                request_id: 1,
+                tab_id,
+                value_json: Ok("2".to_owned()),
+            },
+            EngineToShell::SnapshotCaptured {
+                request_id: 2,
+                tab_id,
+                snapshot: DomAxSnapshot {
+                    snapshot_id: 2,
+                    generation: 1,
+                    url: "https://example.org/".to_owned(),
+                    title: "Example".to_owned(),
+                    is_diff: false,
+                    root: Some(AxNodeSnapshot {
+                        ref_id: None,
+                        node_key: "root".to_owned(),
+                        role: "WebArea".to_owned(),
+                        name: "Example".to_owned(),
+                        value: None,
+                        states: Vec::new(),
+                        bbox: None,
+                        children: Vec::new(),
+                    }),
+                    diff_ops: Vec::new(),
+                    refs: Vec::new(),
+                },
+            },
+            EngineToShell::ElementActionResult {
+                request_id: 3,
+                tab_id,
+                ok: true,
+                error: None,
+            },
+            EngineToShell::SettledResult {
+                request_id: 4,
+                tab_id,
+                settled: true,
+                inflight_requests: 0,
+                elapsed_ms: 12,
+            },
+            EngineToShell::StorageQueried {
+                request_id: 5,
+                tab_id,
+                storage: StorageSnapshot::default(),
+            },
+            EngineToShell::CookieOpResult {
+                request_id: 6,
+                tab_id,
+                ok: true,
+                error: None,
+            },
+            EngineToShell::ConsoleLogged {
+                entry: ConsoleEntry {
+                    timestamp_ms: 100,
+                    tab_id,
+                    level: "info".to_owned(),
+                    message: "ready".to_owned(),
+                    source: None,
+                    line: None,
+                    is_exception: false,
+                },
+            },
+            EngineToShell::NetworkObserved {
+                entry: NetworkEntry {
+                    id: 1,
+                    timestamp_ms: 101,
+                    tab_id,
+                    method: "GET".to_owned(),
+                    url: "https://example.org/".to_owned(),
+                    resource_kind: ResourceKind::Document,
+                    status: Some(200),
+                    mime_type: Some("text/html".to_owned()),
+                    size_bytes: Some(512),
+                    duration_ms: Some(5),
+                    privacy_decision: Some(PrivacyDecisionKind::Allowed),
+                    blocked_rule: None,
+                },
+            },
+            EngineToShell::AutofillFormDetected {
+                event: AutofillFormEvent {
+                    tab_id,
+                    origin: "https://example.org".to_owned(),
+                    action_url: None,
+                    fields: Vec::new(),
+                    focused_field_id: None,
+                },
+            },
+            EngineToShell::WebAuthnRequested {
+                request: WebAuthnCeremonyRequest {
+                    request_id: Uuid::new_v4(),
+                    tab_id,
+                    origin: "https://example.org".to_owned(),
+                    rp_id: "example.org".to_owned(),
+                    kind: WebAuthnKind::Create,
+                    options_json: "{}".to_owned(),
+                },
+            },
+            EngineToShell::DevtoolsStarted {
+                info: DevtoolsServerInfo {
+                    host: "127.0.0.1".to_owned(),
+                    port: 9222,
+                    token: "deadbeef".to_owned(),
+                },
+            },
+            EngineToShell::ElementPicked {
+                request_id: Some(9),
+                tab_id,
+                info: Some(PickedElementInfo {
+                    selector: "div#app".to_owned(),
+                    tag: "div".to_owned(),
+                    id: Some("app".to_owned()),
+                    classes: Vec::new(),
+                    bbox: BoundingBox::default(),
+                    computed_styles: Vec::new(),
+                    outer_html_preview: "<div id=\"app\"></div>".to_owned(),
+                }),
+            },
+        ];
+
+        let expected_e2s_count = e2s_msgs.len();
+        for msg in e2s_msgs {
+            e2s_tx.send(msg).unwrap();
+        }
+        for _ in 0..expected_e2s_count {
+            let received = e2s_rx.recv().unwrap();
+            assert!(!matches!(received, EngineToShell::ShutdownAck));
+        }
+    }
 }

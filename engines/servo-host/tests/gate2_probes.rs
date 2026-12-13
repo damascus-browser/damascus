@@ -152,7 +152,11 @@ fn live_servo_find_in_page_handles_quotes_backslashes_script_tags_regex_and_empt
     let mut cmd = Command::new(bin);
     cmd.arg("--control-server")
         .arg(control_server.server_name())
-        .arg("--ephemeral");
+        .arg("--ephemeral")
+        .arg("--mute-audio")
+        .env("GST_PLUGIN_FEATURE_RANK", "osxaudiosink:NONE,fakesink:MAX")
+        .env("GST_AUDIO_SINK", "fakesink")
+        .env("RUST_BROWSER_MUTE_AUDIO", "1");
     #[cfg(target_os = "macos")]
     cmd.arg("--surface-server")
         .arg(surface_receiver.service_name());

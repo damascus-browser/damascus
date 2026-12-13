@@ -90,6 +90,7 @@ enum IpcEvent {
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -105,6 +106,7 @@ fn main() -> Result<()> {
             cli.container_dir.clone()
         },
         proxy_port: cli.proxy_port,
+        devtools_port: None,
         extra_read_paths: Vec::new(),
     };
 
@@ -400,7 +402,113 @@ fn main() -> Result<()> {
                         });
                     }
                     ShellToEngine::ContextMenuAction { .. }
-                    | ShellToEngine::TriggerDownload { .. } => {}
+                    | ShellToEngine::TriggerDownload { .. }
+                    | ShellToEngine::SetNetworkIntercepts { .. }
+                    | ShellToEngine::FillCredential { .. }
+                    | ShellToEngine::SetElementPickerActive { .. }
+                    | ShellToEngine::ResolveWebAuthn { .. }
+                    | ShellToEngine::EnableDevtools { .. }
+                    | ShellToEngine::SetAccessibilityActive { .. } => {}
+                    ShellToEngine::ClearStorage {
+                        request_id, tab_id, ..
+                    } => {
+                        let _ = control.tx.send(EngineToShell::CookieOpResult {
+                            request_id,
+                            tab_id,
+                            ok: false,
+                            error: Some("clear storage unsupported in test renderer".to_owned()),
+                        });
+                    }
+                    ShellToEngine::EvalJs {
+                        request_id,
+                        tab_id,
+                        ..
+                    } => {
+                        let _ = control.tx.send(EngineToShell::JsEvalResult {
+                            request_id,
+                            tab_id,
+                            value_json: Err(
+                                "EvalJs is not supported in test-renderer engine-host".to_owned(),
+                            ),
+                        });
+                    }
+                    ShellToEngine::CaptureSnapshot {
+                        request_id,
+                        tab_id,
+                        ..
+                    } => {
+                        let _ = control.tx.send(EngineToShell::SnapshotCaptured {
+                            request_id,
+                            tab_id,
+                            snapshot: browser_core::DomAxSnapshot::default(),
+                        });
+                    }
+                    ShellToEngine::ActOnElementRef {
+                        request_id,
+                        tab_id,
+                        ..
+                    } => {
+                        let _ = control.tx.send(EngineToShell::ElementActionResult {
+                            request_id,
+                            tab_id,
+                            ok: false,
+                            error: Some(
+                                "ActOnElementRef is not supported in test-renderer engine-host"
+                                    .to_owned(),
+                            ),
+                        });
+                    }
+                    ShellToEngine::WaitSettled {
+                        request_id,
+                        tab_id,
+                        ..
+                    } => {
+                        let _ = control.tx.send(EngineToShell::SettledResult {
+                            request_id,
+                            tab_id,
+                            settled: true,
+                            inflight_requests: 0,
+                            elapsed_ms: 0,
+                        });
+                    }
+                    ShellToEngine::QueryStorage { request_id, tab_id } => {
+                        let _ = control.tx.send(EngineToShell::StorageQueried {
+                            request_id,
+                            tab_id,
+                            storage: browser_core::StorageSnapshot::default(),
+                        });
+                    }
+                    ShellToEngine::SetCookie {
+                        request_id,
+                        tab_id,
+                        ..
+                    }
+                    | ShellToEngine::DeleteCookies {
+                        request_id,
+                        tab_id,
+                        ..
+                    } => {
+                        let _ = control.tx.send(EngineToShell::CookieOpResult {
+                            request_id,
+                            tab_id,
+                            ok: false,
+                            error: Some(
+                                "Cookie operations are not supported in test-renderer engine-host"
+                                    .to_owned(),
+                            ),
+                        });
+                    }
+                    ShellToEngine::PickElementAt {
+                        request_id,
+                        tab_id,
+                        ..
+                    } => {
+                        let _ = control.tx.send(EngineToShell::ElementPicked {
+                            request_id: Some(request_id),
+                            tab_id,
+                            info: None,
+                        });
+                    }
                     ShellToEngine::Shutdown => {
                         info!(pid, "engine-host shutting down cleanly");
                         let active = renderer.active_tab_id();

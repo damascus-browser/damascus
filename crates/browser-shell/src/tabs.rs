@@ -2,13 +2,15 @@
 
 use anyhow::{Context, Result};
 use browser_core::{
-    ContainerId, EngineKind, NavigationState, SessionSnapshot, TabGroup, TabGroupColor,
-    TabGroupId, TabId, TabLifecycleState, TabMediaState, TabRecord, clamp_zoom_factor,
+    ContainerId, EngineKind, MediaPlaybackState, NavigationState, SessionSnapshot, TabGroup,
+    TabGroupColor, TabGroupId, TabId, TabLifecycleState, TabMediaState, TabRecord,
+    clamp_zoom_factor,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const ZOOM_STEPS: &[f32] = &[
@@ -34,6 +36,24 @@ pub enum TabStripItem {
     },
 }
 
+/// Configurable idle background tab auto-parking policy.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TabParkingPolicy {
+    /// Number of most recently active background tabs kept warm (unparked).
+    pub keep_warm_tabs: usize,
+    /// Seconds of inactivity after which eligible background tabs are parked.
+    pub park_after_secs: u64,
+}
+
+impl Default for TabParkingPolicy {
+    fn default() -> Self {
+        Self {
+            keep_warm_tabs: 3,
+            park_after_secs: 300,
+        }
+    }
+}
+
 /// Deterministic manager for open tabs, tab groups, and atomic session persistence.
 #[derive(Clone, Debug)]
 pub struct TabManager {
@@ -41,8 +61,12 @@ pub struct TabManager {
     groups: Vec<TabGroup>,
     active_tab_id: TabId,
     default_engine: EngineKind,
+    last_activity: HashMap<TabId, Instant>,
+    #[allow(dead_code)] // M4 tab parking policy wired into main.rs in M5
+    parking_policy: TabParkingPolicy,
 }
 
+#[allow(dead_code)] // M4 tab parking helpers wired into main.rs in M5
 impl TabManager {
     /// Creates a manager with one initial default tab.
     #[must_use]
@@ -53,11 +77,16 @@ impl TabManager {
         tab.nav.title = default_title_for_url(&initial_url);
         tab.lifecycle = TabLifecycleState::Active;
         let active_tab_id = tab.id;
+        let now = Instant::now();
+        let mut last_activity = HashMap::new();
+        last_activity.insert(active_tab_id, now);
         Self {
             tabs: vec![tab],
             groups: Vec::new(),
             active_tab_id,
             default_engine,
+            last_activity,
+            parking_policy: TabParkingPolicy::default(),
         }
     }
 
@@ -72,8 +101,11 @@ impl TabManager {
             .active_tab_id
             .unwrap_or_else(|| normalized.tabs[0].id);
 
+        let now = Instant::now();
+        let mut last_activity = HashMap::with_capacity(normalized.tabs.len());
         let mut tabs = normalized.tabs;
         for tab in &mut tabs {
+            last_activity.insert(tab.id, now);
             if tab.id == active_tab_id {
                 tab.lifecycle = TabLifecycleState::Active;
             } else if tab.lifecycle == TabLifecycleState::Active {
@@ -86,6 +118,8 @@ impl TabManager {
             groups: normalized.groups,
             active_tab_id,
             default_engine,
+            last_activity,
+            parking_policy: TabParkingPolicy::default(),
         }
     }
 
@@ -183,6 +217,7 @@ impl TabManager {
             }
             self.active_tab_id = id;
         }
+        self.last_activity.insert(id, Instant::now());
         self.tabs.push(record);
         id
     }
@@ -192,16 +227,19 @@ impl TabManager {
         if !self.tabs.iter().any(|t| t.id == tab_id) {
             return None;
         }
+        let now = Instant::now();
         let prev_id = self.active_tab_id;
         if prev_id != tab_id
             && let Some(prev) = self.tab_mut(prev_id)
             && prev.lifecycle == TabLifecycleState::Active
         {
             prev.lifecycle = TabLifecycleState::Background;
+            self.last_activity.insert(prev_id, now);
         }
         if let Some(target) = self.tab_mut(tab_id) {
             target.lifecycle = TabLifecycleState::Active;
         }
+        self.last_activity.insert(tab_id, now);
         self.active_tab_id = tab_id;
         Some(tab_id)
     }
@@ -212,6 +250,7 @@ impl TabManager {
         let idx = self.tabs.iter().position(|t| t.id == tab_id)?;
         let removed_group_id = self.remove_tab_from_groups(tab_id);
         self.tabs.remove(idx);
+        self.last_activity.remove(&tab_id);
 
         if self.tabs.is_empty() {
             let fresh_id = TabId::new();
@@ -221,6 +260,7 @@ impl TabManager {
             fresh.nav.url = fresh_url.clone();
             fresh.nav.title = "New Tab".to_owned();
             fresh.lifecycle = TabLifecycleState::Active;
+            self.last_activity.insert(fresh_id, Instant::now());
             self.tabs.push(fresh);
             self.active_tab_id = fresh_id;
             return Some(CloseTabOutcome {
@@ -240,6 +280,7 @@ impl TabManager {
             let next_idx = idx.min(self.tabs.len() - 1);
             let next_id = self.tabs[next_idx].id;
             self.tabs[next_idx].lifecycle = TabLifecycleState::Active;
+            self.last_activity.insert(next_id, Instant::now());
             self.active_tab_id = next_id;
         }
 
@@ -309,7 +350,35 @@ impl TabManager {
         true
     }
 
-    /// Parks (suspends) a background tab to release renderer memory. Active tabs are not parked.
+    /// Returns the active [`TabParkingPolicy`].
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn parking_policy(&self) -> TabParkingPolicy {
+        self.parking_policy
+    }
+
+    /// Updates the idle auto-parking policy (`keep_warm_tabs` / `park_after_secs`).
+    #[allow(dead_code)]
+    pub fn set_parking_policy(&mut self, policy: TabParkingPolicy) {
+        self.parking_policy = policy;
+    }
+
+    /// Records recent user/navigation activity on `tab_id`.
+    #[allow(dead_code)]
+    pub fn touch_tab_activity(&mut self, tab_id: TabId) {
+        self.touch_tab_activity_at(tab_id, Instant::now());
+    }
+
+    /// Records activity on `tab_id` at an explicit timestamp (useful for deterministic tests).
+    #[allow(dead_code)]
+    pub fn touch_tab_activity_at(&mut self, tab_id: TabId, at: Instant) {
+        if self.tabs.iter().any(|t| t.id == tab_id) {
+            self.last_activity.insert(tab_id, at);
+        }
+    }
+
+    /// Parks (suspends) a background tab to release renderer memory while preserving its URL,
+    /// title, history flags, zoom, and container metadata. Active tabs are never parked.
     pub fn park_tab(&mut self, tab_id: TabId) -> bool {
         if tab_id == self.active_tab_id {
             return false;
@@ -321,7 +390,51 @@ impl TabManager {
         true
     }
 
-    /// Wakes a parked tab (to `Active` if currently selected, else `Background`).
+    /// Automatically parks idle background tabs exceeding [`TabParkingPolicy::park_after_secs`]
+    /// while keeping at least [`TabParkingPolicy::keep_warm_tabs`] most recently active background
+    /// tabs warm (plus active, pinned, and audio-playing tabs). Returns the newly parked `TabId`s.
+    #[allow(dead_code)]
+    pub fn park_idle_tabs(&mut self) -> Vec<TabId> {
+        self.park_idle_tabs_at(Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::park_idle_tabs`] evaluated at `now`.
+    #[allow(dead_code)]
+    pub fn park_idle_tabs_at(&mut self, now: Instant) -> Vec<TabId> {
+        let policy = self.parking_policy;
+        let idle_threshold = Duration::from_secs(policy.park_after_secs);
+
+        let mut candidates: Vec<(TabId, Instant)> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.id != self.active_tab_id
+                    && tab.lifecycle == TabLifecycleState::Background
+                    && !tab.pinned
+                    && tab.media.playback != MediaPlaybackState::Playing
+            })
+            .map(|tab| {
+                let last = self.last_activity.get(&tab.id).copied().unwrap_or(now);
+                (tab.id, last)
+            })
+            .collect();
+
+        // Keep the `keep_warm_tabs` most recently active background tabs unparked.
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+        let mut newly_parked = Vec::new();
+        for (tab_id, last_active) in candidates.into_iter().skip(policy.keep_warm_tabs) {
+            if now.saturating_duration_since(last_active) >= idle_threshold
+                && self.park_tab(tab_id)
+            {
+                newly_parked.push(tab_id);
+            }
+        }
+        newly_parked
+    }
+
+    /// Wakes a parked tab (to `Active` if currently selected, else `Background`), preserving URL,
+    /// title, and history metadata.
     pub fn wake_tab(&mut self, tab_id: TabId) -> bool {
         let is_active = self.active_tab_id == tab_id;
         let Some(tab) = self.tab_mut(tab_id) else {
@@ -334,7 +447,28 @@ impl TabManager {
                 TabLifecycleState::Background
             };
         }
+        self.last_activity.insert(tab_id, Instant::now());
         true
+    }
+
+    /// Returns the number of currently parked tabs.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn parked_tab_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| t.lifecycle == TabLifecycleState::Parked)
+            .count()
+    }
+
+    /// Returns the number of currently warm (`Active` or `Background`) tabs.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn warm_tab_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| t.lifecycle != TabLifecycleState::Parked)
+            .count()
     }
 
     /// Creates a new tab group containing the specified unpinned tabs.
@@ -467,6 +601,7 @@ impl TabManager {
     pub fn update_navigation(&mut self, tab_id: TabId, nav: NavigationState) {
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.nav = nav;
+            self.last_activity.insert(tab_id, Instant::now());
         }
     }
 
@@ -839,5 +974,104 @@ mod tests {
         assert_eq!(persistable.tabs.len(), 2);
         assert!(persistable.tabs.iter().all(|t| !t.container_id.is_ephemeral()));
         assert_ne!(persistable.active_tab_id, Some(_ephem));
+    }
+
+    #[test]
+    fn idle_auto_parking_keeps_warm_tabs_and_preserves_metadata_across_wake() {
+        let mut mgr = TabManager::new(EngineKind::Servo, "https://active.example/");
+        let active_id = mgr.active_tab_id();
+
+        let t_old1 = mgr.new_tab(
+            ContainerId::default_container(),
+            EngineKind::Servo,
+            "https://old1.example/article",
+            false,
+        );
+        mgr.update_navigation(
+            t_old1,
+            NavigationState {
+                url: "https://old1.example/article".to_owned(),
+                title: "Old Article 1".to_owned(),
+                is_loading: false,
+                can_go_back: true,
+                can_go_forward: true,
+            },
+        );
+        let _ = mgr.set_zoom(t_old1, 1.5);
+
+        let t_old2 = mgr.new_tab(
+            ContainerId::work(),
+            EngineKind::Servo,
+            "https://old2.example/",
+            false,
+        );
+        let t_warm = mgr.new_tab(
+            ContainerId::default_container(),
+            EngineKind::Servo,
+            "https://warm.example/",
+            false,
+        );
+        let t_pinned = mgr.new_tab(
+            ContainerId::default_container(),
+            EngineKind::Servo,
+            "https://pinned.example/",
+            false,
+        );
+        assert!(mgr.pin_tab(t_pinned));
+
+        let t_playing = mgr.new_tab(
+            ContainerId::default_container(),
+            EngineKind::Servo,
+            "https://audio.example/",
+            false,
+        );
+        mgr.update_media(
+            t_playing,
+            TabMediaState {
+                playback: MediaPlaybackState::Playing,
+                ..TabMediaState::default()
+            },
+        );
+
+        mgr.set_parking_policy(TabParkingPolicy {
+            keep_warm_tabs: 1,
+            park_after_secs: 60,
+        });
+
+        let base = Instant::now();
+        mgr.touch_tab_activity_at(t_old1, base);
+        mgr.touch_tab_activity_at(t_old2, base + Duration::from_secs(10));
+        mgr.touch_tab_activity_at(t_warm, base + Duration::from_secs(90));
+        mgr.touch_tab_activity_at(t_pinned, base);
+        mgr.touch_tab_activity_at(t_playing, base);
+
+        let parked = mgr.park_idle_tabs_at(base + Duration::from_secs(120));
+        assert_eq!(parked.len(), 2);
+        assert!(parked.contains(&t_old1));
+        assert!(parked.contains(&t_old2));
+
+        // Active, most recent warm, pinned, and playing-media tabs remain unparked.
+        assert_eq!(mgr.tab(active_id).unwrap().lifecycle, TabLifecycleState::Active);
+        assert_eq!(mgr.tab(t_warm).unwrap().lifecycle, TabLifecycleState::Background);
+        assert_eq!(mgr.tab(t_pinned).unwrap().lifecycle, TabLifecycleState::Background);
+        assert_eq!(mgr.tab(t_playing).unwrap().lifecycle, TabLifecycleState::Background);
+        assert_eq!(mgr.parked_tab_count(), 2);
+        assert_eq!(mgr.warm_tab_count(), 4);
+
+        // Parked tab preserves URL, title, history flags, zoom, and container metadata.
+        let parked_rec = mgr.tab(t_old1).unwrap();
+        assert_eq!(parked_rec.lifecycle, TabLifecycleState::Parked);
+        assert_eq!(parked_rec.nav.url, "https://old1.example/article");
+        assert_eq!(parked_rec.nav.title, "Old Article 1");
+        assert!(parked_rec.nav.can_go_back);
+        assert!(parked_rec.nav.can_go_forward);
+        assert_eq!(parked_rec.zoom_factor, 1.5);
+
+        // Wake restores Background/Active cleanly without losing metadata.
+        assert!(mgr.wake_tab(t_old1));
+        let woken = mgr.tab(t_old1).unwrap();
+        assert_eq!(woken.lifecycle, TabLifecycleState::Background);
+        assert_eq!(woken.nav.url, "https://old1.example/article");
+        assert!(woken.nav.can_go_back);
     }
 }
