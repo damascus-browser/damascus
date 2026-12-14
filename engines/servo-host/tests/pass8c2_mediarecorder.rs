@@ -1570,7 +1570,13 @@ fn pass8c2_mediarecorder_stream_shared_with_peer_connection_does_not_crash() {
         ),
         true,
     );
-    eprintln!("offer while recording: {}", result["offer"]);
+    // The offer is created (the peer connection does not get stuck). Known limitation: a
+    // stream which was already running for another consumer is left out of the offer.
+    assert_eq!(
+        result["offer"], "offer without video",
+        "{}",
+        result["offer"]
+    );
     assert_eq!(
         result["log"],
         serde_json::json!(["start", "dataavailable", "stop"]),
@@ -1633,15 +1639,19 @@ fn pass8c2_mediarecorder_stream_shared_with_peer_connection_does_not_crash() {
     } else {
         vec![]
     };
-    eprintln!(
-        "peer connection first: {}, then recorded {} bytes, {} frames",
-        again["offer"],
-        bytes.len(),
+    // A peer connection which got the stream first offers it, and the stream can still be
+    // recorded.
+    assert_eq!(again["offer"], "offer with video", "{}", again["offer"]);
+    assert!(
+        frames.len() >= 6,
+        "recorded {} frames of a stream owned by a peer connection",
         frames.len()
     );
-    if let Some(last) = frames.last() {
-        assert_colour(last.left, GREEN, "stream shared with a peer connection");
-    }
+    assert_colour(
+        frames.last().unwrap().left,
+        GREEN,
+        "stream shared with a peer connection",
+    );
 
     let third = harness.eval_js(3, "1 + 2", false);
     assert_eq!(third.as_f64(), Some(3.0));
@@ -2304,28 +2314,42 @@ fn pass8c2_mediarecorder_records_a_stream_which_is_also_previewed_or_recorded() 
             };
 
             // The canonical case: preview first, then record.
+            // Resolves once the element can show the stream (HAVE_CURRENT_DATA or better).
+            const playable = async (video) => {
+              const t0 = performance.now();
+              while (video.readyState < 2 && performance.now() - t0 < 6000) await sleep(20);
+              return video.readyState;
+            };
             await run("previewThenRecord", "#ff0000", async (painter, stream, recorder) => {
               const video = await preview(stream);
-              await sleep(300);
+              const readyState = await playable(video);
               const recording = await record(recorder, async () => {
                 await waitForFrames(painter, 10);
-                await sleep(700);
+                await sleep(500);
+                // New content while both consumers are attached.
+                painter.left = painter.right = "#ffff00";
+                await waitForFrames(painter, 10);
+                await sleep(500);
               });
-              return { log: recording.log, base64: toBase64(recording.bytes),
+              return { log: recording.log, base64: toBase64(recording.bytes), readyState,
                        video: [video.readyState, video.videoWidth, video.videoHeight, video.paused] };
             });
 
             // Record first, attach the preview while recording.
             await run("recordThenPreview", "#0000ff", async (painter, stream, recorder) => {
-              let video;
+              let video, readyState;
               const recording = await record(recorder, async () => {
                 await waitForFrames(painter, 10);
                 await sleep(300);
                 video = await preview(stream);
+                readyState = await playable(video);
+                // Painted only after the preview is attached and playable: the
+                // recording must keep receiving new frames.
+                painter.left = painter.right = "#ffff00";
                 await waitForFrames(painter, 10);
                 await sleep(700);
               });
-              return { log: recording.log, base64: toBase64(recording.bytes),
+              return { log: recording.log, base64: toBase64(recording.bytes), readyState,
                        video: [video.readyState, video.videoWidth, video.videoHeight, video.paused] };
             });
 
@@ -2369,8 +2393,22 @@ fn pass8c2_mediarecorder_records_a_stream_which_is_also_previewed_or_recorded() 
             run["elapsed"]
         );
     };
-    check("previewThenRecord", "base64", "vp8dec", RED);
-    check("recordThenPreview", "base64", "vp8dec", BLUE);
+    // Both recordings end with the frames painted after both consumers were attached.
+    check("previewThenRecord", "base64", "vp8dec", YELLOW);
+    check("recordThenPreview", "base64", "vp8dec", YELLOW);
+    for (name, first) in [("previewThenRecord", RED), ("recordThenPreview", BLUE)] {
+        let run = &result[name];
+        let frames = decode_webm_video(&base64_decode(run["base64"].as_str().unwrap()), "vp8dec");
+        assert_colour(frames.first().unwrap().left, first, name);
+        // The <video> element previewing the stream became playable with the right size.
+        assert!(
+            run["readyState"].as_u64().unwrap() >= 2,
+            "{name}: the preview never became playable: {}",
+            run["video"]
+        );
+        assert_eq!(run["video"][1], 160, "{name}: {}", run["video"]);
+        assert_eq!(run["video"][2], 120, "{name}: {}", run["video"]);
+    }
     check("twoRecorders", "base64", "vp8dec", GREEN);
     check("twoRecorders", "otherBase64", "vp9dec", GREEN);
     eprintln!(
@@ -2454,6 +2492,194 @@ fn pass8c2_mediarecorder_static_canvas_does_not_hold_back_the_audio_track() {
                 >= 3,
         "timeslice chunks of a static canvas recording: {sizes:?}"
     );
+}
+
+/// Ending the tracks of a recording in quick succession, in either order and at arbitrary
+/// moments, always finishes the recording: `dataavailable` and `stop` are fired promptly, also
+/// when the encoding branch of one track is waiting in the muxer for data of the other one.
+#[test]
+fn pass8c2_mediarecorder_ending_tracks_in_quick_succession_always_stops() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        &script(
+            r##"
+            const context = new AudioContext();
+            await context.resume();
+            const oscillator = context.createOscillator();
+            oscillator.connect(context.createGain()).connect(context.destination);
+            oscillator.start();
+            const runs = [];
+            for (let i = 0; i < 14; i++) {
+              // Odd runs record a canvas which is not repainted: its track is silent.
+              const painter = paintedCanvas(96, 64, "#ff0000", "#0000ff");
+              if (i % 2) painter.running = false;
+              const destination = context.createMediaStreamDestination();
+              oscillator.connect(destination);
+              const video = painter.canvas.captureStream(30).getVideoTracks()[0];
+              const audio = destination.stream.getAudioTracks()[0];
+              const recorder = new MediaRecorder(new MediaStream([video, audio]));
+              const log = [];
+              let size = 0;
+              for (const type of ["start", "stop", "error"]) {
+                recorder.addEventListener(type, () => log.push(type));
+              }
+              recorder.addEventListener("dataavailable", (event) => {
+                log.push("dataavailable");
+                size += event.data.size;
+              });
+              const stopped = once(recorder, "stop");
+              recorder.start();
+              await once(recorder, "start");
+              await sleep(60 + 25 * (i % 5));
+              const t0 = performance.now();
+              const [firstToEnd, lastToEnd] = (i % 4) < 2 ? [audio, video] : [video, audio];
+              firstToEnd.stop();
+              if (i % 3 === 0) await sleep(40);
+              lastToEnd.stop();
+              const outcome = await Promise.race([
+                stopped.then(() => "stopped"),
+                sleep(4000).then(() => "hung"),
+              ]);
+              painter.running = false;
+              painter.canvas.remove();
+              runs.push({ i, outcome, log, size, ms: Math.round(performance.now() - t0) });
+              if (outcome === "hung") break;
+            }
+            oscillator.stop();
+            await context.close();
+            return runs;
+            "##,
+        ),
+        true,
+    );
+    let runs = result.as_array().unwrap();
+    eprintln!(
+        "time from the last track ending to stop, ms: {:?}",
+        runs.iter()
+            .map(|run| run["ms"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(runs.len(), 14, "{result}");
+    for run in runs {
+        assert_eq!(run["outcome"], "stopped", "{run}");
+        assert_eq!(
+            run["log"],
+            serde_json::json!(["start", "dataavailable", "stop"]),
+            "{run}"
+        );
+        // Well below the 5 s the recorder waits for a pipeline which does not drain.
+        assert!(run["ms"].as_u64().unwrap() < 3000, "{run}");
+    }
+}
+
+/// Very large canvases are recorded scaled down: the frames of a recording are at most 4096
+/// pixels wide or high, which bounds the memory a recording holds.
+#[test]
+fn pass8c2_mediarecorder_very_large_canvas_is_recorded_scaled_down() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        &script(
+            r##"
+            const canvas = document.createElement("canvas");
+            canvas.width = 5000;
+            canvas.height = 2500;
+            const ctx = canvas.getContext("2d");
+            const paint = (left, right) => {
+              ctx.fillStyle = left;
+              ctx.fillRect(0, 0, 2500, 2500);
+              ctx.fillStyle = right;
+              ctx.fillRect(2500, 0, 2500, 2500);
+            };
+            paint("#ff0000", "#0000ff");
+            const recorder = new MediaRecorder(canvas.captureStream(), { mimeType: "video/webm" });
+            const recording = await record(recorder, async () => {
+              await sleep(500);
+              paint("#00ff00", "#ffff00");
+              await sleep(900);
+            });
+            return { log: recording.log, base64: toBase64(recording.bytes) };
+            "##,
+        ),
+        true,
+    );
+    assert_eq!(
+        result["log"],
+        serde_json::json!(["start", "dataavailable", "stop"])
+    );
+    let frames = decode_webm_video(&recording_bytes(&result), "vp8dec");
+    assert!(!frames.is_empty(), "the large canvas was not recorded");
+    for frame in &frames {
+        assert_eq!((frame.width, frame.height), (4096, 2048));
+    }
+    assert_colour(frames.first().unwrap().left, RED, "first frame");
+    assert_colour(frames.last().unwrap().left, GREEN, "last frame");
+    assert_colour(frames.last().unwrap().right, YELLOW, "last frame");
+}
+
+/// A track which never produces anything (here a canvas without pixels) must not keep the
+/// recording from stopping, and what is recorded must be a valid file of the other tracks.
+///
+/// Known limitation, asserted here as it is: the muxer cannot write its headers before it
+/// knows the format of every track, so until the recording stops the data of the other
+/// tracks waits (and is dropped beyond a bound). Only the end of their data is recorded.
+#[test]
+fn pass8c2_mediarecorder_track_without_data_does_not_hang_the_recording() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        &script(
+            r##"
+            const canvas = document.createElement("canvas");
+            canvas.width = 0;
+            canvas.height = 0;
+            const context = new AudioContext();
+            await context.resume();
+            const oscillator = context.createOscillator();
+            oscillator.frequency.value = 440;
+            const gain = context.createGain();
+            gain.gain.value = 0.5;
+            const destination = context.createMediaStreamDestination();
+            oscillator.connect(gain).connect(destination);
+            oscillator.start();
+            const stream = new MediaStream([
+              ...canvas.captureStream(30).getTracks(),
+              ...destination.stream.getTracks(),
+            ]);
+            const t0 = performance.now();
+            const recording = await record(new MediaRecorder(stream),
+              async () => { await sleep(2500); }, 500);
+            const recordedFor = performance.now() - t0;
+            oscillator.stop();
+            await context.close();
+            return { recordedFor, log: recording.log,
+                     sizes: recording.chunks.map((chunk) => chunk.size),
+                     base64: toBase64(recording.bytes) };
+            "##,
+        ),
+        true,
+    );
+    let recorded_for = result["recordedFor"].as_f64().unwrap() / 1000.0;
+    let bytes = recording_bytes(&result);
+    let audio = decode_audio(&bytes, "matroskademux ! opusdec");
+    let seconds = audio.samples as f64 / f64::from(audio.rate.max(1));
+    eprintln!(
+        "track without data: recorded for {recorded_for} s, {seconds} s of audio, chunks {}",
+        result["sizes"]
+    );
+    assert_eq!(
+        result["log"].as_array().unwrap().last().unwrap(),
+        "stop",
+        "{}",
+        result["log"]
+    );
+    // 2.5 s of recording, and a stop which does not run into the drain timeout.
+    assert!(
+        recorded_for < 5.0,
+        "stopping took too long: {recorded_for} s"
+    );
+    assert!(audio.samples > 0, "the audio track was not recorded at all");
 }
 
 /// The JavaScript of the `media.mediarecorder` probe in `scripts/compat_audit.py`, which
