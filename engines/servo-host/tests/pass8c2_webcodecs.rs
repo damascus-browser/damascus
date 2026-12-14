@@ -1230,7 +1230,7 @@ fn pass8c2_webcodecs_codec_state_errors_reset_and_close() {
             for (let i = 0; i < 400 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
             return condition();
         };
-        const frame = () => new VideoFrame(new Uint8Array(64 * 48 * 4).fill(128), { format: "RGBA", codedWidth: 64, codedHeight: 48, timestamp: 0 });
+        const frame = (timestamp = 0) => new VideoFrame(new Uint8Array(64 * 48 * 4).fill(128), { format: "RGBA", codedWidth: 64, codedHeight: 48, timestamp });
         const result = {};
 
         // Constructors require both callbacks.
@@ -1325,18 +1325,20 @@ fn pass8c2_webcodecs_codec_state_errors_reset_and_close() {
             const flush = errorName(() => encoder.flush());
             encoder.reset();
             result.reset = { state: encoder.state, queue: encoder.encodeQueueSize, flush: await flush };
-            await nextTask();
-            const chunksAfterReset = chunks.length;
-            await new Promise((resolve) => setTimeout(resolve, 200));
-            result.reset.noOutputAfterReset = chunks.length === chunksAfterReset;
+            // Everything that was encoded before the reset has the timestamp 0.
+            const chunksAtReset = chunks.length;
 
-            // The encoder can be configured and used again after a reset.
+            // The encoder can be configured and used again after a reset. Nothing of the
+            // work from before the reset is output any more: every chunk that arrives from
+            // here on is of the new frame, which has another timestamp.
             encoder.configure({ codec: "vp8", width: 64, height: 48 });
-            const again = frame();
+            const again = frame(777000);
             encoder.encode(again);
             again.close();
             await encoder.flush();
-            result.afterReset = { chunks: chunks.length - chunksAfterReset, type: chunks.length ? chunks[chunks.length - 1].type : null, errors };
+            await nextTask();
+            const later = chunks.slice(chunksAtReset);
+            result.afterReset = { timestamps: later.map((chunk) => chunk.timestamp), type: later.length ? later[0].type : null, errors };
             // close() does not invoke the error callback.
             encoder.close();
             await nextTask();
@@ -1395,8 +1397,7 @@ fn pass8c2_webcodecs_codec_state_errors_reset_and_close() {
     assert_eq!(res["reset"]["state"], "unconfigured", "{res}");
     assert_eq!(res["reset"]["queue"], 0, "{res}");
     assert_eq!(res["reset"]["flush"], "AbortError", "{res}");
-    assert_eq!(res["reset"]["noOutputAfterReset"], true, "{res}");
-    assert_eq!(res["afterReset"]["chunks"], 1, "{res}");
+    assert_eq!(res["afterReset"]["timestamps"], serde_json::json!([777000]), "{res}");
     assert_eq!(res["afterReset"]["type"], "key", "{res}");
     assert_eq!(res["afterReset"]["errors"], serde_json::json!([]), "{res}");
     assert_eq!(res["closeErrors"], 0, "{res}");
@@ -1447,4 +1448,936 @@ fn pass8c2_webcodecs_compat_audit_probe_passes() {
     assert_eq!(res["id"], "media.webcodecs", "{res}");
     assert_eq!(res["probeType"], "behavioral", "{res}");
     assert_eq!(res["status"], "PASS", "{res}");
+}
+
+/// JS helpers for the tests of the limits and of the behaviour with hostile input.
+const CODEC_HELPERS: &str = r#"
+    const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const settled = (promise) => promise.then(() => "resolved", (e) => e.name);
+    const makeFrame = (k, width = 64, height = 48, timestamp = 1000 + k * 33333) => {
+        const rgba = new Uint8Array(width * height * 4);
+        for (let y = 0; y < height; y++)
+            for (let x = 0; x < width; x++)
+                rgba.set([40 + 2 * (x % 64) + 10 * (k % 8), 200 - 3 * (y % 48), 60 + (x + y) % 100, 255], (y * width + x) * 4);
+        return new VideoFrame(rgba, { format: "RGBA", codedWidth: width, codedHeight: height, timestamp, duration: 33333 });
+    };
+    // Encodes `count` frames, and returns the chunks and the configuration for a decoder.
+    const encodeFrames = async (codec, count, extra = {}) => {
+        const chunks = [], errors = [];
+        let config = null;
+        const encoder = new VideoEncoder({
+            output: (chunk, metadata) => { chunks.push(chunk); if (metadata && metadata.decoderConfig) config = config || metadata.decoderConfig; },
+            error: (e) => errors.push(e.name + ": " + e.message),
+        });
+        encoder.configure({ codec, width: 64, height: 48, bitrate: 1000000, framerate: 30, ...extra });
+        for (let k = 0; k < count; k++) {
+            const frame = makeFrame(k);
+            encoder.encode(frame, { keyFrame: k === 0 });
+            frame.close();
+        }
+        await encoder.flush();
+        encoder.close();
+        return { chunks, config, errors };
+    };
+    const bytesOf = (chunk) => { const bytes = new Uint8Array(chunk.byteLength); chunk.copyTo(bytes); return bytes; };
+    // Decodes chunks that are given as { type, timestamp, data }, and reports what happened.
+    const decodeAll = async (config, inputs) => {
+        const errors = [], messages = [], timestamps = [];
+        const decoder = new VideoDecoder({
+            output: (frame) => { timestamps.push(frame.timestamp); frame.close(); },
+            error: (e) => { errors.push(e.name); messages.push(e.message); },
+        });
+        decoder.configure(config);
+        let thrown = null;
+        try {
+            for (const input of inputs) decoder.decode(new EncodedVideoChunk(input));
+        } catch (e) { thrown = e.name; }
+        const flush = decoder.state === "configured" ? await settled(decoder.flush()) : "not configured";
+        await nextTask();
+        const state = decoder.state;
+        if (state !== "closed") decoder.close();
+        return { errors, messages, timestamps, thrown, flush, state };
+    };
+    const asInput = (chunk) => ({ type: chunk.type, timestamp: chunk.timestamp, data: bytesOf(chunk) });
+    const noise = (length) => Uint8Array.from({ length }, (_, i) => (i * 37 + 11) & 0xff);
+"#;
+
+fn run_codec(harness: &LiveServoHarness, request_id: u64, body: &str) -> serde_json::Value {
+    run(harness, request_id, &format!("{CODEC_HELPERS} {body}"))
+}
+
+/// The engine still answers, and its codecs still work.
+fn assert_engine_alive(harness: &LiveServoHarness, request_id: u64) {
+    let res = run_codec(
+        harness,
+        request_id,
+        r#"
+        const encoded = await encodeFrames("vp8", 2);
+        const decoded = await decodeAll(encoded.config, encoded.chunks.map(asInput));
+        return { chunks: encoded.chunks.length, encoderErrors: encoded.errors, decoded };
+        "#,
+    );
+    assert_eq!(res["chunks"], 2, "{res}");
+    assert_eq!(res["encoderErrors"], serde_json::json!([]), "{res}");
+    assert_eq!(res["decoded"]["errors"], serde_json::json!([]), "{res}");
+    assert_eq!(
+        res["decoded"]["timestamps"],
+        serde_json::json!([1000, 34333]),
+        "{res}"
+    );
+    assert_eq!(res["decoded"]["flush"], "resolved", "{res}");
+}
+
+#[test]
+fn pass8c2_webcodecs_out_of_range_bitrate_is_an_error_not_a_hang() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run_codec(
+        &harness,
+        1,
+        r#"
+        const result = {};
+        for (const [name, bitrate] of [["huge", 3e9], ["atLimit", 1e9], ["tiny", 1]]) {
+            const config = { codec: "vp8", width: 64, height: 64, bitrate };
+            const supported = (await VideoEncoder.isConfigSupported(config)).supported;
+            const errors = [];
+            const chunks = [];
+            const encoder = new VideoEncoder({ output: (chunk) => chunks.push(chunk.timestamp), error: (e) => errors.push(e.name) });
+            encoder.configure(config);
+            let encode = null;
+            for (let k = 0; k < 5; k++) {
+                const frame = makeFrame(k, 64, 64);
+                encode = await errorName(() => encoder.encode(frame));
+                frame.close();
+            }
+            const flush = encoder.state === "configured" ? await settled(encoder.flush()) : "not configured";
+            await nextTask();
+            result[name] = { supported, errors, chunks, encode, flush, state: encoder.state, queue: encoder.encodeQueueSize };
+            if (encoder.state !== "closed") encoder.close();
+        }
+        // The same for H.264, whose encoders take the bitrate in other units.
+        {
+            const config = { codec: "avc1.42001f", width: 64, height: 64, bitrate: 3e9 };
+            const errors = [];
+            const encoder = new VideoEncoder({ output: () => {}, error: (e) => errors.push(e.name) });
+            encoder.configure(config);
+            const frame = makeFrame(0, 64, 64);
+            encoder.encode(frame);
+            frame.close();
+            result.h264 = { supported: (await VideoEncoder.isConfigSupported(config)).supported, flush: await settled(encoder.flush()), errors, state: encoder.state };
+        }
+        return result;
+        "#,
+    );
+    // A bitrate that no encoder takes is not supported, which is reported the way the
+    // specification says: through the error callback, with the pending flush rejected.
+    for name in ["huge", "h264"] {
+        assert_eq!(res[name]["supported"], false, "{name}: {res}");
+        assert_eq!(
+            res[name]["errors"],
+            serde_json::json!(["NotSupportedError"]),
+            "{name}: {res}"
+        );
+        assert_eq!(res[name]["flush"], "NotSupportedError", "{name}: {res}");
+        assert_eq!(res[name]["state"], "closed", "{name}: {res}");
+    }
+    assert_eq!(res["huge"]["chunks"], serde_json::json!([]), "{res}");
+    assert_eq!(res["huge"]["queue"], 0, "{res}");
+    // Extreme bitrates that are supported are used, or lead to an error: never to a hang.
+    for name in ["atLimit", "tiny"] {
+        assert_eq!(res[name]["supported"], true, "{name}: {res}");
+        let flush = res[name]["flush"].as_str().unwrap();
+        if res[name]["errors"] == serde_json::json!([]) {
+            assert_eq!(flush, "resolved", "{name}: {res}");
+            // An encoder may drop frames when the bitrate leaves no room for them. The
+            // chunks that it does produce have the timestamps of their frames.
+            let chunks: Vec<i64> = res[name]["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|timestamp| timestamp.as_i64().unwrap())
+                .collect();
+            let frames: Vec<i64> = (0..5).map(|k| 1000 + k * 33333).collect();
+            assert!(
+                chunks.iter().all(|timestamp| frames.contains(timestamp)),
+                "{name}: {res}"
+            );
+            assert!(
+                chunks.windows(2).all(|pair| pair[0] < pair[1]),
+                "{name}: {res}"
+            );
+            if name == "atLimit" {
+                assert_eq!(chunks, frames, "{name}: {res}");
+            }
+        } else {
+            assert_eq!(res[name]["state"], "closed", "{name}: {res}");
+            assert_ne!(flush, "resolved", "{name}: {res}");
+        }
+    }
+    assert_engine_alive(&harness, 2);
+}
+
+#[test]
+fn pass8c2_webcodecs_live_codecs_are_capped_per_global() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run_codec(
+        &harness,
+        1,
+        r#"
+        // Forty encoders with unfinished work: each of the first thirty-two has a codec
+        // implementation of its own, and there are none left for the others.
+        const encoders = [], errors = [];
+        for (let i = 0; i < 40; i++) {
+            errors.push([]);
+            const encoder = new VideoEncoder({ output: () => {}, error: (e) => errors[i].push(e.name) });
+            encoder.configure({ codec: "vp8", width: 64, height: 48 });
+            const frame = makeFrame(i);
+            encoder.encode(frame);
+            frame.close();
+            encoders.push(encoder);
+        }
+        await nextTask();
+        await nextTask();
+        const states = encoders.map((encoder) => encoder.state);
+        // An encoder that is over the limit rejects its flush as well.
+        const flushOfRefused = states[39] === "configured" ? await settled(encoders[39].flush()) : "not configured";
+        // Codecs that finish their work, or are closed, make room for others.
+        const flushOfFirst = await settled(encoders[0].flush());
+        for (const encoder of encoders) if (encoder.state !== "closed") encoder.close();
+        const again = await encodeFrames("vp8", 3);
+        return { states, errors, flushOfRefused, flushOfFirst, again: { chunks: again.chunks.length, errors: again.errors } };
+        "#,
+    );
+    let states = res["states"].as_array().unwrap();
+    let errors = res["errors"].as_array().unwrap();
+    for index in 0..40 {
+        if index < 32 {
+            assert_eq!(states[index], "configured", "{index}: {res}");
+            assert_eq!(errors[index], serde_json::json!([]), "{index}: {res}");
+        } else {
+            assert_eq!(states[index], "closed", "{index}: {res}");
+            assert_eq!(
+                errors[index],
+                serde_json::json!(["QuotaExceededError"]),
+                "{index}: {res}"
+            );
+        }
+    }
+    assert_eq!(res["flushOfRefused"], "not configured", "{res}");
+    assert_eq!(res["flushOfFirst"], "resolved", "{res}");
+    assert_eq!(res["again"]["chunks"], 3, "{res}");
+    assert_eq!(res["again"]["errors"], serde_json::json!([]), "{res}");
+    assert_engine_alive(&harness, 2);
+}
+
+/// The script of a worker that encodes and decodes video, and posts what it got.
+const WORKER_SCRIPT: &str = r#"
+    const makeFrame = (k) => {
+        const rgba = new Uint8Array(64 * 48 * 4);
+        for (let i = 0; i < 64 * 48; i++) rgba.set([200, 40 + 20 * k, 90, 255], i * 4);
+        return new VideoFrame(rgba, { format: "RGBA", codedWidth: 64, codedHeight: 48, timestamp: 500 + k * 1000 });
+    };
+    self.onmessage = async (event) => {
+        try {
+            const errors = [], chunks = [], frames = [];
+            let config = null;
+            const encoder = new VideoEncoder({
+                output: (chunk, metadata) => { chunks.push(chunk); if (metadata && metadata.decoderConfig) config = config || metadata.decoderConfig; },
+                error: (e) => errors.push("encoder " + e.name),
+            });
+            encoder.configure({ codec: "vp8", width: 64, height: 48, bitrate: 1000000 });
+            const count = event.data.count;
+            for (let k = 0; k < count; k++) { const frame = makeFrame(k % 8); encoder.encode(frame, { keyFrame: k === 0 }); frame.close(); }
+            if (event.data.leaveUnfinished) {
+                // Work is queued, and a flush is pending, when the worker is terminated.
+                encoder.flush().catch(() => {});
+                self.postMessage({ started: true, queue: encoder.encodeQueueSize });
+                return;
+            }
+            await encoder.flush();
+            const decoder = new VideoDecoder({ output: (frame) => frames.push(frame), error: (e) => errors.push("decoder " + e.name) });
+            decoder.configure(config);
+            for (const chunk of chunks) decoder.decode(chunk);
+            await decoder.flush();
+            const pixels = [];
+            for (const frame of frames) {
+                const rgba = new Uint8Array(frame.allocationSize({ format: "RGBA" }));
+                await frame.copyTo(rgba, { format: "RGBA" });
+                pixels.push(Array.from(rgba.slice(0, 4)));
+                frame.close();
+            }
+            self.postMessage({
+                errors, chunks: chunks.length, types: chunks.map((chunk) => chunk.type),
+                timestamps: frames.map((frame) => frame.timestamp), pixels,
+                isWorker: typeof DedicatedWorkerGlobalScope !== "undefined" && self instanceof DedicatedWorkerGlobalScope,
+            });
+        } catch (e) {
+            self.postMessage({ failed: e.name + ": " + e.message });
+        }
+    };
+"#;
+
+#[test]
+fn pass8c2_webcodecs_codecs_work_in_a_dedicated_worker() {
+    let harness = LiveServoHarness::start(PAGE);
+    let body = format!(
+        r#"
+        const url = URL.createObjectURL(new Blob([{script}], {{ type: "text/javascript" }}));
+        const worker = new Worker(url);
+        const reply = new Promise((resolve, reject) => {{
+            worker.onmessage = (event) => resolve(event.data);
+            worker.onerror = (event) => reject(new Error("worker error: " + event.message));
+        }});
+        worker.postMessage({{ count: 3 }});
+        const result = await reply;
+        worker.terminate();
+        return result;
+        "#,
+        script = serde_json::to_string(WORKER_SCRIPT).unwrap(),
+    );
+    let res = run(&harness, 1, &body);
+    assert!(res["failed"].is_null(), "{res}");
+    assert_eq!(res["isWorker"], true, "{res}");
+    assert_eq!(res["errors"], serde_json::json!([]), "{res}");
+    assert_eq!(res["chunks"], 3, "{res}");
+    assert_eq!(res["types"][0], "key", "{res}");
+    assert_eq!(
+        res["timestamps"],
+        serde_json::json!([500, 1500, 2500]),
+        "{res}"
+    );
+    // Every frame has one colour: red 200, green 40 + 20 k, blue 90.
+    for (k, pixel) in res["pixels"].as_array().unwrap().iter().enumerate() {
+        let pixel = as_u8_vec(pixel);
+        let expected = [200i32, 40 + 20 * k as i32, 90, 255];
+        for channel in 0..4 {
+            assert!(
+                (i32::from(pixel[channel]) - expected[channel]).abs() <= 12,
+                "frame {k}: {pixel:?} is not close to {expected:?}: {res}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pass8c2_webcodecs_teardown_with_unfinished_work_does_not_hang() {
+    let harness = LiveServoHarness::start(PAGE);
+    // A worker is terminated while its encoder has queued work and a pending flush.
+    let body = format!(
+        r#"
+        const url = URL.createObjectURL(new Blob([{script}], {{ type: "text/javascript" }}));
+        const result = {{ workers: [] }};
+        for (let i = 0; i < 3; i++) {{
+            const worker = new Worker(url);
+            const reply = new Promise((resolve, reject) => {{
+                worker.onmessage = (event) => resolve(event.data);
+                worker.onerror = (event) => reject(new Error("worker error: " + event.message));
+            }});
+            worker.postMessage({{ count: 40, leaveUnfinished: true }});
+            result.workers.push(await reply);
+            worker.terminate();
+        }}
+        return result;
+        "#,
+        script = serde_json::to_string(WORKER_SCRIPT).unwrap(),
+    );
+    let res = run(&harness, 1, &body);
+    for worker in res["workers"].as_array().unwrap() {
+        assert_eq!(worker["started"], true, "{res}");
+        // The codec was saturated: most of the frames were still queued.
+        assert!(worker["queue"].as_u64().unwrap() >= 30, "{res}");
+    }
+    assert_engine_alive(&harness, 2);
+
+    // A document is discarded while its encoder and decoder have unfinished work.
+    let res = run_codec(
+        &harness,
+        3,
+        r#"
+        const result = { frames: [] };
+        for (let i = 0; i < 3; i++) {
+            const iframe = document.createElement("iframe");
+            const started = new Promise((resolve) => window.addEventListener("message", (event) => resolve(event.data), { once: true }));
+            iframe.srcdoc = `<script>
+                (async () => {
+                    try {
+                        const encoder = new VideoEncoder({ output: () => {}, error: () => {} });
+                        encoder.configure({ codec: "vp8", width: 64, height: 48 });
+                        for (let k = 0; k < 40; k++) {
+                            const frame = new VideoFrame(new Uint8Array(64 * 48 * 4).fill(k), { format: "RGBA", codedWidth: 64, codedHeight: 48, timestamp: k });
+                            encoder.encode(frame);
+                            frame.close();
+                        }
+                        encoder.flush().catch(() => {});
+                        const image = new ImageDecoder({ type: "image/png", data: new Uint8Array(100) });
+                        image.decode().catch(() => {});
+                        parent.postMessage({ started: true, queue: encoder.encodeQueueSize }, "*");
+                    } catch (e) {
+                        parent.postMessage({ failed: e.name + ": " + e.message }, "*");
+                    }
+                })();
+            <\/script>`;
+            document.body.appendChild(iframe);
+            result.frames.push(await started);
+            iframe.remove();
+        }
+        return result;
+        "#,
+    );
+    for frame in res["frames"].as_array().unwrap() {
+        assert_eq!(frame["started"], true, "{res}");
+        assert!(frame["queue"].as_u64().unwrap() >= 30, "{res}");
+    }
+    assert_engine_alive(&harness, 4);
+}
+
+#[test]
+fn pass8c2_webcodecs_saturated_codec_keeps_work_queued() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run_codec(
+        &harness,
+        1,
+        r#"
+        const width = 320, height = 240, count = 60;
+        const chunks = [], errors = [], queueSizesAtDequeue = [];
+        const encoder = new VideoEncoder({ output: (chunk) => chunks.push(chunk.timestamp), error: (e) => errors.push(e.name) });
+        encoder.addEventListener("dequeue", () => queueSizesAtDequeue.push(encoder.encodeQueueSize));
+        encoder.configure({ codec: "vp8", width, height, bitrate: 1000000, latencyMode: "realtime" });
+        const queueSizesWhileEncoding = [];
+        for (let k = 0; k < count; k++) {
+            const frame = makeFrame(k, width, height, k * 1000);
+            encoder.encode(frame);
+            frame.close();
+            queueSizesWhileEncoding.push(encoder.encodeQueueSize);
+        }
+        const dequeuesBeforeYield = queueSizesAtDequeue.length;
+        await encoder.flush();
+        await nextTask();
+        const result = { queueSizesWhileEncoding, queueSizesAtDequeue, dequeuesBeforeYield, chunks, errors, queueAfterFlush: encoder.encodeQueueSize };
+
+        // The same for a decoder.
+        const encoded = await encodeFrames("vp8", 40);
+        const frames = [], decoderDequeues = [];
+        const decoder = new VideoDecoder({ output: (frame) => { frames.push(frame.timestamp); frame.close(); }, error: (e) => errors.push(e.name) });
+        decoder.ondequeue = () => decoderDequeues.push(decoder.decodeQueueSize);
+        decoder.configure(encoded.config);
+        for (const chunk of encoded.chunks) decoder.decode(chunk);
+        result.decodeQueueAfterLoop = decoder.decodeQueueSize;
+        await decoder.flush();
+        await nextTask();
+        result.decoder = { frames: frames.length, inOrder: frames.every((t, i) => t === 1000 + i * 33333), dequeues: decoderDequeues, queueAfterFlush: decoder.decodeQueueSize };
+        encoder.close(); decoder.close();
+        return result;
+        "#,
+    );
+    assert_eq!(res["errors"], serde_json::json!([]), "{res}");
+    // The codec takes eight frames; while it is saturated the others stay in the control
+    // message queue, and count towards encodeQueueSize.
+    let while_encoding: Vec<u64> = res["queueSizesWhileEncoding"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|size| size.as_u64().unwrap())
+        .collect();
+    let expected: Vec<u64> = (1..=60u64).map(|k| k.saturating_sub(8)).collect();
+    assert_eq!(while_encoding, expected, "{res}");
+    assert_eq!(res["dequeuesBeforeYield"], 0, "{res}");
+    // The queue drains as the codec makes progress, with dequeue events on the way.
+    let at_dequeue: Vec<u64> = res["queueSizesAtDequeue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|size| size.as_u64().unwrap())
+        .collect();
+    assert!(at_dequeue.len() >= 3, "{res}");
+    assert!(
+        at_dequeue.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{res}"
+    );
+    assert_eq!(at_dequeue.last(), Some(&0), "{res}");
+    assert_eq!(res["queueAfterFlush"], 0, "{res}");
+    let timestamps: Vec<u64> = (0..60).map(|k| k * 1000).collect();
+    assert_eq!(res["chunks"], serde_json::json!(timestamps), "{res}");
+
+    assert_eq!(res["decodeQueueAfterLoop"], 32, "{res}");
+    assert_eq!(res["decoder"]["frames"], 40, "{res}");
+    assert_eq!(res["decoder"]["inOrder"], true, "{res}");
+    assert_eq!(res["decoder"]["queueAfterFlush"], 0, "{res}");
+    assert!(
+        res["decoder"]["dequeues"].as_array().unwrap().len() >= 2,
+        "{res}"
+    );
+}
+
+#[test]
+fn pass8c2_webcodecs_garbage_in_the_middle_of_a_stream_is_an_error() {
+    let harness = LiveServoHarness::start(PAGE);
+    for (request_id, codec) in [(1, "vp8"), (2, "avc1.42001f")] {
+        let body = format!(
+            r#"
+            const encoded = await encodeFrames("{codec}", 6);
+            const inputs = encoded.chunks.map(asInput);
+            // Chunk 2 is replaced by bytes that are not data of the codec at all.
+            const withNoise = inputs.map((input, i) => i === 2 ? {{ ...input, data: noise(input.data.length) }} : input);
+            // Chunk 2 keeps its structure, and the coded picture in it is replaced: after
+            // the frame tag of VP8, and inside of the last NAL unit (the slice) of H.264,
+            // whose NAL units are prefixed with their length.
+            const pictureOffset = (data) => {{
+                if ("{codec}" === "vp8") return 3;
+                let offset = 0;
+                for (;;) {{
+                    const length = (data[offset] << 24 | data[offset + 1] << 16 | data[offset + 2] << 8 | data[offset + 3]) >>> 0;
+                    if (offset + 4 + length >= data.length) return offset + 4 + 3;
+                    offset += 4 + length;
+                }}
+            }};
+            const withDamage = inputs.map((input, i) => {{
+                if (i !== 2) return input;
+                const data = input.data.slice();
+                const offset = pictureOffset(data);
+                data.set(noise(data.length - offset), offset);
+                return {{ ...input, data, damaged: data.length - offset }};
+            }});
+            const damagedBytes = withDamage[2].damaged;
+            // Chunk 2 is cut off.
+            const withTruncation = inputs.map((input, i) => i === 2 ? {{ ...input, data: input.data.slice(0, Math.max(1, input.data.length >> 1)) }} : input);
+            // The key chunk is cut off right after its headers.
+            const withTruncatedKey = inputs.map((input, i) => i === 0 ? {{ ...input, data: input.data.slice(0, 12) }} : input);
+            return {{
+                encoderErrors: encoded.errors, count: inputs.length, damagedBytes,
+                intact: await decodeAll(encoded.config, inputs),
+                noise: await decodeAll(encoded.config, withNoise),
+                damage: await decodeAll(encoded.config, withDamage),
+                truncation: await decodeAll(encoded.config, withTruncation),
+                truncatedKey: await decodeAll(encoded.config, withTruncatedKey),
+                empty: await decodeAll(encoded.config, inputs.map((input, i) => i === 2 ? {{ ...input, data: new Uint8Array(0) }} : input)),
+            }};
+            "#
+        );
+        let res = run_codec(&harness, request_id, &body);
+        eprintln!("{codec}: {res}");
+        assert_eq!(
+            res["encoderErrors"],
+            serde_json::json!([]),
+            "{codec}: {res}"
+        );
+        assert_eq!(res["count"], 6, "{codec}: {res}");
+        assert!(res["damagedBytes"].as_u64().unwrap() >= 8, "{codec}: {res}");
+        assert_eq!(
+            res["intact"]["errors"],
+            serde_json::json!([]),
+            "{codec}: {res}"
+        );
+        assert_eq!(
+            res["intact"]["timestamps"].as_array().unwrap().len(),
+            6,
+            "{codec}: {res}"
+        );
+        assert_eq!(res["intact"]["flush"], "resolved", "{codec}: {res}");
+
+        // Data that is not of the codec closes the decoder with an EncodingError, which
+        // also rejects the flush. Frames from before the error may have been output.
+        for case in ["noise", "empty"] {
+            let outcome = &res[case];
+            assert_eq!(
+                outcome["errors"],
+                serde_json::json!(["EncodingError"]),
+                "{codec} {case}: {res}"
+            );
+            assert_eq!(outcome["flush"], "EncodingError", "{codec} {case}: {res}");
+            assert_eq!(outcome["state"], "closed", "{codec} {case}: {res}");
+            assert!(
+                outcome["timestamps"].as_array().unwrap().len() <= 2,
+                "{codec} {case}: {res}"
+            );
+        }
+        // Damage inside of a chunk is for the decoder to detect: it either reports an
+        // error, or conceals the damage. Either way everything settles.
+        for case in ["damage", "truncation", "truncatedKey"] {
+            let outcome = &res[case];
+            let errors = outcome["errors"].as_array().unwrap();
+            if errors.is_empty() {
+                assert_eq!(outcome["flush"], "resolved", "{codec} {case}: {res}");
+                assert!(
+                    outcome["timestamps"].as_array().unwrap().len() <= 6,
+                    "{codec} {case}: {res}"
+                );
+            } else {
+                assert_eq!(
+                    outcome["errors"],
+                    serde_json::json!(["EncodingError"]),
+                    "{codec} {case}: {res}"
+                );
+                assert_eq!(outcome["flush"], "EncodingError", "{codec} {case}: {res}");
+                assert_eq!(outcome["state"], "closed", "{codec} {case}: {res}");
+            }
+        }
+    }
+    assert_engine_alive(&harness, 3);
+}
+
+#[test]
+fn pass8c2_webcodecs_oversized_frames_in_bitstreams_are_refused() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run_codec(
+        &harness,
+        1,
+        r#"
+        const result = {};
+        // Configurations for frames that are larger than 8192 pixels are not supported.
+        result.config = {
+            decoder: (await VideoDecoder.isConfigSupported({ codec: "vp8", codedWidth: 8193, codedHeight: 16 })).supported,
+            decoderAtLimit: (await VideoDecoder.isConfigSupported({ codec: "vp8", codedWidth: 8192, codedHeight: 8192 })).supported,
+            encoder: (await VideoEncoder.isConfigSupported({ codec: "vp8", width: 16, height: 8193 })).supported,
+        };
+
+        // A VP8 key frame whose header says that it is 16383x16383 pixels.
+        const vp8 = new Uint8Array(20);
+        vp8.set([0x50, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0xff, 0x3f, 0xff, 0x3f]);
+        result.vp8 = await decodeAll({ codec: "vp8" }, [{ type: "key", timestamp: 0, data: vp8 }]);
+
+        // A VP9 key frame whose header says that it is 65536x65536 pixels.
+        const vp9 = new Uint8Array(32);
+        vp9.set([0x82, 0x49, 0x83, 0x42, 0x2f, 0xff, 0xff, 0xff, 0xf0]);
+        result.vp9 = await decodeAll({ codec: "vp09.00.10.08" }, [{ type: "key", timestamp: 0, data: vp9 }]);
+
+        // An H.264 stream whose sequence parameter set says that it is 16368x16368 pixels.
+        const bits = () => {
+            const values = [];
+            const writer = {
+                u: (count, value) => { for (let i = count - 1; i >= 0; i--) values.push((value >> i) & 1); return writer; },
+                ue: (value) => { const length = Math.floor(Math.log2(value + 1)); writer.u(length, 0); return writer.u(length + 1, value + 1); },
+                nal: (header) => {
+                    values.push(1);
+                    while (values.length % 8) values.push(0);
+                    const payload = [];
+                    for (let i = 0; i < values.length; i += 8) {
+                        const byte = values.slice(i, i + 8).reduce((byte, bit) => byte << 1 | bit, 0);
+                        // Emulation prevention.
+                        if (payload.length >= 2 && payload[payload.length - 1] === 0 && payload[payload.length - 2] === 0 && byte <= 3) payload.push(3);
+                        payload.push(byte);
+                    }
+                    return [0, 0, 0, 1, header, ...payload];
+                },
+            };
+            return writer;
+        };
+        const sps = bits().u(8, 66).u(8, 0).u(8, 51).ue(0).ue(0).ue(0).ue(0).ue(1).u(1, 0).ue(1022).ue(1022).u(1, 1).u(1, 1).u(1, 0).u(1, 0).nal(0x67);
+        const pps = bits().ue(0).ue(0).u(1, 0).u(1, 0).ue(0).ue(0).ue(0).u(1, 0).u(2, 0).ue(0).ue(0).ue(0).u(1, 0).u(1, 0).u(1, 0).nal(0x68);
+        // An IDR slice: first_mb_in_slice 0, slice_type 7 (I), pic_parameter_set_id 0, ...
+        const slice = bits().ue(0).ue(7).ue(0).u(4, 0).ue(0).u(4, 0).u(1, 0).u(1, 0).ue(0).u(32, 0x5a5a5a5a | 0).nal(0x65);
+        result.h264 = await decodeAll({ codec: "avc1.42001f" }, [{ type: "key", timestamp: 0, data: new Uint8Array([...sps, ...pps, ...slice]) }]);
+        return result;
+        "#,
+    );
+    eprintln!("{res}");
+    assert_eq!(res["config"]["decoder"], false, "{res}");
+    assert_eq!(res["config"]["decoderAtLimit"], true, "{res}");
+    assert_eq!(res["config"]["encoder"], false, "{res}");
+    for codec in ["vp8", "vp9", "h264"] {
+        let outcome = &res[codec];
+        assert_eq!(
+            outcome["errors"],
+            serde_json::json!(["EncodingError"]),
+            "{codec}: {res}"
+        );
+        assert_eq!(
+            outcome["timestamps"],
+            serde_json::json!([]),
+            "{codec}: {res}"
+        );
+        assert_eq!(outcome["flush"], "EncodingError", "{codec}: {res}");
+        assert_eq!(outcome["state"], "closed", "{codec}: {res}");
+    }
+    assert_engine_alive(&harness, 2);
+}
+
+#[test]
+fn pass8c2_webcodecs_decoder_timestamps_and_chunks_without_output() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run_codec(
+        &harness,
+        1,
+        r#"
+        const result = {};
+        const encoded = await encodeFrames("vp8", 6);
+        const inputs = encoded.chunks.map(asInput);
+
+        // Frames have exactly the timestamps of their chunks, however far apart they are
+        // and whatever their order is.
+        const timestamps = [7200000000, 0, -3600000001, -9000000000000, 9007199254740, 5];
+        result.timestamps = await decodeAll(encoded.config, inputs.map((input, i) => ({ ...input, timestamp: timestamps[i] })));
+        // The frames of H.264 are output in the order of their timestamps.
+        const h264 = await encodeFrames("avc1.42001f", 6);
+        const increasing = timestamps.slice().sort((a, b) => a - b);
+        result.h264Timestamps = await decodeAll(h264.config, h264.chunks.map(asInput).map((input, i) => ({ ...input, timestamp: increasing[i] })));
+
+        // A frame that is not shown is valid, and has no output: bit 4 of a VP8 frame tag
+        // is show_frame.
+        const hidden = (input) => { const data = input.data.slice(); data[0] &= ~0x10; return { ...input, data }; };
+        result.hiddenDelta = await decodeAll(encoded.config, [inputs[0], hidden(inputs[1])]);
+        result.onlyHidden = await decodeAll(encoded.config, [hidden(inputs[0])]);
+        // A flush without any chunk resolves as well.
+        result.nothing = await decodeAll(encoded.config, []);
+        return result;
+        "#,
+    );
+    assert_eq!(res["timestamps"]["errors"], serde_json::json!([]), "{res}");
+    assert_eq!(
+        res["timestamps"]["timestamps"],
+        serde_json::json!([
+            7200000000i64,
+            0,
+            -3600000001i64,
+            -9000000000000i64,
+            9007199254740i64,
+            5
+        ]),
+        "{res}"
+    );
+    assert_eq!(
+        res["h264Timestamps"]["errors"],
+        serde_json::json!([]),
+        "{res}"
+    );
+    assert_eq!(
+        res["h264Timestamps"]["timestamps"],
+        serde_json::json!([
+            -9000000000000i64,
+            -3600000001i64,
+            0,
+            5,
+            7200000000i64,
+            9007199254740i64
+        ]),
+        "{res}"
+    );
+    for (case, frames) in [("hiddenDelta", 1), ("onlyHidden", 0), ("nothing", 0)] {
+        assert_eq!(res[case]["errors"], serde_json::json!([]), "{case}: {res}");
+        assert_eq!(res[case]["flush"], "resolved", "{case}: {res}");
+        assert_eq!(
+            res[case]["timestamps"].as_array().unwrap().len(),
+            frames,
+            "{case}: {res}"
+        );
+    }
+}
+
+#[test]
+fn pass8c2_webcodecs_video_frame_copy_to_discarded_alpha_and_detached_destination() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run(
+        &harness,
+        1,
+        r#"
+        const rgba = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]);
+        const frame = new VideoFrame(rgba, { format: "RGBA", codedWidth: 2, codedHeight: 1, timestamp: 0 });
+        const opaque = new VideoFrame(frame, { alpha: "discard" });
+        const copy = async (source, format) => {
+            const bytes = new Uint8Array(source.allocationSize({ format }));
+            await source.copyTo(bytes, { format });
+            return Array.from(bytes);
+        };
+        const result = {
+            format: opaque.format,
+            keptAlpha: await copy(frame, "RGBA"),
+            discardedAsRgba: await copy(opaque, "RGBA"),
+            discardedAsBgra: await copy(opaque, "BGRA"),
+        };
+        // A destination that was detached has no bytes to copy to.
+        const buffer = new ArrayBuffer(8);
+        structuredClone(buffer, { transfer: [buffer] });
+        result.detachedLength = buffer.byteLength;
+        result.detached = await errorName(() => frame.copyTo(buffer));
+        const view = new Uint8Array(new ArrayBuffer(8));
+        structuredClone(view.buffer, { transfer: [view.buffer] });
+        result.detachedView = await errorName(() => frame.copyTo(view));
+        // Frames and audio data are not serializable or transferable yet: both are refused
+        // with the error for objects that can not be cloned, and are left intact.
+        const audio = new AudioData({ format: "f32", sampleRate: 48000, numberOfFrames: 4, numberOfChannels: 1, timestamp: 0, data: new Float32Array(4) });
+        result.cloneFrame = await errorName(() => structuredClone(frame));
+        result.transferFrame = await errorName(() => structuredClone(frame, { transfer: [frame] }));
+        result.cloneAudio = await errorName(() => structuredClone(audio));
+        result.intactAfterClone = [frame.codedWidth, audio.numberOfFrames];
+        audio.close();
+        frame.close(); opaque.close();
+        return result;
+        "#,
+    );
+    // A known gap: the specification makes VideoFrame and AudioData serializable and
+    // transferable. Until they are, cloning fails the way it does for every other object
+    // that is not serializable, instead of producing something that looks like a frame.
+    assert_eq!(res["cloneFrame"], "DataCloneError", "{res}");
+    assert_eq!(res["transferFrame"], "DataCloneError", "{res}");
+    assert_eq!(res["cloneAudio"], "DataCloneError", "{res}");
+    assert_eq!(res["intactAfterClone"], serde_json::json!([2, 4]), "{res}");
+    assert_eq!(res["format"], "RGBX", "{res}");
+    assert_eq!(
+        res["keptAlpha"],
+        serde_json::json!([10, 20, 30, 40, 50, 60, 70, 80]),
+        "{res}"
+    );
+    assert_eq!(
+        res["discardedAsRgba"],
+        serde_json::json!([10, 20, 30, 255, 50, 60, 70, 255]),
+        "{res}"
+    );
+    assert_eq!(
+        res["discardedAsBgra"],
+        serde_json::json!([30, 20, 10, 255, 70, 60, 50, 255]),
+        "{res}"
+    );
+    assert_eq!(res["detachedLength"], 0, "{res}");
+    assert_eq!(res["detached"], "TypeError", "{res}");
+    assert_eq!(res["detachedView"], "TypeError", "{res}");
+}
+
+#[test]
+fn pass8c2_webcodecs_image_decoder_hostile_and_truncated_images() {
+    let harness = LiveServoHarness::start(PAGE);
+    let body = format!(
+        r#"
+        const png = fromBase64("{PNG_2X2_BASE64}");
+        const gif = fromBase64("{GIF_2_FRAMES_BASE64}");
+        const outcome = async (type, data) => {{
+            const decoder = new ImageDecoder({{ type, data }});
+            const decode = await decoder.decode().then((result) => {{
+                const size = result.image.codedWidth + "x" + result.image.codedHeight;
+                result.image.close();
+                return size;
+            }}, (e) => e.name);
+            const ready = await decoder.tracks.ready.then(() => "resolved", (e) => e.name);
+            const completed = await decoder.completed.then(() => "resolved", (e) => e.name);
+            const frames = decoder.tracks.selectedTrack ? decoder.tracks.selectedTrack.frameCount : null;
+            decoder.close();
+            return {{ decode, ready, completed, frames }};
+        }};
+
+        const crcTable = Array.from({{ length: 256 }}, (_, n) => {{ for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; }});
+        const crc32 = (bytes) => {{ let crc = 0xffffffff; for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8); return (crc ^ 0xffffffff) >>> 0; }};
+        const u32 = (value) => [value >>> 24, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
+        const pngChunk = (name, data) => {{
+            const body = [...name].map((c) => c.charCodeAt(0)).concat(Array.from(data));
+            return [...u32(data.length), ...body, ...u32(crc32(body))];
+        }};
+        // A valid, black PNG with one bit per pixel: small as a file, large when decoded.
+        const blackPng = async (width, height) => {{
+            const raw = new Uint8Array((Math.ceil(width / 8) + 1) * height);
+            const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream("deflate"));
+            const idat = new Uint8Array(await new Response(stream).arrayBuffer());
+            return new Uint8Array([
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+                ...pngChunk("IHDR", [...u32(width), ...u32(height), 1, 0, 0, 0, 0]),
+                ...pngChunk("IDAT", idat),
+                ...pngChunk("IEND", []),
+            ]);
+        }};
+        const large = await blackPng(9000, 9000);
+        const result = {{
+            intactPng: await outcome("image/png", png),
+            truncatedPng: await outcome("image/png", png.slice(0, 50)),
+            headerOnlyPng: await outcome("image/png", png.slice(0, 33)),
+            pngWithDamage: await outcome("image/png", png.map((byte, i) => i >= 41 && i < 60 ? byte ^ 0x5a : byte)),
+            intactGif: await outcome("image/gif", gif),
+            truncatedGif: await outcome("image/gif", gif.slice(0, 40)),
+            gifWithoutSecondFrame: await outcome("image/gif", gif.slice(0, gif.length - 12)),
+            noise: await outcome("image/png", Uint8Array.from({{ length: 300 }}, (_, i) => (i * 37 + 11) & 0xff)),
+            empty: await errorName(() => new ImageDecoder({{ type: "image/gif", data: new Uint8Array(0) }})),
+            // 2000x2000 pixels decode to 16 MB.
+            mediumPng: await outcome("image/png", await blackPng(2000, 2000)),
+            // 9000x9000 pixels would decode to 324 MB, which is more than is allowed.
+            largePngBytes: large.length,
+            largePng: await outcome("image/png", large),
+            // A header that declares 60000x60000 pixels, which would be 14 GB.
+            hugeHeader: await outcome("image/png", new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...pngChunk("IHDR", [...u32(60000), ...u32(60000), 8, 6, 0, 0, 0]), ...pngChunk("IDAT", [0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]), ...pngChunk("IEND", [])])),
+        }};
+        // The decoder still works afterwards.
+        result.after = await outcome("image/png", png);
+        return result;
+        "#
+    );
+    let res = run(&harness, 1, &body);
+    eprintln!("{res}");
+    for case in ["intactPng", "after"] {
+        assert_eq!(res[case]["decode"], "2x2", "{case}: {res}");
+        assert_eq!(res[case]["completed"], "resolved", "{case}: {res}");
+    }
+    assert_eq!(res["intactGif"]["decode"], "2x1", "{res}");
+    assert_eq!(res["intactGif"]["frames"], 2, "{res}");
+    assert_eq!(res["mediumPng"]["decode"], "2000x2000", "{res}");
+    for case in [
+        "truncatedPng",
+        "headerOnlyPng",
+        "pngWithDamage",
+        "truncatedGif",
+        "noise",
+        "largePng",
+        "hugeHeader",
+    ] {
+        assert_eq!(res[case]["decode"], "EncodingError", "{case}: {res}");
+        assert_eq!(res[case]["ready"], "EncodingError", "{case}: {res}");
+        // All of the encoded data was there from the start, which is what `completed`
+        // is about.
+        assert_eq!(res[case]["completed"], "resolved", "{case}: {res}");
+        assert!(res[case]["frames"].is_null(), "{case}: {res}");
+    }
+    assert_eq!(res["empty"], "TypeError", "{res}");
+    assert!(res["largePngBytes"].as_u64().unwrap() < 200_000, "{res}");
+    // A GIF that ends after its first frame has that one frame, or is refused.
+    let partial = &res["gifWithoutSecondFrame"];
+    assert!(
+        (partial["decode"] == "2x1" && partial["frames"] == 1)
+            || partial["decode"] == "EncodingError",
+        "{res}"
+    );
+}
+
+/// Whether GStreamer has an element with this name.
+fn has_element(name: &str) -> bool {
+    std::process::Command::new("gst-inspect-1.0")
+        .args(["--exists", name])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Runs the H.264 round trip through every encoder and decoder element that is installed,
+/// not only through the preferred ones.
+#[test]
+fn pass8c2_webcodecs_h264_round_trip_through_every_element() {
+    // Every encoder with the preferred decoder, and every decoder with the preferred
+    // encoder.
+    let paths = [
+        ("x264enc", "avdec_h264"),
+        ("openh264enc", "avdec_h264"),
+        ("vtenc_h264", "avdec_h264"),
+        ("x264enc", "openh264dec"),
+        ("x264enc", "vtdec"),
+        ("openh264enc", "openh264dec"),
+        ("vtenc_h264", "vtdec"),
+    ];
+    let mut ran = Vec::new();
+    for (encoder, decoder) in paths {
+        if !has_element(encoder) || !has_element(decoder) {
+            eprintln!("H.264 path {encoder} -> {decoder}: skipped, not installed");
+            continue;
+        }
+        // The engine is a child process that inherits the environment, and reads the
+        // variable once. Tests of this file run one at a time.
+        unsafe { std::env::set_var("SERVO_WEBCODECS_ELEMENTS", format!("{encoder},{decoder}")) };
+        let harness = LiveServoHarness::start(PAGE);
+        unsafe { std::env::remove_var("SERVO_WEBCODECS_ELEMENTS") };
+        for (request_id, extra) in [(1, "{}"), (2, r#"{ avc: { format: "annexb" } }"#)] {
+            let body = format!(
+                r#"const CODEC = "avc1.42001f", ENCODER_EXTRA = {extra}; {VIDEO_ROUND_TRIP}"#
+            );
+            let res = run(&harness, request_id, &body);
+            eprintln!(
+                "H.264 path {encoder} -> {decoder} {extra}: {} bytes, first bytes {}",
+                res["chunkInfo"]["totalBytes"], res["chunkInfo"]["firstBytes"]
+            );
+            assert_video_round_trip(&res, "avc1.42001f");
+        }
+        ran.push((encoder, decoder));
+    }
+    eprintln!("H.264 paths that passed: {ran:?}");
+    assert!(!ran.is_empty(), "no H.264 encoder and decoder is installed");
 }
