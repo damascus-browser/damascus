@@ -1466,3 +1466,132 @@ fn pass8c2_audioworklet_compat_audit_probe() {
         "{res}"
     );
 }
+
+/// Not a test: runs a live, silent `AudioContext` with one `AudioWorkletNode` for 20 seconds in
+/// each of four conditions, for the statistics that the engine logs when the context is closed
+/// (`AudioWorkletNode statistics`, with `RUST_LOG=servo_media_audio=debug`). Run it with
+/// `--ignored --nocapture measure_live`.
+///
+/// Nothing is connected to the destination and every sample that is written is zero.
+#[test]
+#[ignore = "a measurement which takes 90 seconds, not a test"]
+fn pass8c2_audioworklet_measure_live_round_trip() {
+    const MODULE: &str = r#"
+        // A 128-tap FIR over two channels of the input plus noise. The result is scaled
+        // to zero when it is written, so that the node is silent.
+        class Fir extends AudioWorkletProcessor {
+          constructor(options) {
+            super();
+            this.allocate = options.processorOptions.allocate;
+            this.taps = new Float32Array(128);
+            for (let i = 0; i < 128; i++) this.taps[i] = Math.sin(i / 7) / 128;
+            this.history = [new Float32Array(256), new Float32Array(256)];
+            this.seed = 1;
+          }
+          process(inputs, outputs) {
+            let junk;
+            if (this.allocate) {
+              junk = [];
+              for (let i = 0; i < 200; i++) junk.push({ i, values: [i, i + 1, i + 2] });
+              junk.push(new Float32Array(128), new Float32Array(128));
+            }
+            const input = inputs[0];
+            const output = outputs[0];
+            for (let c = 0; c < output.length; c++) {
+              const history = this.history[c];
+              history.copyWithin(0, 128);
+              const source = input[c];
+              for (let i = 0; i < 128; i++) {
+                this.seed = (this.seed * 1103515245 + 12345) & 0x7fffffff;
+                history[128 + i] = (source ? source[i] : 0) + this.seed / 0x7fffffff - 0.5;
+              }
+              const channel = output[c];
+              for (let i = 0; i < 128; i++) {
+                let sum = 0;
+                for (let t = 0; t < 128; t++) sum += this.taps[t] * history[128 + i - t];
+                channel[i] = sum * 0;
+              }
+            }
+            return true;
+          }
+        }
+        registerProcessor("fir", Fir);
+        registerProcessor("trivial", class extends AudioWorkletProcessor {
+          process() { return true; }
+        });
+    "#;
+    // (label, processor, allocate in the processor, keep the main thread busy)
+    let conditions = [
+        ("a: trivial processor", "trivial", false, false),
+        ("b: FIR", "fir", false, false),
+        ("c: FIR, busy main thread", "fir", false, true),
+        ("d: FIR, allocating processor", "fir", true, false),
+    ];
+    for (label, processor, allocate, busy) in conditions {
+        let harness = LiveServoHarness::start_with_engine_env(
+            PAGE,
+            browser_core::ResolvedTheme::Light,
+            &[("RUST_LOG", "warn,servo_media_audio=debug")],
+        );
+        let start = r#"(async () => {
+              const ctx = new AudioContext();
+              window.measured = ctx;
+              await addBlobModule(ctx, MODULE);
+              const node = new AudioWorkletNode(ctx, "PROCESSOR", {
+                channelCount: 2,
+                channelCountMode: "explicit",
+                outputChannelCount: [2],
+                processorOptions: { allocate: ALLOCATE },
+              });
+              // An input which is actively processing, and silent.
+              const source = new ConstantSourceNode(ctx, { offset: 0 });
+              source.connect(node);
+              source.start();
+              window.measuredNodes = [node, source];
+              if (BUSY) {
+                // Layout, DOM churn and garbage on the main thread, 30ms out of every 35ms.
+                const box = document.body.appendChild(document.createElement("div"));
+                window.busyRounds = 0;
+                const work = () => {
+                  const end = performance.now() + 30;
+                  while (performance.now() < end) {
+                    const garbage = [];
+                    for (let i = 0; i < 200; i++) {
+                      const child = document.createElement("p");
+                      child.textContent = "row " + i;
+                      box.appendChild(child);
+                      garbage.push({ child, text: "x".repeat(64) + i });
+                    }
+                    box.getBoundingClientRect();
+                    box.textContent = "";
+                  }
+                  window.busyRounds++;
+                  setTimeout(work, 5);
+                };
+                work();
+              }
+              window.measuredFrom = [performance.now(), ctx.currentTime];
+              return { sampleRate: ctx.sampleRate, state: ctx.state };
+            })()"#
+            .replace("MODULE", &format!("{MODULE:?}"))
+            .replace("PROCESSOR", processor)
+            .replace("ALLOCATE", &allocate.to_string())
+            .replace("BUSY", &busy.to_string());
+        let started = harness.eval_js(1, &start, true);
+        thread::sleep(Duration::from_secs(20));
+        let stopped = harness.eval_js(
+            2,
+            r#"(async () => {
+              const ctx = window.measured;
+              const wall = (performance.now() - window.measuredFrom[0]) / 1000;
+              const audio = ctx.currentTime - window.measuredFrom[1];
+              await ctx.close();
+              return { wall, audio, busyRounds: window.busyRounds };
+            })()"#,
+            true,
+        );
+        eprintln!("MEASURED {label}: {started} {stopped}");
+        // The statistics are logged by the rendering thread as it exits.
+        thread::sleep(Duration::from_millis(500));
+    }
+}
