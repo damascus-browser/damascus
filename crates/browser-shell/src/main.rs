@@ -480,6 +480,7 @@ impl BrowserWindow {
         }
 
         if let Some(ref host) = viewport_host {
+            host.set_background(initial_palette.viewport_surface_rgba(), cx);
             let wake_in = wake_tx.clone();
             host.set_input_sink(Box::new(move |ev| {
                 let _ = input_tx.send(ev);
@@ -966,7 +967,7 @@ impl Render for BrowserWindow {
             #[cfg(target_os = "macos")]
             {
                 if let Some(host) = &self.viewport_host {
-                    div().size_full().child(host.native_view()).into_any_element()
+                    div().size_full().bg(p.surface_bg).child(host.native_view()).into_any_element()
                 } else {
                     div()
                         .size_full()
@@ -974,8 +975,8 @@ impl Render for BrowserWindow {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(p.text_muted)
-                        .child("NativeView unavailable")
+                        .text_color(p.text_primary)
+                        .child("Loading page…")
                         .into_any_element()
                 }
             }
@@ -987,11 +988,8 @@ impl Render for BrowserWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(p.text_muted)
-                    .child(format!(
-                        "Linux Wayland DMA-BUF viewport target — frames: {}",
-                        self.frame_count
-                    ))
+                    .text_color(p.text_primary)
+                    .child(if self.frame_count == 0 { "Loading page…".to_owned() } else { format!("Linux Wayland DMA-BUF viewport target — frames: {}", self.frame_count) })
                     .into_any_element()
             }
         };

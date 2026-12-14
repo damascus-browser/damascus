@@ -154,6 +154,8 @@ use crate::dom::document::animation_manager::AnimationManager;
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::document::iframe_collection::IFrameCollection;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
+use crate::dom::bindings::codegen::UnionTypes::ViewTransitionUpdateCallbackOrStartViewTransitionOptions;
+use crate::dom::document::viewtransition::ViewTransition;
 use crate::dom::document::websocket::WebSocket;
 use crate::dom::document_embedder_controls::DocumentEmbedderControls;
 use crate::dom::document_event_handler::DocumentEventHandler;
@@ -458,6 +460,15 @@ pub(crate) struct Document {
     last_modified: Option<String>,
     #[no_trace]
     encoding: Cell<&'static Encoding>,
+    /// Laid-out content-box sizes of CSS size query containers in this document, keyed by
+    /// `OpaqueNode` address. Written by layout after each `FragmentTree` build and read by
+    /// style (`TElement::query_container_size`). Rebuilt from scratch on every layout, so
+    /// entries for removed nodes are evicted, and freed together with the document.
+    #[no_trace]
+    #[ignore_malloc_size_of = "layout-owned cache"]
+    query_container_sizes:
+        std::sync::RwLock<FxHashMap<usize, euclid::default::Size2D<Option<app_units::Au>>>>,
+    active_view_transition: MutNullableDom<ViewTransition>,
     has_browsing_context: bool,
     is_html_document: bool,
     #[no_trace]
@@ -4248,6 +4259,46 @@ impl<'dom> LayoutDom<'dom, Document> {
         self.unsafe_get().shared_style_locks()
     }
 
+    /// Returns the last laid-out size of the size query container `opaque_node`, if any.
+    pub(crate) fn query_container_size_for_layout(
+        self,
+        opaque_node: usize,
+    ) -> Option<euclid::default::Size2D<Option<app_units::Au>>> {
+        self.unsafe_get()
+            .query_container_sizes
+            .read()
+            .ok()?
+            .get(&opaque_node)
+            .copied()
+    }
+
+    /// Whether any size query container has been laid out in this document.
+    pub(crate) fn has_query_containers_for_layout(self) -> bool {
+        self.unsafe_get()
+            .query_container_sizes
+            .read()
+            .is_ok_and(|map| !map.is_empty())
+    }
+
+    /// Replace the full set of laid-out query container sizes, returning the nodes whose
+    /// size changed, appeared, or disappeared since the previous layout.
+    pub(crate) fn replace_query_container_sizes_for_layout(
+        self,
+        sizes: FxHashMap<usize, euclid::default::Size2D<Option<app_units::Au>>>,
+    ) -> FxHashSet<usize> {
+        let Ok(mut map) = self.unsafe_get().query_container_sizes.write() else {
+            return FxHashSet::default();
+        };
+        let mut changed: FxHashSet<usize> = sizes
+            .iter()
+            .filter(|(node, size)| map.get(node) != Some(size))
+            .map(|(node, _)| *node)
+            .collect();
+        changed.extend(map.keys().filter(|node| !sizes.contains_key(node)).copied());
+        *map = sizes;
+        changed
+    }
+
     #[inline]
     pub(crate) fn flush_shadow_root_stylesheets_if_necessary(
         self,
@@ -4422,6 +4473,8 @@ impl Document {
             name_map: TreeOrderedIndexMap::name(),
             // https://dom.spec.whatwg.org/#concept-document-encoding
             encoding: Cell::new(encoding),
+            query_container_sizes: Default::default(),
+            active_view_transition: Default::default(),
             is_html_document: is_html_document == IsHTMLDocument::HTMLDocument,
             activity: Cell::new(activity),
             tag_map: DomRefCell::new(HashMapTracedValues::new_fx()),
@@ -5423,6 +5476,14 @@ impl Document {
             .collect()
     }
 
+    pub(crate) fn clear_active_view_transition(&self, vt: &ViewTransition) {
+        if let Some(active) = self.active_view_transition.get() {
+            if std::ptr::eq(&*active, vt) {
+                self.active_view_transition.set(None);
+            }
+        }
+    }
+
     pub(crate) fn advance_animation_timeline_for_testing(&self, delta: TimeDuration) {
         self.timeline.advance_specific(delta);
         let current_timeline_value = self.current_animation_timeline_value();
@@ -6107,6 +6168,28 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
         // Step 6. Return document.
         Ok(document)
+    }
+
+    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition>
+    fn StartViewTransition(
+        &self,
+        cx: &mut CurrentRealm,
+        callback_options: ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
+    ) -> DomRoot<ViewTransition> {
+        if let Some(prev) = self.active_view_transition.get() {
+            prev.skip_transition(&mut *cx);
+        }
+        let (update_cb, types) = match callback_options {
+            ViewTransitionUpdateCallbackOrStartViewTransitionOptions::ViewTransitionUpdateCallback(cb) => {
+                (Some(cb.to_traced()), None)
+            },
+            ViewTransitionUpdateCallbackOrStartViewTransitionOptions::StartViewTransitionOptions(opts) => {
+                (opts.update.clone(), opts.types.clone())
+            },
+        };
+        let vt = ViewTransition::new(cx, self, update_cb, types);
+        self.active_view_transition.set(Some(&vt));
+        vt
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-document-stylesheets>

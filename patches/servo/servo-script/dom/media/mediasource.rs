@@ -161,6 +161,25 @@ impl MediaSource {
         }
     }
 
+    pub(crate) fn media_element(&self) -> Option<DomRoot<HTMLMediaElement>> {
+        self.media_element.get()
+    }
+
+    /// Whether any SourceBuffer holds media segments that are waiting for a content key.
+    pub(crate) fn has_pending_encrypted(&self) -> bool {
+        self.source_buffers
+            .snapshot()
+            .iter()
+            .any(|sb| sb.has_pending_encrypted())
+    }
+
+    /// Retry decrypting segments that were waiting for a content key.
+    pub(crate) fn retry_pending_encrypted(&self) {
+        for sb in self.source_buffers.snapshot() {
+            sb.retry_pending_encrypted();
+        }
+    }
+
     pub(crate) fn player_buffered_ranges(&self) -> Option<Vec<(f64, f64)>> {
         self.media_element
             .get()

@@ -22,6 +22,8 @@ import http.server
 import json
 import math
 import os
+import platform
+import plistlib
 import shutil
 import signal
 import socket
@@ -34,6 +36,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -44,6 +47,10 @@ DEFAULT_SAFARI_APP = Path("/Applications/Safari.app")
 DEFAULT_SAFARIDRIVER = Path("/usr/bin/safaridriver")
 DEFAULT_FIREFOX_BIN = Path("/Applications/Firefox.app/Contents/MacOS/firefox")
 DEFAULT_CHROME_BIN = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+DEFAULT_PEER_CACHE = REPO_ROOT / "docs" / "bench_peer_cache.json"
+PEER_CACHE_WINDOW = 5
+PEER_CACHE_SCHEMA_VERSION = 1
+PEER_BROWSERS = ("safari", "firefox", "chrome")
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +66,7 @@ def muted_env(home_dir: Optional[Path] = None) -> Dict[str, str]:
     env["GST_AUDIO_SINK"] = "fakesink"
     env["RUST_BROWSER_MUTE_AUDIO"] = "1"
     env["RUST_BROWSER_ALLOW_LOOPBACK_FIXTURES"] = "1"
+    env["ORC_CODE"] = "backup"
     return env
 
 
@@ -495,6 +503,12 @@ def _build_4browser_fixtures() -> Dict[str, Tuple[bytes, str]]:
   <div id="tbl-wrap"><table><tbody id="feed-body"></tbody></table></div>
   <div id="style-grid"></div>
   <div id="shadow-host"></div>
+  <!-- WL6_HTML_START -->
+  <div id="wl6-wrap" style="display:flex;gap:8px;margin-top:12px;">
+    <canvas id="wl6-gl" width="512" height="512"></canvas>
+    <canvas id="wl6-2d" width="512" height="512"></canvas>
+  </div>
+  <!-- WL6_HTML_END -->
   <script>
     // 1. Deep Flexbox/Grid Dashboard Reflow (3-column nested Grid + Flexbox + sidebar/width reflows)
     function benchDashboardReflow() {
@@ -667,17 +681,272 @@ def _build_4browser_fixtures() -> Dict[str, Tuple[bytes, str]]:
       return { ms: ms, sink: sink };
     }
 
+    /* WL6_JS_START */
+    // 6. Deterministic WebGL2 + Canvas2D GPU Stress (instanced 3D cubes + fragment lighting + 2D composite, no VSync clamp)
+    function benchWebglCanvasGpu() {
+      const glCanvas = document.getElementById('wl6-gl');
+      const c2d = document.getElementById('wl6-2d');
+      if (!glCanvas || !c2d) return { ms: 0.0, sink: 0 };
+      const ctx2d = c2d.getContext('2d');
+      const gl = glCanvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true })
+        || glCanvas.getContext('webgl', { antialias: false, preserveDrawingBuffer: true });
+      if (!gl || !ctx2d) return { ms: 0.0, sink: 0 };
+      const isWebGL2 = (typeof WebGL2RenderingContext !== 'undefined') && (gl instanceof WebGL2RenderingContext);
+
+      // Deterministic PRNG (mulberry32, fixed seed)
+      let seed = 0x5EED2026 >>> 0;
+      function rand() {
+        seed = (seed + 0x6D2B79F5) >>> 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296.0;
+      }
+
+      const vsSrc = isWebGL2
+        ? `#version 300 es
+           precision highp float;
+           layout(location=0) in vec3 aPos;
+           layout(location=1) in vec3 aNorm;
+           layout(location=2) in vec4 aInstPosScale;
+           layout(location=3) in vec4 aInstColorPhase;
+           uniform float uTime;
+           out vec3 vNorm;
+           out vec3 vWorldPos;
+           out vec3 vColor;
+           void main() {
+             float ang = uTime * (0.7 + aInstColorPhase.w) + aInstPosScale.x * 3.1;
+             float c = cos(ang), s = sin(ang);
+             mat3 rotY = mat3(c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c);
+             mat3 rotX = mat3(1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c);
+             mat3 R = rotY * rotX;
+             vec3 p = R * (aPos * aInstPosScale.w) + aInstPosScale.xyz;
+             vNorm = normalize(R * aNorm);
+             vWorldPos = p;
+             vColor = aInstColorPhase.rgb;
+             float z = p.z - 2.6;
+             gl_Position = vec4(p.x * 1.45 / max(0.35, -z), p.y * 1.45 / max(0.35, -z), (z + 4.0) * 0.25 - 0.5, 1.0);
+           }`
+        : `precision highp float;
+           attribute vec3 aPos;
+           attribute vec3 aNorm;
+           uniform float uTime;
+           uniform vec4 uInstPosScale;
+           uniform vec4 uInstColorPhase;
+           varying vec3 vNorm;
+           varying vec3 vWorldPos;
+           varying vec3 vColor;
+           void main() {
+             float ang = uTime * (0.7 + uInstColorPhase.w) + uInstPosScale.x * 3.1;
+             float c = cos(ang), s = sin(ang);
+             mat3 rotY = mat3(c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c);
+             vec3 p = rotY * (aPos * uInstPosScale.w) + uInstPosScale.xyz;
+             vNorm = normalize(rotY * aNorm);
+             vWorldPos = p;
+             vColor = uInstColorPhase.rgb;
+             float z = p.z - 2.6;
+             gl_Position = vec4(p.x * 1.45 / max(0.35, -z), p.y * 1.45 / max(0.35, -z), (z + 4.0) * 0.25 - 0.5, 1.0);
+           }`;
+
+      const fsSrc = isWebGL2
+        ? `#version 300 es
+           precision highp float;
+           in vec3 vNorm;
+           in vec3 vWorldPos;
+           in vec3 vColor;
+           uniform float uTime;
+           out vec4 fragColor;
+           void main() {
+             vec3 N = normalize(vNorm);
+             vec3 V = normalize(vec3(0.0, 0.0, 2.6) - vWorldPos);
+             vec3 L1 = normalize(vec3(cos(uTime), 0.8, sin(uTime) + 1.2));
+             vec3 L2 = normalize(vec3(-0.7, -0.5, 1.0));
+             vec3 H1 = normalize(L1 + V);
+             vec3 H2 = normalize(L2 + V);
+             float d1 = max(dot(N, L1), 0.0);
+             float d2 = max(dot(N, L2), 0.0);
+             float s1 = pow(max(dot(N, H1), 0.0), 24.0);
+             float s2 = pow(max(dot(N, H2), 0.0), 16.0);
+             float grid = 0.88 + 0.12 * sin(vWorldPos.x * 28.0) * cos(vWorldPos.y * 28.0);
+             vec3 col = vColor * (0.18 + 0.72 * d1 + 0.35 * d2) * grid + vec3(0.85, 0.92, 1.0) * (0.45 * s1 + 0.22 * s2);
+             fragColor = vec4(col, 1.0);
+           }`
+        : `precision highp float;
+           varying vec3 vNorm;
+           varying vec3 vWorldPos;
+           varying vec3 vColor;
+           uniform float uTime;
+           void main() {
+             vec3 N = normalize(vNorm);
+             vec3 V = normalize(vec3(0.0, 0.0, 2.6) - vWorldPos);
+             vec3 L1 = normalize(vec3(cos(uTime), 0.8, sin(uTime) + 1.2));
+             vec3 H1 = normalize(L1 + V);
+             float d1 = max(dot(N, L1), 0.0);
+             float s1 = pow(max(dot(N, H1), 0.0), 24.0);
+             vec3 col = vColor * (0.20 + 0.80 * d1) + vec3(0.85, 0.92, 1.0) * 0.45 * s1;
+             gl_FragColor = vec4(col, 1.0);
+           }`;
+
+      function compile(type, src) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        return sh;
+      }
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        return { ms: 0.0, sink: 0 };
+      }
+
+      // 36-vertex unit cube (position + face normal)
+      const cubeData = new Float32Array([
+        // +Z
+        -1,-1, 1,  0, 0, 1,   1,-1, 1,  0, 0, 1,   1, 1, 1,  0, 0, 1,
+        -1,-1, 1,  0, 0, 1,   1, 1, 1,  0, 0, 1,  -1, 1, 1,  0, 0, 1,
+        // -Z
+         1,-1,-1,  0, 0,-1,  -1,-1,-1,  0, 0,-1,  -1, 1,-1,  0, 0,-1,
+         1,-1,-1,  0, 0,-1,  -1, 1,-1,  0, 0,-1,   1, 1,-1,  0, 0,-1,
+        // +X
+         1,-1, 1,  1, 0, 0,   1,-1,-1,  1, 0, 0,   1, 1,-1,  1, 0, 0,
+         1,-1, 1,  1, 0, 0,   1, 1,-1,  1, 0, 0,   1, 1, 1,  1, 0, 0,
+        // -X
+        -1,-1,-1, -1, 0, 0,  -1,-1, 1, -1, 0, 0,  -1, 1, 1, -1, 0, 0,
+        -1,-1,-1, -1, 0, 0,  -1, 1, 1, -1, 0, 0,  -1, 1,-1, -1, 0, 0,
+        // +Y
+        -1, 1, 1,  0, 1, 0,   1, 1, 1,  0, 1, 0,   1, 1,-1,  0, 1, 0,
+        -1, 1, 1,  0, 1, 0,   1, 1,-1,  0, 1, 0,  -1, 1,-1,  0, 1, 0,
+        // -Y
+        -1,-1,-1,  0,-1, 0,   1,-1,-1,  0,-1, 0,   1,-1, 1,  0,-1, 0,
+        -1,-1,-1,  0,-1, 0,   1,-1, 1,  0,-1, 0,  -1,-1, 1,  0,-1, 0,
+      ]);
+
+      const INSTANCE_COUNT = 2048;
+      const instPosScale = new Float32Array(INSTANCE_COUNT * 4);
+      const instColorPhase = new Float32Array(INSTANCE_COUNT * 4);
+      for (let i = 0; i < INSTANCE_COUNT; i++) {
+        instPosScale[i * 4 + 0] = (rand() * 2.0 - 1.0) * 1.45;
+        instPosScale[i * 4 + 1] = (rand() * 2.0 - 1.0) * 1.45;
+        instPosScale[i * 4 + 2] = (rand() * 2.0 - 1.0) * 1.15;
+        instPosScale[i * 4 + 3] = 0.025 + rand() * 0.055;
+        instColorPhase[i * 4 + 0] = 0.25 + rand() * 0.75;
+        instColorPhase[i * 4 + 1] = 0.25 + rand() * 0.75;
+        instColorPhase[i * 4 + 2] = 0.35 + rand() * 0.65;
+        instColorPhase[i * 4 + 3] = rand() * 2.0;
+      }
+
+      const vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, cubeData, gl.STATIC_DRAW);
+      const posLoc = gl.getAttribLocation(prog, 'aPos');
+      const normLoc = gl.getAttribLocation(prog, 'aNorm');
+      gl.enableVertexAttribArray(posLoc);
+      gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, 24, 0);
+      gl.enableVertexAttribArray(normLoc);
+      gl.vertexAttribPointer(normLoc, 3, gl.FLOAT, false, 24, 12);
+
+      let instBuf1 = null;
+      let instBuf2 = null;
+      if (isWebGL2) {
+        instBuf1 = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, instBuf1);
+        gl.bufferData(gl.ARRAY_BUFFER, instPosScale, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(2);
+        gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 16, 0);
+        gl.vertexAttribDivisor(2, 1);
+
+        instBuf2 = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, instBuf2);
+        gl.bufferData(gl.ARRAY_BUFFER, instColorPhase, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(3);
+        gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 16, 0);
+        gl.vertexAttribDivisor(3, 1);
+      }
+
+      const layer2d = document.createElement('canvas');
+      layer2d.width = 512;
+      layer2d.height = 512;
+      const lctx = layer2d.getContext('2d');
+      const bgGrad = lctx.createLinearGradient(0, 0, 512, 512);
+      bgGrad.addColorStop(0, '#0f172a');
+      bgGrad.addColorStop(0.5, '#1e293b');
+      bgGrad.addColorStop(1, '#0c4a6e');
+      lctx.fillStyle = bgGrad;
+      lctx.fillRect(0, 0, 512, 512);
+      for (let g = 0; g < 16; g++) {
+        lctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+        lctx.fillRect((g * 37) % 440, (g * 53) % 440, 72, 72);
+      }
+
+      gl.viewport(0, 0, 512, 512);
+      gl.enable(gl.DEPTH_TEST);
+      gl.useProgram(prog);
+      const uTimeLoc = gl.getUniformLocation(prog, 'uTime');
+      const uInstPosLoc = isWebGL2 ? null : gl.getUniformLocation(prog, 'uInstPosScale');
+      const uInstColLoc = isWebGL2 ? null : gl.getUniformLocation(prog, 'uInstColorPhase');
+      gl.finish();
+
+      const t0 = performance.now();
+      const FRAMES = 24;
+      for (let f = 0; f < FRAMES; f++) {
+        const tm = f * 0.13;
+        gl.clearColor(0.06, 0.09, 0.16, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.uniform1f(uTimeLoc, tm);
+        if (isWebGL2) {
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, INSTANCE_COUNT);
+        } else {
+          for (let i = 0; i < 256; i++) {
+            gl.uniform4f(uInstPosLoc, instPosScale[i*4], instPosScale[i*4+1], instPosScale[i*4+2], instPosScale[i*4+3]);
+            gl.uniform4f(uInstColLoc, instColorPhase[i*4], instColorPhase[i*4+1], instColorPhase[i*4+2], instColorPhase[i*4+3]);
+            gl.drawArrays(gl.TRIANGLES, 0, 36);
+          }
+        }
+        if (f % 6 === 5 || f === FRAMES - 1) {
+          gl.finish();
+        }
+        // Deterministic Canvas2D composite + HUD vector overlay pass (identical across all 4 engines)
+        ctx2d.globalAlpha = 1.0;
+        ctx2d.drawImage(layer2d, 0, 0);
+        ctx2d.fillStyle = 'rgba(15, 23, 42, 0.55)';
+        ctx2d.fillRect(12, 12, 220, 58);
+        ctx2d.strokeStyle = '#38bdf8';
+        ctx2d.lineWidth = 2;
+        ctx2d.beginPath();
+        for (let k = 0; k < 16; k++) {
+          const px = 20 + k * 12;
+          const py = 58 - ((f * 7 + k * 13) % 28);
+          if (k === 0) ctx2d.moveTo(px, py); else ctx2d.lineTo(px, py);
+        }
+        ctx2d.stroke();
+        ctx2d.fillStyle = '#e2e8f0';
+        ctx2d.font = '12px sans-serif';
+        ctx2d.fillText('WL6 Frame ' + f + ' / ' + INSTANCE_COUNT + ' inst', 20, 28);
+      }
+      gl.finish();
+      const px = new Uint8Array(4);
+      gl.readPixels(256, 256, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      const ms = performance.now() - t0;
+      const sink = px[0] + px[1] + px[2] + px[3];
+      return { ms: ms, sink: sink };
+    }
+    /* WL6_JS_END */
+
     window.runGeneralWorkloadsSuite = function() {
       const d = benchDashboardReflow();
       const t = benchTableFeedAppend();
       const s = benchNonGeoStyleMutation();
       const sh = benchShadowDomChurn();
+      const wl6 = benchWebglCanvasGpu();
       return {
         dashboard_reflow_ms: d.ms,
         table_feed_append_ms: t.ms,
         non_geo_style_ms: s.ms,
         shadow_dom_churn_ms: sh.ms,
-        checksum: d.sink + t.sink + s.sink + sh.sink
+        webgl_canvas_gpu_ms: wl6.ms,
+        checksum: d.sink + t.sink + s.sink + sh.sink,
+        wl6_checksum: wl6.sink
       };
     };
   </script>
@@ -836,14 +1105,17 @@ def percentile(values: List[float], pct: float) -> float:
     return float(ordered[lo] * (1.0 - frac) + ordered[hi] * frac)
 
 
-def summarize(values: List[float]) -> Dict[str, float]:
+def summarize(values: List[float]) -> Dict[str, Any]:
     if not values:
-        return {"median": 0.0, "p95": 0.0, "min": 0.0, "max": 0.0}
+        return {"median": 0.0, "stddev": 0.0, "p95": 0.0, "min": 0.0, "max": 0.0, "n": 0}
+    std = float(statistics.stdev(values)) if len(values) >= 2 else 0.0
     return {
         "median": float(statistics.median(values)),
+        "stddev": std,
         "p95": percentile(values, 0.95),
         "min": float(min(values)),
         "max": float(max(values)),
+        "n": len(values),
     }
 
 
@@ -854,7 +1126,7 @@ def pick_ephemeral_port() -> int:
 
 
 def compute_general_geomean_ms(workloads: Dict[str, float]) -> float:
-    """Computes the geometric mean (ms, lower is better) across all 5 general DOM/Layout workloads."""
+    """Computes the geometric mean (ms, lower is better) across all 5 general DOM/Layout workloads (WL1-WL5)."""
     vals = [
         float(workloads.get(k, 0.0))
         for k in (
@@ -880,7 +1152,314 @@ def extract_workload_metrics(raw: Any, warm_load_ms: float) -> Dict[str, float]:
         "wl_multi_asset_warm_ms": float(warm_load_ms),
     }
     out["wl_geomean_ms"] = compute_general_geomean_ms(out)
+    wl6_ms = float(d.get("webgl_canvas_gpu_ms", 0.0))
+    if wl6_ms > 0.0:
+        out["wl_webgl_canvas_gpu_ms"] = wl6_ms
     return out
+
+
+# ---------------------------------------------------------------------------
+# Environment Fingerprinting & Rolling-5 Peer Benchmark Cache
+# ---------------------------------------------------------------------------
+
+def _utc_iso_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _strip_marker_block(blob: bytes, start_marker: bytes, end_marker: bytes) -> Tuple[bytes, bytes]:
+    """Splits out a marked section, returning (blob_without_section, extracted_section)."""
+    s_idx = blob.find(start_marker)
+    e_idx = blob.find(end_marker)
+    if s_idx == -1 or e_idx == -1 or e_idx < s_idx:
+        return blob, b""
+    end_pos = e_idx + len(end_marker)
+    return blob[:s_idx] + blob[end_pos:], blob[s_idx:end_pos]
+
+
+def compute_workload_suite_hashes() -> Dict[str, str]:
+    """Computes deterministic SHA-256 digests for (core + WL1-WL5) and WL6 separately."""
+    assets = _build_4browser_fixtures()
+    h_core = hashlib.sha256()
+    h_wl6 = hashlib.sha256()
+    for path in sorted(assets.keys()):
+        body, _ctype = assets[path]
+        if path == "/workloads.html":
+            body_wo_html, wl6_html = _strip_marker_block(
+                body, b"<!-- WL6_HTML_START -->", b"<!-- WL6_HTML_END -->"
+            )
+            body_wo_wl6, wl6_js = _strip_marker_block(
+                body_wo_html, b"/* WL6_JS_START */", b"/* WL6_JS_END */"
+            )
+            # Strip the 3 WL6 wiring lines in runGeneralWorkloadsSuite so WL1-WL5 hash is pure
+            core_lines = [
+                ln for ln in body_wo_wl6.splitlines(keepends=True)
+                if b"benchWebglCanvasGpu" not in ln
+                and b"webgl_canvas_gpu_ms" not in ln
+                and b"wl6_checksum" not in ln
+            ]
+            h_core.update(path.encode("utf-8") + b"\0" + b"".join(core_lines) + b"\0")
+            h_wl6.update(wl6_html + b"\0" + wl6_js)
+        else:
+            h_core.update(path.encode("utf-8") + b"\0" + body + b"\0")
+    return {
+        "workload_suite_sha256": h_core.hexdigest(),
+        "wl6_sha256": h_wl6.hexdigest(),
+    }
+
+
+def get_host_os_info() -> Tuple[str, str]:
+    product = ""
+    build = ""
+    try:
+        product = subprocess.check_output(["sw_vers", "-productVersion"], text=True, timeout=5).strip()
+        build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True, timeout=5).strip()
+    except Exception:
+        product = platform.mac_ver()[0] or platform.release()
+        build = platform.version()
+    return product, build
+
+
+def get_cpu_brand() -> str:
+    try:
+        brand = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=5).strip()
+        if brand:
+            return brand
+    except Exception:
+        pass
+    return platform.processor() or platform.machine() or "unknown"
+
+
+def _read_plist_bundle_version(plist_path: Path) -> Optional[str]:
+    if not plist_path.is_file():
+        return None
+    try:
+        with plist_path.open("rb") as f:
+            data = plistlib.load(f)
+        short_v = str(data.get("CFBundleShortVersionString", "")).strip()
+        build_v = str(data.get("CFBundleVersion", "")).strip()
+        if short_v and build_v and build_v != short_v:
+            return f"{short_v} ({build_v})"
+        return short_v or build_v or None
+    except Exception:
+        return None
+
+
+def get_browser_version(
+    browser: str,
+    firefox_bin: Path = DEFAULT_FIREFOX_BIN,
+    chrome_bin: Path = DEFAULT_CHROME_BIN,
+    safari_app: Path = DEFAULT_SAFARI_APP,
+) -> str:
+    if browser == "safari":
+        v = _read_plist_bundle_version(safari_app / "Contents" / "Info.plist")
+        return v or "unknown"
+    if browser == "firefox":
+        v = _read_plist_bundle_version(firefox_bin.parent.parent / "Info.plist")
+        if v:
+            return v
+        if firefox_bin.is_file():
+            try:
+                return subprocess.check_output([str(firefox_bin), "--version"], text=True, timeout=5).strip()
+            except Exception:
+                pass
+        return "unknown"
+    if browser == "chrome":
+        v = _read_plist_bundle_version(chrome_bin.parent.parent / "Info.plist")
+        if v:
+            return v
+        if chrome_bin.is_file():
+            try:
+                return subprocess.check_output([str(chrome_bin), "--version"], text=True, timeout=5).strip()
+            except Exception:
+                pass
+        return "unknown"
+    return "unknown"
+
+
+def get_git_metadata() -> Dict[str, Any]:
+    head = "unknown"
+    dirty = False
+    try:
+        head = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short=12", "HEAD"],
+            text=True,
+            timeout=5,
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "status", "--porcelain"],
+            text=True,
+            timeout=5,
+        ).strip()
+        dirty = bool(status)
+    except Exception:
+        pass
+    return {
+        "git_head": head,
+        "git_dirty": dirty,
+        "timestamp": _utc_iso_now(),
+    }
+
+
+def compute_peer_fingerprint(
+    browser: str,
+    browser_version: str,
+    os_product_version: str,
+    os_build: str,
+    cpu_brand: str,
+    workload_suite_sha256: str,
+) -> Dict[str, str]:
+    return {
+        "browser": browser,
+        "browser_version": browser_version,
+        "os_product_version": os_product_version,
+        "os_build": os_build,
+        "cpu_brand": cpu_brand,
+        "workload_suite_sha256": workload_suite_sha256,
+    }
+
+
+def fingerprint_key(fp: Dict[str, str]) -> str:
+    canonical = json.dumps(fp, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()[:16]
+    return f"{fp.get('browser', 'unknown')}:{digest}"
+
+
+def build_host_peer_fingerprints(
+    firefox_bin: Path = DEFAULT_FIREFOX_BIN,
+    chrome_bin: Path = DEFAULT_CHROME_BIN,
+    safari_app: Path = DEFAULT_SAFARI_APP,
+) -> Tuple[Dict[str, Dict[str, str]], Dict[str, str]]:
+    os_product, os_build = get_host_os_info()
+    cpu_brand = get_cpu_brand()
+    hashes = compute_workload_suite_hashes()
+    fps: Dict[str, Dict[str, str]] = {}
+    for browser in PEER_BROWSERS:
+        ver = get_browser_version(browser, firefox_bin=firefox_bin, chrome_bin=chrome_bin, safari_app=safari_app)
+        fps[browser] = compute_peer_fingerprint(
+            browser=browser,
+            browser_version=ver,
+            os_product_version=os_product,
+            os_build=os_build,
+            cpu_brand=cpu_brand,
+            workload_suite_sha256=hashes["workload_suite_sha256"],
+        )
+    return fps, hashes
+
+
+class PeerBenchmarkCache:
+    """Environment-fingerprinted rolling-N (default 5) peer benchmark cache."""
+
+    def __init__(self, path: Path, window_size: int = PEER_CACHE_WINDOW) -> None:
+        self.path = path
+        self.window_size = max(1, int(window_size))
+        self.data: Dict[str, Any] = {
+            "schema_version": PEER_CACHE_SCHEMA_VERSION,
+            "window_size": self.window_size,
+            "entries": {},
+        }
+        self.load()
+
+    def load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("entries"), dict):
+                self.data = raw
+                self.data.setdefault("schema_version", PEER_CACHE_SCHEMA_VERSION)
+                self.data["window_size"] = self.window_size
+        except Exception as exc:
+            print(f"[peer-cache] Warning: failed to load '{self.path}': {exc}", file=sys.stderr)
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.data, indent=2) + "\n", encoding="utf-8")
+
+    def get_entry(self, fp: Dict[str, str]) -> Optional[Dict[str, Any]]:
+        key = fingerprint_key(fp)
+        entry = self.data.get("entries", {}).get(key)
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("fingerprint") != fp:
+            return None
+        runs = entry.get("runs")
+        if not isinstance(runs, list) or not runs:
+            return None
+        return entry
+
+    def append_runs(
+        self,
+        fp: Dict[str, str],
+        runs: List[Dict[str, Any]],
+        source: str,
+        wl6_sha256: str = "",
+        replace: bool = False,
+    ) -> Dict[str, Any]:
+        key = fingerprint_key(fp)
+        entries = self.data.setdefault("entries", {})
+        existing = entries.get(key)
+        if replace or not isinstance(existing, dict) or existing.get("fingerprint") != fp:
+            stored_runs: List[Dict[str, Any]] = []
+        else:
+            stored_runs = list(existing.get("runs", []))
+        ts = _utc_iso_now()
+        for run in runs:
+            if isinstance(run, dict):
+                stored_runs.append({"timestamp": ts, "source": source, "metrics": run})
+        # Rolling window ring-buffer eviction (keep only the most recent window_size runs)
+        stored_runs = stored_runs[-self.window_size:]
+        entry = {
+            "fingerprint": dict(fp),
+            "wl6_sha256": wl6_sha256,
+            "updated_at": ts,
+            "runs": stored_runs,
+        }
+        entries[key] = entry
+        return entry
+
+    def summarize_entry(self, fp: Dict[str, str]) -> Optional[Dict[str, Any]]:
+        entry = self.get_entry(fp)
+        if entry is None:
+            return None
+        metrics_runs = [r["metrics"] for r in entry["runs"] if isinstance(r, dict) and isinstance(r.get("metrics"), dict)]
+        if not metrics_runs:
+            return None
+        summary = aggregate_runs(metrics_runs)
+        summary["_cache"] = {
+            "hit": True,
+            "n": len(metrics_runs),
+            "window": self.window_size,
+            "fingerprint_key": fingerprint_key(fp),
+            "browser_version": fp.get("browser_version", "unknown"),
+            "updated_at": entry.get("updated_at", ""),
+        }
+        return summary
+
+    def seed_from_report(
+        self,
+        report_path: Path,
+        fingerprints: Dict[str, Dict[str, str]],
+        wl6_sha256: str = "",
+    ) -> Dict[str, int]:
+        payload = json.loads(report_path.read_text(encoding="utf-8"))
+        raw_runs = payload.get("raw_runs", {})
+        if not isinstance(raw_runs, dict):
+            raise ValueError(f"Report '{report_path}' missing 'raw_runs' object")
+        seeded: Dict[str, int] = {}
+        for browser in PEER_BROWSERS:
+            runs = raw_runs.get(browser)
+            fp = fingerprints.get(browser)
+            if isinstance(runs, list) and runs and fp is not None:
+                entry = self.append_runs(
+                    fp,
+                    runs,
+                    source=f"seeded:{report_path.name}",
+                    wl6_sha256=wl6_sha256,
+                    replace=True,
+                )
+                seeded[browser] = len(entry["runs"])
+        self.save()
+        return seeded
 
 
 def advantage_pct(rb_val: float, comp_val: float, lower_is_better: bool) -> float:
@@ -2223,6 +2802,9 @@ def aggregate_runs(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {"runs": len(runs)}
     for k in scalar_keys:
         out[k] = summarize([float(r.get(k, 0.0)) for r in runs])
+    wl6_vals = [float(r["wl_webgl_canvas_gpu_ms"]) for r in runs if float(r.get("wl_webgl_canvas_gpu_ms", 0.0)) > 0.0]
+    if wl6_vals:
+        out["wl_webgl_canvas_gpu_ms"] = summarize(wl6_vals)
     out["memory_rss_bytes"] = {
         stage: summarize([float(r.get("memory_rss_bytes", {}).get(stage, 0)) for r in runs])
         for stage in ("idle", "tabs_1", "tabs_10", "tabs_25")
@@ -2318,10 +2900,47 @@ def check_5pct_lead(
     return failures
 
 
-def format_report_table(results: Dict[str, Dict[str, Any]]) -> str:
+def _format_stat_cell(stat: Dict[str, Any], dec: int, scale: float = 1.0, suffix: str = "") -> str:
+    med = float(stat.get("median", 0.0)) * scale
+    std = float(stat.get("stddev", 0.0)) * scale
+    lo = float(stat.get("min", med)) * scale
+    hi = float(stat.get("max", med)) * scale
+    n = int(stat.get("n", 1))
+    if n >= 2:
+        return f"{med:.{dec}f} ± {std:.{dec}f} ({lo:.{dec}f}-{hi:.{dec}f}){suffix}"
+    return f"{med:.{dec}f}{suffix}"
+
+
+def format_report_table(
+    results: Dict[str, Dict[str, Any]],
+    damascus_meta: Optional[Dict[str, Any]] = None,
+) -> str:
     cols = ["rust_browser", "safari", "firefox", "chrome"]
-    header = f"{'Metric':<28} | " + " | ".join(f"{c:<18}" for c in cols)
-    lines = [header, "-" * len(header)]
+    col_w = 30
+    meta_lines: List[str] = []
+    if damascus_meta:
+        dirty_tag = " (dirty)" if damascus_meta.get("git_dirty") else ""
+        meta_lines.append(
+            f"Damascus: git={damascus_meta.get('git_head', 'unknown')}{dirty_tag} "
+            f"ts={damascus_meta.get('timestamp', '')}"
+        )
+    col_headers: List[str] = []
+    for c in cols:
+        s = results.get(c)
+        if not s:
+            col_headers.append(c)
+            continue
+        cache_info = s.get("_cache")
+        if isinstance(cache_info, dict) and cache_info.get("hit"):
+            n = cache_info.get("n", s.get("runs", 0))
+            w = cache_info.get("window", PEER_CACHE_WINDOW)
+            col_headers.append(f"{c} [cache {n}/{w}]")
+        else:
+            n = s.get("runs", 0)
+            col_headers.append(f"{c} [fresh {n}r]")
+
+    header = f"{'Metric':<30} | " + " | ".join(f"{h:<{col_w}}" for h in col_headers)
+    lines = meta_lines + [header, "-" * len(header)]
 
     def cell(browser: str, getter) -> str:
         s = results.get(browser)
@@ -2346,20 +2965,28 @@ def format_report_table(results: Dict[str, Dict[str, Any]]) -> str:
         ("WL4: Shadow DOM Churn (ms)", "wl_shadow_dom_churn_ms", 2),
         ("WL5: Multi-Asset Warm (ms)", "wl_multi_asset_warm_ms", 2),
         ("WL Geomean (5-suite, ms)", "wl_geomean_ms", 2),
+        ("WL6: WebGL2/Canvas GPU (ms)", "wl_webgl_canvas_gpu_ms", 2),
     ]
     for label, key, dec in scalar_rows:
         vals = [
-            cell(b, lambda s, k=key, d=dec: f"{s[k]['median']:.{d}f}" if k in s else "N/A")
+            cell(
+                b,
+                lambda s, k=key, d=dec: _format_stat_cell(s[k], d) if k in s and isinstance(s[k], dict) else "N/A",
+            )
             for b in cols
         ]
-        lines.append(f"{label:<28} | " + " | ".join(f"{v:<18}" for v in vals))
+        lines.append(f"{label:<30} | " + " | ".join(f"{v:<{col_w}}" for v in vals))
 
+    inv_mib = 1.0 / (1024.0 * 1024.0)
     for stage in ("idle", "tabs_1", "tabs_10", "tabs_25"):
         vals = [
-            cell(b, lambda s, st=stage: f"{s['memory_rss_bytes'][st]['median'] / (1024*1024):.1f} MiB")
+            cell(
+                b,
+                lambda s, st=stage: _format_stat_cell(s["memory_rss_bytes"][st], 1, scale=inv_mib, suffix=" MiB"),
+            )
             for b in cols
         ]
-        lines.append(f"{f'RSS ({stage})':<28} | " + " | ".join(f"{v:<18}" for v in vals))
+        lines.append(f"{f'RSS ({stage})':<30} | " + " | ".join(f"{v:<{col_w}}" for v in vals))
     return "\n".join(lines)
 
 
@@ -2377,6 +3004,9 @@ def self_test_harness() -> int:
                         b"benchTableFeedAppend",
                         b"benchNonGeoStyleMutation",
                         b"benchShadowDomChurn",
+                        b"benchWebglCanvasGpu",
+                        b"wl6-gl",
+                        b"wl6-2d",
                         b"runGeneralWorkloadsSuite",
                     ):
                         assert fn_name in body, f"missing {fn_name!r} in /workloads.html"
@@ -2386,12 +3016,93 @@ def self_test_harness() -> int:
                 "table_feed_append_ms": 8.0,
                 "non_geo_style_ms": 4.0,
                 "shadow_dom_churn_ms": 32.0,
+                "webgl_canvas_gpu_ms": 42.5,
             },
             warm_load_ms=8.0,
         )
-        # Geometric mean of (16, 8, 4, 32, 8) = (2^4 * 2^3 * 2^2 * 2^5 * 2^3)^(1/5) = 2^(17/5) = 10.556063...
+        # Geometric mean of (16, 8, 4, 32, 8) = 2^(17/5) = 10.556063... (WL6 intentionally excluded from 5-suite geomean)
         assert abs(wl_sample["wl_geomean_ms"] - (2.0 ** (17.0 / 5.0))) < 1e-6, wl_sample
+        assert abs(wl_sample["wl_webgl_canvas_gpu_ms"] - 42.5) < 1e-6, wl_sample
         assert compute_general_geomean_ms({"wl_dashboard_reflow_ms": 0.0}) == 0.0
+
+        # Stats math: median, stddev, min, max, n
+        st = summarize([10.0, 20.0, 30.0])
+        assert abs(st["median"] - 20.0) < 1e-6, st
+        assert abs(st["stddev"] - 10.0) < 1e-6, st
+        assert abs(st["min"] - 10.0) < 1e-6 and abs(st["max"] - 30.0) < 1e-6 and st["n"] == 3, st
+        st1 = summarize([42.0])
+        assert st1["stddev"] == 0.0 and st1["n"] == 1, st1
+
+        # Workload suite SHA-256 + PeerBenchmarkCache: fingerprint invalidation, rolling-5 eviction, seed roundtrip
+        hashes = compute_workload_suite_hashes()
+        assert len(hashes["workload_suite_sha256"]) == 64 and len(hashes["wl6_sha256"]) == 64
+        with tempfile.TemporaryDirectory(prefix="bench4-cache-test-") as td:
+            td_path = Path(td)
+            cache_path = td_path / "peer_cache.json"
+            cache = PeerBenchmarkCache(cache_path, window_size=5)
+            base_fp = compute_peer_fingerprint(
+                browser="safari",
+                browser_version="18.3 (20620)",
+                os_product_version="15.3.1",
+                os_build="24D70",
+                cpu_brand="Apple M3 Max",
+                workload_suite_sha256=hashes["workload_suite_sha256"],
+            )
+            # Insert 7 runs -> rolling-5 ring buffer must evict the oldest 2 (10, 20) and keep (30, 40, 50, 60, 70)
+            for idx, val in enumerate((10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0), start=1):
+                cache.append_runs(
+                    base_fp,
+                    [{"startup_ms": val, "wl_geomean_ms": val / 2.0, "memory_rss_bytes": {"idle": 100e6, "tabs_1": 120e6, "tabs_10": 200e6, "tabs_25": 300e6}}],
+                    source=f"unit-{idx}",
+                )
+            cache.save()
+            reloaded = PeerBenchmarkCache(cache_path, window_size=5)
+            hit = reloaded.summarize_entry(base_fp)
+            assert hit is not None and hit["_cache"]["n"] == 5 and hit["_cache"]["window"] == 5, hit
+            assert abs(hit["startup_ms"]["median"] - 50.0) < 1e-6, hit["startup_ms"]
+            assert abs(hit["startup_ms"]["min"] - 30.0) < 1e-6 and abs(hit["startup_ms"]["max"] - 70.0) < 1e-6, hit["startup_ms"]
+            assert abs(hit["startup_ms"]["stddev"] - statistics.stdev([30.0, 40.0, 50.0, 60.0, 70.0])) < 1e-6, hit["startup_ms"]
+            assert "wl_webgl_canvas_gpu_ms" not in hit  # unseeded WL6 omitted cleanly
+
+            # Fingerprint invalidation checks (browser_version, os_product_version, os_build, cpu_brand, workload_suite_sha256)
+            for field, mutated in (
+                ("browser_version", "18.4 (20621)"),
+                ("os_product_version", "15.4"),
+                ("os_build", "24E100"),
+                ("cpu_brand", "Apple M4 Max"),
+                ("workload_suite_sha256", "0" * 64),
+            ):
+                mutated_fp = dict(base_fp, **{field: mutated})
+                assert reloaded.summarize_entry(mutated_fp) is None, f"expected cache miss on mutated {field}"
+
+            # Seed roundtrip test (--seed-cache-from)
+            seed_report = td_path / "seed_report.json"
+            seed_report.write_text(
+                json.dumps(
+                    {
+                        "raw_runs": {
+                            "safari": [{"startup_ms": 500.0}, {"startup_ms": 520.0}, {"startup_ms": 540.0}],
+                            "firefox": [{"startup_ms": 1400.0}, {"startup_ms": 1450.0}],
+                            "chrome": [{"startup_ms": 510.0}],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            seed_cache = PeerBenchmarkCache(td_path / "seeded_cache.json", window_size=5)
+            seed_fps = {
+                b: compute_peer_fingerprint(b, "1.0", "15.3", "24D70", "Apple M3", hashes["workload_suite_sha256"])
+                for b in PEER_BROWSERS
+            }
+            counts = seed_cache.seed_from_report(seed_report, seed_fps, wl6_sha256=hashes["wl6_sha256"])
+            assert counts == {"safari": 3, "firefox": 2, "chrome": 1}, counts
+            sf_seeded = PeerBenchmarkCache(td_path / "seeded_cache.json").summarize_entry(seed_fps["safari"])
+            assert sf_seeded is not None and abs(sf_seeded["startup_ms"]["median"] - 520.0) < 1e-6
+            assert abs(sf_seeded["startup_ms"]["stddev"] - 20.0) < 1e-6
+
+            # Table rendering check with variance + WL6
+            tbl = format_report_table({"safari": sf_seeded}, damascus_meta={"git_head": "deadbeef", "git_dirty": False, "timestamp": "2026-12-13T00:00:00Z"})
+            assert "safari [cache 3/5]" in tbl and "520.0 ± 20.0 (500.0-540.0)" in tbl and "WL6: WebGL2/Canvas GPU (ms)" in tbl, tbl
         rss = measure_process_tree_rss_bytes([os.getpid()])
         assert rss > 0, f"expected positive RSS for current pid, got {rss}"
         assert abs(advantage_pct(90.0, 100.0, True) - 10.0) < 1e-6
@@ -2466,7 +3177,11 @@ def self_test_harness() -> int:
         assert any("dropped_frames vs mock" in f for f in drop_fails_pct), drop_fails_pct
         assert check_5pct_lead(rb_ok, {"mock": comp_dropped_pos}) == []
 
-        print(f"bench_4browser self-test PASS: fixture={fixture.base_url} self_rss={rss/(1024*1024):.1f} MiB")
+        print(
+            f"bench_4browser self-test PASS: fixture={fixture.base_url} "
+            f"self_rss={rss/(1024*1024):.1f} MiB wl1_5_sha={hashes['workload_suite_sha256'][:12]} "
+            f"wl6_sha={hashes['wl6_sha256'][:12]} cache_tests=OK"
+        )
         return 0
     finally:
         fixture.close()
@@ -2474,7 +3189,7 @@ def self_test_harness() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Automated 4-browser benchmark harness (rust-browser vs Safari, Firefox, Chrome; all muted)."
+        description="Automated 4-browser benchmark harness (Damascus vs Safari, Firefox, Chrome; all muted)."
     )
     parser.add_argument("--runs", type=int, default=3, help="Measured iterations after 1 warmup run (default: 3).")
     parser.add_argument("--browser-shell", type=Path, default=DEFAULT_BROWSER_SHELL, help="Path to release browser-shell.")
@@ -2483,12 +3198,41 @@ def main() -> int:
     parser.add_argument("--allow-missing-safari", action="store_true", help="Skip Safari if safaridriver/Automation permission is unavailable.")
     parser.add_argument("--allow-missing-browsers", action="store_true", help="Skip any competitor browser missing or blocked.")
     parser.add_argument("--no-assert", action="store_true", help="Report comparison metrics without failing on >=5%% lead assertions.")
-    parser.add_argument("--self-test", action="store_true", help="Validate fixture server, RSS tree walker, and stats math without launching browsers.")
+    parser.add_argument("--self-test", action="store_true", help="Validate fixture server, WL6, peer cache, RSS tree walker, and stats math without launching browsers.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
+    parser.add_argument("--peer-cache", type=Path, default=DEFAULT_PEER_CACHE, help=f"Path to fingerprinted rolling-5 peer cache JSON (default: {DEFAULT_PEER_CACHE}).")
+    parser.add_argument("--refresh-peers", action="store_true", help="Force fresh runs of peer browsers and append into the rolling-5 cache window.")
+    parser.add_argument("--seed-cache-from", type=Path, default=None, help="Seed the rolling-5 peer cache from an existing 4-browser JSON report and exit.")
+    parser.add_argument("--no-cache", action="store_true", help="Bypass peer cache completely (always run all browsers fresh; do not read/write cache).")
     args = parser.parse_args()
 
     if args.self_test:
         return self_test_harness()
+
+    peer_fps, workload_hashes = build_host_peer_fingerprints(
+        firefox_bin=args.firefox_bin,
+        chrome_bin=args.chrome_bin,
+    )
+
+    if args.seed_cache_from is not None:
+        if not args.seed_cache_from.is_file():
+            print(f"Error: seed report not found at '{args.seed_cache_from}'", file=sys.stderr)
+            return 1
+        cache = PeerBenchmarkCache(args.peer_cache, window_size=PEER_CACHE_WINDOW)
+        seeded = cache.seed_from_report(
+            args.seed_cache_from,
+            peer_fps,
+            wl6_sha256=workload_hashes["wl6_sha256"],
+        )
+        print(f"Seeded rolling-{PEER_CACHE_WINDOW} peer cache at '{args.peer_cache}' from '{args.seed_cache_from}':")
+        for b in PEER_BROWSERS:
+            fp = peer_fps[b]
+            print(
+                f"  - {b}: {seeded.get(b, 0)}/{PEER_CACHE_WINDOW} runs "
+                f"(v{fp['browser_version']}, macOS {fp['os_product_version']} {fp['os_build']}, "
+                f"fp={fingerprint_key(fp)})"
+            )
+        return 0
 
     if not args.browser_shell.is_file():
         print(
@@ -2498,24 +3242,57 @@ def main() -> int:
         )
         return 1
 
-    safari_ok, safari_diag = check_safari_preflight()
-    if not safari_ok:
-        if args.allow_missing_safari or args.allow_missing_browsers:
-            print(f"[preflight] Skipping Safari: {safari_diag}", file=sys.stderr)
-        else:
-            print(f"Error: {safari_diag}", file=sys.stderr)
+    cache: Optional[PeerBenchmarkCache] = None if args.no_cache else PeerBenchmarkCache(args.peer_cache, window_size=PEER_CACHE_WINDOW)
+    cached_summaries: Dict[str, Dict[str, Any]] = {}
+    cache_hits: List[str] = []
+    cache_misses: List[str] = []
+
+    if cache is not None and not args.refresh_peers:
+        for b in PEER_BROWSERS:
+            hit = cache.summarize_entry(peer_fps[b])
+            if hit is not None:
+                cached_summaries[b] = hit
+                cache_hits.append(b)
+                ci = hit["_cache"]
+                print(
+                    f"[cache HIT] {b}: {ci['n']}/{ci['window']} runs "
+                    f"(v{ci['browser_version']}, fp={ci['fingerprint_key']}) — skipping live launch",
+                    flush=True,
+                )
+            else:
+                cache_misses.append(b)
+    else:
+        cache_misses = list(PEER_BROWSERS)
+
+    need_safari = "safari" not in cached_summaries
+    need_ff = "firefox" not in cached_summaries
+    need_chrome = "chrome" not in cached_summaries
+
+    safari_ok = False
+    if need_safari:
+        safari_ok, safari_diag = check_safari_preflight()
+        if not safari_ok:
+            if args.allow_missing_safari or args.allow_missing_browsers:
+                print(f"[preflight] Skipping Safari: {safari_diag}", file=sys.stderr)
+            else:
+                print(f"Error: {safari_diag}", file=sys.stderr)
+                return 1
+
+    run_ff = False
+    if need_ff:
+        run_ff = args.firefox_bin.is_file()
+        if not run_ff and not args.allow_missing_browsers:
+            print(f"Error: Firefox not found at '{args.firefox_bin}'", file=sys.stderr)
             return 1
 
-    run_ff = args.firefox_bin.is_file()
-    if not run_ff and not args.allow_missing_browsers:
-        print(f"Error: Firefox not found at '{args.firefox_bin}'", file=sys.stderr)
-        return 1
+    run_chrome = False
+    if need_chrome:
+        run_chrome = args.chrome_bin.is_file()
+        if not run_chrome and not args.allow_missing_browsers:
+            print(f"Error: Chrome not found at '{args.chrome_bin}'", file=sys.stderr)
+            return 1
 
-    run_chrome = args.chrome_bin.is_file()
-    if not run_chrome and not args.allow_missing_browsers:
-        print(f"Error: Chrome not found at '{args.chrome_bin}'", file=sys.stderr)
-        return 1
-
+    damascus_meta = get_git_metadata()
     fixture = FixtureServer(network_rtt_ms=12.0)
     raw_runs: Dict[str, List[Dict[str, Any]]] = {
         "rust_browser": [],
@@ -2526,9 +3303,12 @@ def main() -> int:
     try:
         for idx in range(args.runs + 1):
             tag = "warmup" if idx == 0 else f"run {idx}/{args.runs}"
-            print(f"[{tag}] rust-browser...", flush=True)
+            print(f"[{tag}] rust-browser (Damascus)...", flush=True)
             rb = benchmark_rust_browser(args.browser_shell, fixture.base_url)
             if idx > 0:
+                rb["git_head"] = damascus_meta["git_head"]
+                rb["git_dirty"] = damascus_meta["git_dirty"]
+                rb["timestamp"] = damascus_meta["timestamp"]
                 raw_runs["rust_browser"].append(rb)
             if safari_ok:
                 print(f"[{tag}] Safari...", flush=True)
@@ -2548,9 +3328,36 @@ def main() -> int:
     finally:
         fixture.close()
 
-    summaries = {k: aggregate_runs(v) for k, v in raw_runs.items() if v}
+    # Persist any freshly executed peer runs into the rolling-5 cache
+    cache_updated = False
+    summaries: Dict[str, Dict[str, Any]] = {}
+    if raw_runs["rust_browser"]:
+        summaries["rust_browser"] = aggregate_runs(raw_runs["rust_browser"])
+        summaries["rust_browser"]["_meta"] = damascus_meta
+
+    for b in PEER_BROWSERS:
+        if raw_runs[b]:
+            if cache is not None:
+                cache.append_runs(
+                    peer_fps[b],
+                    raw_runs[b],
+                    source=f"live:{damascus_meta['git_head']}",
+                    wl6_sha256=workload_hashes["wl6_sha256"],
+                )
+                cache_updated = True
+                cached_after = cache.summarize_entry(peer_fps[b])
+                summaries[b] = cached_after if cached_after is not None else aggregate_runs(raw_runs[b])
+            else:
+                summaries[b] = aggregate_runs(raw_runs[b])
+        elif b in cached_summaries:
+            summaries[b] = cached_summaries[b]
+
+    if cache is not None and cache_updated:
+        cache.save()
+        print(f"[peer-cache] Updated rolling-{PEER_CACHE_WINDOW} cache at '{args.peer_cache}'", flush=True)
+
     print()
-    print(format_report_table(summaries))
+    print(format_report_table(summaries, damascus_meta=damascus_meta))
     print()
 
     competitors = {k: v for k, v in summaries.items() if k != "rust_browser"}
@@ -2560,6 +3367,16 @@ def main() -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "runs_measured": args.runs,
+            "damascus_meta": damascus_meta,
+            "workload_hashes": workload_hashes,
+            "peer_cache": {
+                "enabled": not args.no_cache,
+                "path": str(args.peer_cache),
+                "refreshed": bool(args.refresh_peers),
+                "hits": cache_hits,
+                "misses": cache_misses,
+                "fingerprints": peer_fps,
+            },
             "summaries": summaries,
             "raw_runs": raw_runs,
             "failures": failures,

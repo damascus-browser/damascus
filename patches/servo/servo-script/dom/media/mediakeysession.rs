@@ -34,6 +34,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::media::clearkey;
 use crate::dom::media::mediakeymessageevent::MediaKeyMessageEvent;
+use crate::dom::media::mediakeys::MediaKeys;
 use crate::dom::media::mediakeystatusmap::MediaKeyStatusMap;
 use crate::dom::promise::Promise;
 
@@ -49,6 +50,8 @@ pub(crate) struct MediaKeySession {
     #[ignore_malloc_size_of = "Promise"]
     closed_promise: TracedPromise,
     key_statuses: Dom<MediaKeyStatusMap>,
+    /// The `MediaKeys` that created this session; notified when usable keys change.
+    media_keys: Dom<MediaKeys>,
     #[ignore_malloc_size_of = "ClearKey keys"]
     keys: DomRefCell<HashMap<Vec<u8>, [u8; 16]>>,
     initialized: Cell<bool>,
@@ -62,6 +65,7 @@ impl MediaKeySession {
         key_statuses: &MediaKeyStatusMap,
         key_system: String,
         session_type: MediaKeySessionType,
+        media_keys: &MediaKeys,
     ) -> Self {
         Self {
             eventtarget: EventTarget::new_inherited(),
@@ -71,6 +75,7 @@ impl MediaKeySession {
             expiration: Cell::new(f64::NAN),
             closed_promise,
             key_statuses: Dom::from_ref(key_statuses),
+            media_keys: Dom::from_ref(media_keys),
             keys: DomRefCell::new(HashMap::new()),
             initialized: Cell::new(false),
             callable: Cell::new(false),
@@ -83,6 +88,7 @@ impl MediaKeySession {
         global: &GlobalScope,
         key_system: String,
         session_type: MediaKeySessionType,
+        media_keys: &MediaKeys,
     ) -> DomRoot<Self> {
         let closed_promise = Promise::new(cx, global).to_traced();
         let key_statuses = MediaKeyStatusMap::new(cx, global);
@@ -93,16 +99,19 @@ impl MediaKeySession {
                 &key_statuses,
                 key_system,
                 session_type,
+                media_keys,
             )),
             global,
         )
     }
 
-    /// Decrypt a CENC AES-128-CTR sample using a loaded ClearKey in this session.
-    pub(crate) fn decrypt_sample(&self, kid: &[u8], iv: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
-        let keys = self.keys.borrow();
-        let key = keys.get(kid)?;
-        Some(clearkey::decrypt_cenc_sample(key, iv, ciphertext))
+    /// The usable AES-128 content key for `kid`, if this session holds one
+    /// (<https://w3c.github.io/encrypted-media/#dfn-usable-for-decryption>).
+    pub(crate) fn usable_key(&self, kid: &[u8; 16]) -> Option<[u8; 16]> {
+        if self.closed_flag.get() {
+            return None;
+        }
+        self.keys.borrow().get(&kid[..]).copied()
     }
 }
 
@@ -257,6 +266,7 @@ impl MediaKeySessionMethods<crate::DomTypeHolder> for MediaKeySession {
         }
 
         promise.resolve_native(cx, &());
+        self.media_keys.keys_changed();
 
         let this = Trusted::new(self);
         self.global()
@@ -287,6 +297,7 @@ impl MediaKeySessionMethods<crate::DomTypeHolder> for MediaKeySession {
         if !self.closed_flag.replace(true) {
             self.keys.borrow_mut().clear();
             self.key_statuses.clear();
+            self.media_keys.keys_changed();
             self.closed_promise
                 .root(cx)
                 .resolve_native(cx, &MediaKeySessionClosedReason::Closed_by_application);
@@ -308,6 +319,7 @@ impl MediaKeySessionMethods<crate::DomTypeHolder> for MediaKeySession {
         let had_keys = !self.keys.borrow().is_empty();
         self.keys.borrow_mut().clear();
         self.key_statuses.clear();
+        self.media_keys.keys_changed();
         promise.resolve_native(cx, &());
         if had_keys {
             let this = Trusted::new(self);

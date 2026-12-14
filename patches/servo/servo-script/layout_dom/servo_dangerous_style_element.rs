@@ -8,9 +8,6 @@
 use std::hash::Hash;
 use std::slice;
 use std::sync::atomic::Ordering;
-use std::sync::{LazyLock, RwLock};
-
-use rustc_hash::FxHashMap;
 
 use embedder_traits::UntrustedNodeAddress;
 use euclid::default::Size2D;
@@ -58,33 +55,6 @@ use crate::layout_dom::{
     DOMDescendantIterator, ServoDangerousStyleNode, ServoDangerousStyleShadowRoot,
     ServoLayoutDomTypeBundle, ServoLayoutElement, ServoLayoutNode,
 };
-
-static QUERY_CONTAINER_SIZES: LazyLock<RwLock<FxHashMap<usize, Size2D<Option<app_units::Au>>>>> =
-    LazyLock::new(|| RwLock::new(FxHashMap::default()));
-
-/// Record the laid-out content box size for a CSS size query container element.
-/// Returns `true` if the recorded size changed compared to the previous layout pass.
-pub fn set_query_container_size(opaque_node: usize, size: Size2D<Option<app_units::Au>>) -> bool {
-    let mut map = QUERY_CONTAINER_SIZES.write().unwrap();
-    match map.insert(opaque_node, size) {
-        Some(prev) => prev != size,
-        None => true,
-    }
-}
-
-/// Look up the last laid-out content box size for a CSS size query container element.
-pub fn get_query_container_size(opaque_node: usize) -> Option<Size2D<Option<app_units::Au>>> {
-    QUERY_CONTAINER_SIZES
-        .read()
-        .unwrap()
-        .get(&opaque_node)
-        .copied()
-}
-
-/// Returns `true` if any CSS size query container has been laid out in this process.
-pub fn has_query_containers() -> bool {
-    !QUERY_CONTAINER_SIZES.read().unwrap().is_empty()
-}
 
 /// A wrapper around [`LayoutDom<_, Element>`] to be used with `stylo` and `selectors`.
 ///
@@ -499,7 +469,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         }
 
         let opaque_id = self.as_node().opaque().0;
-        if let Some(size) = get_query_container_size(opaque_id) {
+        let document = self.element.upcast::<Node>().owner_doc_for_layout();
+        if let Some(size) = document.query_container_size_for_layout(opaque_id) {
             return size;
         }
 

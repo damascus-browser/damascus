@@ -3,6 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 pub(crate) mod svgaelement;
+pub(crate) mod svganimateelement;
+pub(crate) mod svganimatemotionelement;
+pub(crate) mod svganimatetransformelement;
+pub(crate) mod svganimationelement;
 pub(crate) mod svgcircleelement;
 pub(crate) mod svgdefselement;
 pub(crate) mod svgelement;
@@ -27,6 +31,7 @@ pub(crate) mod svgpolygonelement;
 pub(crate) mod svgpolylineelement;
 pub(crate) mod svgradialgradientelement;
 pub(crate) mod svgrectelement;
+pub(crate) mod svgsetelement;
 pub(crate) mod svgstopelement;
 pub(crate) mod svgsvgelement;
 pub(crate) mod svgsymbolelement;

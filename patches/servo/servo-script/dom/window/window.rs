@@ -195,6 +195,7 @@ use crate::dom::visualviewport::{VisualViewport, VisualViewportChanges};
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::window::layout_image::fetch_image_for_layout;
+use crate::dom::window::navigation::Navigation;
 use crate::dom::window::screen::Screen;
 use crate::dom::window::scrolling_box::{ScrollingBox, ScrollingBoxSource};
 use crate::dom::window::useractivation::UserActivationTimestamp;
@@ -326,6 +327,7 @@ pub(crate) struct Window {
     #[no_trace]
     navigation_start: Cell<CrossProcessInstant>,
     screen: MutNullableDom<Screen>,
+    navigation: MutNullableDom<Navigation>,
     session_storage: MutNullableDom<Storage>,
     local_storage: MutNullableDom<Storage>,
     /// <https://cookiestore.spec.whatwg.org/#globals>
@@ -1649,6 +1651,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     /// <https://html.spec.whatwg.org/multipage/#dom-history>
     fn History(&self, cx: &mut JSContext) -> DomRoot<History> {
         self.Document().history(cx)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation>
+    fn Navigation(&self, cx: &mut JSContext) -> DomRoot<Navigation> {
+        self.navigation.or_init(|| Navigation::new(cx, self))
     }
 
     /// <https://w3c.github.io/IndexedDB/#factory-interface>
@@ -4371,6 +4378,7 @@ impl Window {
             performance: Default::default(),
             navigation_start: Cell::new(navigation_start),
             screen: Default::default(),
+            navigation: Default::default(),
             session_storage: Default::default(),
             local_storage: Default::default(),
             cookie_store: Default::default(),

@@ -101,3 +101,16 @@ oxc_span = "0.162"
 wasmtime = { version = "51.0", default-features = false, features = ["cranelift", "runtime", "std", "component-model", "wat", "wit-parser"] }
 wat = "1.264"
 regex = "1"
+
+# Pass 8C: Unified Pure-Rust Network Process inside `privacy-broker`
+# (HTTP/1.1 + HTTP/2 via `hyper`, HTTP/3 via `quinn` + `h3`, WebTransport via `wtransport`;
+# all `rustls` + `ring` — zero OpenSSL/BoringSSL C dependencies).
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+wtransport = { version = "0.7", default-features = false, features = ["ring"] }
+rcgen = "0.14"

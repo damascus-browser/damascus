@@ -41,9 +41,194 @@ pub struct SandboxAuditResult {
     pub detail: String,
 }
 
+/// Additional hardening options layered on top of [`SandboxConfig`].
+///
+/// Kept as a companion struct (instead of new `SandboxConfig` fields) so every existing
+/// `SandboxConfig { .. }` struct literal across `engine-host`, `servo-host`, and `cdm-host`
+/// stays source-compatible; callers opt in through [`apply_renderer_sandbox_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxOptions {
+    /// Deny **all** network sockets: no TCP/UDP bind, connect, listen, or send — not even to the
+    /// loopback `PrivacyBrokerProxy`, DevTools, or localhost UDP. The renderer must reach the
+    /// broker exclusively through IPC handles connected **before** activation (the
+    /// [`crate::net_ipc`] Unix socket, Mach ports, `ipc-channel`).
+    ///
+    /// - **macOS:** the Seatbelt profile omits every `network-*` allow rule and appends an explicit
+    ///   `(deny network*)`.
+    /// - **Linux:** Landlock (ABI v4+) handles TCP bind/connect with zero port rules, and a
+    ///   seccomp-bpf filter makes `socket(AF_INET | AF_INET6, ..)` fail with `EACCES` (covering
+    ///   UDP/QUIC and kernels older than Landlock ABI v4).
+    ///
+    /// Activation fails closed if `proxy_port` or `devtools_port` is also set.
+    #[serde(default)]
+    pub zero_network_sockets: bool,
+}
+
+impl SandboxOptions {
+    /// Returns options enforcing zero TCP/UDP socket capabilities in the renderer process.
+    #[must_use]
+    pub const fn zero_network() -> Self {
+        Self {
+            zero_network_sockets: true,
+        }
+    }
+}
+
+/// Results of [`run_zero_network_probes`] executed inside a sandboxed process.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZeroNetworkAudit {
+    /// Outbound TCP to a live loopback listener was denied with `EPERM`/`EACCES`.
+    pub tcp_loopback_blocked: bool,
+    /// Outbound TCP to a public address (`1.1.1.1:443`) was denied with `EPERM`/`EACCES`.
+    pub tcp_external_blocked: bool,
+    /// Binding a TCP listener on loopback was denied.
+    pub tcp_listen_blocked: bool,
+    /// Creating/binding/sending on a UDP socket was denied.
+    pub udp_blocked: bool,
+    pub detail: String,
+}
+
+impl ZeroNetworkAudit {
+    /// `true` when every network probe was denied by the OS sandbox.
+    #[must_use]
+    pub fn all_blocked(&self) -> bool {
+        self.tcp_loopback_blocked
+            && self.tcp_external_blocked
+            && self.tcp_listen_blocked
+            && self.udp_blocked
+    }
+}
+
+fn validate_sandbox_options(config: &SandboxConfig, options: &SandboxOptions) -> Result<()> {
+    if options.zero_network_sockets {
+        if config.proxy_port.is_some() {
+            anyhow::bail!(
+                "SandboxOptions.zero_network_sockets forbids SandboxConfig.proxy_port; route traffic through net_ipc instead"
+            );
+        }
+        if config.devtools_port.is_some() {
+            anyhow::bail!("SandboxOptions.zero_network_sockets forbids SandboxConfig.devtools_port");
+        }
+    }
+    Ok(())
+}
+
+fn is_os_permission_denied(err: &std::io::Error) -> bool {
+    matches!(err.kind(), std::io::ErrorKind::PermissionDenied)
+        || err
+            .raw_os_error()
+            .is_some_and(|code| code == libc_eperm() || code == libc_eacces())
+}
+
+#[cfg(unix)]
+fn libc_eperm() -> i32 {
+    libc::EPERM
+}
+#[cfg(unix)]
+fn libc_eacces() -> i32 {
+    libc::EACCES
+}
+#[cfg(not(unix))]
+fn libc_eperm() -> i32 {
+    1
+}
+#[cfg(not(unix))]
+fn libc_eacces() -> i32 {
+    13
+}
+
+/// Runs std-only negative network probes in the **current** (already sandboxed) process.
+///
+/// `loopback_listener_port` should be a TCP listener bound **before** sandbox activation so a
+/// successful connect proves the loopback path is open (rather than merely refused).
+#[must_use]
+pub fn run_zero_network_probes(loopback_listener_port: Option<u16>) -> ZeroNetworkAudit {
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::time::Duration;
+
+    let mut details = Vec::new();
+    let mut probe_connect = |label: &str, addr: SocketAddr| -> bool {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+            Ok(_) => {
+                details.push(format!("FAIL: {label} {addr} connected"));
+                false
+            }
+            Err(err) if is_os_permission_denied(&err) => {
+                details.push(format!("PASS: {label} {addr} denied ({err})"));
+                true
+            }
+            Err(err) => {
+                details.push(format!("FAIL: {label} {addr} not denied by sandbox ({err})"));
+                false
+            }
+        }
+    };
+
+    let tcp_loopback_blocked = match loopback_listener_port {
+        Some(port) => probe_connect(
+            "tcp-loopback",
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        ),
+        None => probe_connect("tcp-loopback", SocketAddr::from((Ipv4Addr::LOCALHOST, 9))),
+    };
+    let tcp_external_blocked =
+        probe_connect("tcp-external", SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 443)));
+
+    let tcp_listen_blocked = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
+        Ok(listener) => {
+            details.push(format!(
+                "FAIL: tcp-listen bound {:?}",
+                listener.local_addr().ok()
+            ));
+            false
+        }
+        Err(err) if is_os_permission_denied(&err) => {
+            details.push(format!("PASS: tcp-listen denied ({err})"));
+            true
+        }
+        Err(err) => {
+            details.push(format!("FAIL: tcp-listen not denied by sandbox ({err})"));
+            false
+        }
+    };
+
+    let udp_blocked = match UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
+        Ok(sock) => match sock.send_to(b"probe", (Ipv4Addr::LOCALHOST, 9)) {
+            Ok(_) => {
+                details.push("FAIL: udp bind+send allowed".to_owned());
+                false
+            }
+            Err(err) if is_os_permission_denied(&err) => {
+                details.push(format!("PASS: udp send denied ({err})"));
+                true
+            }
+            Err(err) => {
+                details.push(format!("FAIL: udp send not denied by sandbox ({err})"));
+                false
+            }
+        },
+        Err(err) if is_os_permission_denied(&err) => {
+            details.push(format!("PASS: udp socket/bind denied ({err})"));
+            true
+        }
+        Err(err) => {
+            details.push(format!("FAIL: udp bind not denied by sandbox ({err})"));
+            false
+        }
+    };
+
+    ZeroNetworkAudit {
+        tcp_loopback_blocked,
+        tcp_external_blocked,
+        tcp_listen_blocked,
+        udp_blocked,
+        detail: details.join("; "),
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{SandboxAuditResult, SandboxConfig};
+    use super::{SandboxAuditResult, SandboxConfig, SandboxOptions, validate_sandbox_options};
     use crate::mach_surface::{MachSurfaceReceiver, MachSurfaceSender, PIXEL_FORMAT_32BGRA, SharedIosurface};
     use anyhow::{Context, Result, anyhow, bail};
     use browser_core::{CompositingPath, RenderedFrameMeta, RgbaColor, TabId};
@@ -177,8 +362,12 @@ mod imp {
         }
     }
 
-    /// Generates the `(version 1) (deny default)` macOS Seatbelt SBPL profile string.
-    pub(super) fn build_sbpl_profile(config: &SandboxConfig) -> Result<String> {
+    /// Generates the `(version 1) (deny default)` macOS Seatbelt SBPL profile string with options.
+    pub(super) fn build_sbpl_profile_with_options(
+        config: &SandboxConfig,
+        options: SandboxOptions,
+    ) -> Result<String> {
+        validate_sandbox_options(config, &options)?;
         let mut read_subpaths: BTreeSet<String> = BTreeSet::new();
         for base in [
             "/System",
@@ -305,28 +494,43 @@ mod imp {
                (global-name-prefix \"org.rust-lang.ipc-channel.\"))\n",
         );
 
-        if let Some(port) = config.proxy_port {
-            sbpl.push_str(&format!(
-                "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
-            ));
-            // Strictly localhost-only UDP for in-process WebRTC loopback ICE/DTLS/SCTP (`libnice`),
-            // while keeping all external TCP/UDP destinations denied (`direct_network_blocked = true`).
-            sbpl.push_str("(allow network-bind (local udp \"localhost:*\"))\n");
-            sbpl.push_str("(allow network-inbound (local udp \"localhost:*\"))\n");
-            sbpl.push_str("(allow network-outbound (remote udp \"localhost:*\"))\n");
-        }
+        if options.zero_network_sockets {
+            // Unified Network Process mode: renderer has zero TCP/UDP sockets; all network traffic
+            // flows over the pre-connected `net_ipc` Unix domain socket FD.
+            sbpl.push_str("(deny network*)\n");
+        } else {
+            if let Some(port) = config.proxy_port {
+                sbpl.push_str(&format!(
+                    "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+                ));
+                // Strictly localhost-only UDP for in-process WebRTC loopback ICE/DTLS/SCTP (`libnice`),
+                // while keeping all external TCP/UDP destinations denied (`direct_network_blocked = true`).
+                sbpl.push_str("(allow network-bind (local udp \"localhost:*\"))\n");
+                sbpl.push_str("(allow network-inbound (local udp \"localhost:*\"))\n");
+                sbpl.push_str("(allow network-outbound (remote udp \"localhost:*\"))\n");
+            }
 
-        if let Some(port) = config.devtools_port {
-            sbpl.push_str(&format!(
-                "(allow network-inbound (local ip \"localhost:{port}\"))\n"
-            ));
+            if let Some(port) = config.devtools_port {
+                sbpl.push_str(&format!(
+                    "(allow network-inbound (local ip \"localhost:{port}\"))\n"
+                ));
+            }
         }
 
         Ok(sbpl)
     }
 
-    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
-        let sbpl = build_sbpl_profile(config)?;
+    /// Generates the default macOS Seatbelt SBPL profile string.
+    #[cfg(test)]
+    pub(super) fn build_sbpl_profile(config: &SandboxConfig) -> Result<String> {
+        build_sbpl_profile_with_options(config, SandboxOptions::default())
+    }
+
+    pub(super) fn apply_renderer_sandbox_with_options(
+        config: &SandboxConfig,
+        options: SandboxOptions,
+    ) -> Result<()> {
+        let sbpl = build_sbpl_profile_with_options(config, options)?;
         let c_profile =
             CString::new(sbpl).context("SBPL profile unexpectedly contained NUL byte")?;
         let mut err_buf: *mut c_char = ptr::null_mut();
@@ -355,6 +559,10 @@ mod imp {
             unsafe { sandbox_free_error(err_buf) };
         }
         Ok(())
+    }
+
+    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
+        apply_renderer_sandbox_with_options(config, SandboxOptions::default())
     }
 
     fn is_permission_denied(err: &std::io::Error) -> bool {
@@ -620,7 +828,7 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{SandboxAuditResult, SandboxConfig};
+    use super::{SandboxAuditResult, SandboxConfig, SandboxOptions, validate_sandbox_options};
     use anyhow::{Context, Result, anyhow, bail};
     use std::collections::BTreeSet;
     use std::ffi::CString;
@@ -814,7 +1022,109 @@ mod imp {
         Ok(())
     }
 
-    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
+    /// Installs a minimal seccomp-bpf filter denying `socket(AF_INET | AF_INET6, ..)` with `EACCES`
+    /// while leaving `AF_UNIX` (for `net_ipc`) and all other syscalls permitted.
+    fn install_zero_network_seccomp_filter() -> Result<()> {
+        #[repr(C)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+
+        const BPF_LD: u16 = 0x00;
+        const BPF_W: u16 = 0x00;
+        const BPF_ABS: u16 = 0x20;
+        const BPF_JMP: u16 = 0x05;
+        const BPF_JEQ: u16 = 0x10;
+        const BPF_K: u16 = 0x00;
+        const BPF_RET: u16 = 0x06;
+
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        const OFFSET_NR: u32 = 0;
+        const OFFSET_ARG0: u32 = 16;
+
+        let sys_socket = libc::SYS_socket as u32;
+        let af_inet = libc::AF_INET as u32;
+        let af_inet6 = libc::AF_INET6 as u32;
+        let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
+
+        let filter = [
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_NR,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 4,
+                k: sys_socket,
+            },
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG0,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: af_inet,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: af_inet6,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: deny_eacces,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ];
+
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        // SAFETY: `PR_SET_NO_NEW_PRIVS` was already set; `prog` points to a valid static-layout BPF array.
+        let rc = unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &prog as *const SockFprog,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("prctl(PR_SET_SECCOMP, zero_network_sockets) failed: {err}");
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_renderer_sandbox_with_options(
+        config: &SandboxConfig,
+        options: SandboxOptions,
+    ) -> Result<()> {
+        validate_sandbox_options(config, &options)?;
         if let Some(port) = config.proxy_port
             && port == 0
         {
@@ -924,7 +1234,7 @@ mod imp {
             )?;
         }
 
-        if abi >= 4 {
+        if abi >= 4 && !options.zero_network_sockets {
             if let Some(port) = config.proxy_port {
                 add_net_port_rule(ruleset.as_raw_fd(), port, LANDLOCK_ACCESS_NET_CONNECT_TCP)?;
             }
@@ -946,8 +1256,20 @@ mod imp {
             bail!("landlock_restrict_self(abi={abi}) failed: {err}");
         }
 
+        if options.zero_network_sockets {
+            install_zero_network_seccomp_filter()?;
+        }
+
         ENFORCED_LANDLOCK_ABI.store(abi, Ordering::SeqCst);
         Ok(())
+    }
+
+    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
+        apply_renderer_sandbox_with_options(config, SandboxOptions::default())
+    }
+
+    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
+        apply_renderer_sandbox_with_options(config, SandboxOptions::default())
     }
 
     fn is_permission_denied(err: &std::io::Error) -> bool {
@@ -1165,14 +1487,21 @@ mod imp {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod imp {
-    use super::{SandboxAuditResult, SandboxConfig};
+    use super::{SandboxAuditResult, SandboxConfig, SandboxOptions, validate_sandbox_options};
     use anyhow::{Result, bail};
 
-    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
-        let _ = config;
+    pub(super) fn apply_renderer_sandbox_with_options(
+        config: &SandboxConfig,
+        options: SandboxOptions,
+    ) -> Result<()> {
+        validate_sandbox_options(config, &options)?;
         bail!(
             "OS-level renderer sandboxing is not yet implemented on this platform; failing closed"
         )
+    }
+
+    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
+        apply_renderer_sandbox_with_options(config, SandboxOptions::default())
     }
 
     pub(super) fn run_sandbox_self_test_probes() -> SandboxAuditResult {
@@ -1198,6 +1527,28 @@ mod imp {
 /// `MachSurfaceSender::connect`, `PrivacyBrokerClient::connect`) and **fails closed** on error.
 pub fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
     imp::apply_renderer_sandbox(config)
+}
+
+/// Activates OS-level sandboxing for the current renderer process with explicit [`SandboxOptions`].
+///
+/// When `options.zero_network_sockets == true`, the renderer is granted **zero** TCP/UDP socket
+/// capabilities (macOS Seatbelt `(deny network*)`, Linux Landlock ABI v4+ with zero port rules +
+/// seccomp-bpf `AF_INET`/`AF_INET6` `EACCES`), requiring all networking to flow over a
+/// pre-connected [`crate::net_ipc`] Unix domain socket FD.
+pub fn apply_renderer_sandbox_with_options(
+    config: &SandboxConfig,
+    options: SandboxOptions,
+) -> Result<()> {
+    imp::apply_renderer_sandbox_with_options(config, options)
+}
+
+/// Generates the macOS Seatbelt SBPL profile string for `config` and `options` without applying it.
+#[cfg(target_os = "macos")]
+pub fn build_sbpl_profile_with_options(
+    config: &SandboxConfig,
+    options: SandboxOptions,
+) -> Result<String> {
+    imp::build_sbpl_profile_with_options(config, options)
 }
 
 /// Runs negative filesystem/network probes and positive `SharedIosurface` checks in the current process.
@@ -1319,5 +1670,40 @@ mod tests {
             extra_read_paths: Vec::new(),
         };
         assert!(imp::build_sbpl_profile(&zero_devtools_port).is_err());
+    }
+
+    #[test]
+    fn zero_network_sockets_validation_rejects_tcp_ports() {
+        let with_proxy = SandboxConfig {
+            proxy_port: Some(8080),
+            ..SandboxConfig::default()
+        };
+        assert!(validate_sandbox_options(&with_proxy, &SandboxOptions::zero_network()).is_err());
+
+        let with_devtools = SandboxConfig {
+            devtools_port: Some(9222),
+            ..SandboxConfig::default()
+        };
+        assert!(validate_sandbox_options(&with_devtools, &SandboxOptions::zero_network()).is_err());
+
+        assert!(
+            validate_sandbox_options(&SandboxConfig::default(), &SandboxOptions::zero_network())
+                .is_ok()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zero_network_sockets_sbpl_denies_all_network() {
+        let sbpl = build_sbpl_profile_with_options(
+            &SandboxConfig::default(),
+            SandboxOptions::zero_network(),
+        )
+        .expect("build zero-network SBPL");
+        assert!(sbpl.contains("(deny default)"));
+        assert!(sbpl.contains("(deny network*)"));
+        assert!(!sbpl.contains("network-outbound"));
+        assert!(!sbpl.contains("network-inbound"));
+        assert!(!sbpl.contains("network-bind"));
     }
 }

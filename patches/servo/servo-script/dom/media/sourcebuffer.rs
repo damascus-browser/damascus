@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
@@ -26,6 +27,7 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::media::cenc::{self, CencOutcome, CencStreamState};
 use crate::dom::media::mediasource::{MediaSource, SegmentTimingParser};
 use crate::dom::timeranges::{TimeRanges, TimeRangesContainer};
 
@@ -44,6 +46,14 @@ pub(crate) struct SourceBuffer {
     #[no_trace]
     timing_parser: DomRefCell<SegmentTimingParser>,
     update_generation: Cell<u64>,
+    /// ISO/IEC 23001-7 (`cenc`) protection state of this byte stream.
+    #[no_trace]
+    #[ignore_malloc_size_of = "plain data, bounded by track count"]
+    cenc_state: DomRefCell<CencStreamState>,
+    /// Appended media segments that are waiting for a content key, in append order.
+    pending_encrypted: DomRefCell<VecDeque<Vec<u8>>>,
+    /// Whether `waitingforkey` has been fired for the current wait.
+    waiting_for_key: Cell<bool>,
 }
 
 impl SourceBuffer {
@@ -61,6 +71,9 @@ impl SourceBuffer {
             buffered_ranges: DomRefCell::new(TimeRangesContainer::default()),
             timing_parser: DomRefCell::new(SegmentTimingParser::default()),
             update_generation: Cell::new(0),
+            cenc_state: DomRefCell::new(CencStreamState::default()),
+            pending_encrypted: DomRefCell::new(VecDeque::new()),
+            waiting_for_key: Cell::new(false),
         }
     }
 
@@ -90,6 +103,62 @@ impl SourceBuffer {
 
     pub(crate) fn buffered_snapshot(&self) -> TimeRangesContainer {
         self.buffered_ranges.borrow().clone()
+    }
+
+    pub(crate) fn has_pending_encrypted(&self) -> bool {
+        !self.pending_encrypted.borrow().is_empty()
+    }
+
+    /// Run an appended chunk through the CENC depackager and forward the (clear) bytes to the
+    /// media element, holding segments back while their content key is unavailable.
+    /// <https://w3c.github.io/encrypted-media/#initdata-encountered> and
+    /// <https://w3c.github.io/encrypted-media/#wait-for-key>.
+    fn submit_media_bytes(&self, bytes: Vec<u8>) {
+        self.pending_encrypted.borrow_mut().push_back(bytes);
+        self.retry_pending_encrypted();
+    }
+
+    /// Process queued segments in order until one still lacks its key.
+    pub(crate) fn retry_pending_encrypted(&self) {
+        let media_element = self.media_source.media_element();
+        let key_for = |kid: &[u8; 16]| {
+            media_element
+                .as_ref()
+                .and_then(|element| element.content_key_for(kid))
+        };
+        loop {
+            let Some(mut bytes) = self.pending_encrypted.borrow_mut().pop_front() else {
+                self.waiting_for_key.set(false);
+                return;
+            };
+            let outcome = cenc::process_chunk(&mut bytes, &mut self.cenc_state.borrow_mut(), &key_for);
+            match outcome {
+                CencOutcome::Clear | CencOutcome::Decrypted { .. } => {
+                    self.media_source.push_bytes_to_media_element(bytes);
+                },
+                CencOutcome::ProtectedInit { init_data } => {
+                    self.media_source.push_bytes_to_media_element(bytes);
+                    if let Some(element) = media_element.as_ref() {
+                        element.queue_encrypted_event("cenc", init_data);
+                    }
+                },
+                CencOutcome::NeedKey { .. } => {
+                    self.pending_encrypted.borrow_mut().push_front(bytes);
+                    if !self.waiting_for_key.replace(true) &&
+                        let Some(element) = media_element.as_ref()
+                    {
+                        element.queue_waitingforkey_event();
+                    }
+                    return;
+                },
+                CencOutcome::Unsupported(reason) => {
+                    warn!("Dropping undecryptable media segment: {reason}");
+                    if let Some(element) = media_element.as_ref() {
+                        element.report_encrypted_media_error(reason);
+                    }
+                },
+            }
+        }
     }
 
     fn ensure_attached_and_not_updating(&self) -> Fallible<()> {
@@ -262,8 +331,9 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
                     self.media_source.maybe_update_duration_from_segment(end, maybe_dur);
                 }
             }
-            // Push raw media bytes straight into the attached HTMLMediaElement's GStreamer appsrc.
-            self.media_source.push_bytes_to_media_element(bytes);
+            // Decrypt CENC-protected segments (if any), then push the media bytes into the
+            // attached HTMLMediaElement's GStreamer appsrc.
+            self.submit_media_bytes(bytes);
         }
 
         self.queue_update_lifecycle(generation);

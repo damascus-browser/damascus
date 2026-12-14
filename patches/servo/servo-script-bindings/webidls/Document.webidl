@@ -254,3 +254,8 @@ partial interface Document {
   [Throws]
   static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
 };
+
+// https://drafts.csswg.org/css-view-transitions-1/#extensions-to-the-document-interface
+partial interface Document {
+  ViewTransition startViewTransition(optional (ViewTransitionUpdateCallback or StartViewTransitionOptions) callbackOptions = {});
+};

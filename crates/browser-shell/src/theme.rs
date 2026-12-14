@@ -258,6 +258,15 @@ impl ChromePalette {
         }
         p
     }
+
+    /// Returns the themed native viewport pre-frame / fallback backing color (`DARK_BG` or `LIGHT_BG`).
+    #[must_use]
+    pub const fn viewport_surface_rgba(&self) -> browser_core::RgbaColor {
+        match self.theme {
+            ResolvedTheme::Dark => browser_core::RgbaColor::DARK_BG,
+            ResolvedTheme::Light => browser_core::RgbaColor::LIGHT_BG,
+        }
+    }
 }
 
 /// Visual accent color + short badge label for non-default container tabs.
@@ -405,6 +414,62 @@ mod tests {
             assert!(contrast_ratio(p.warning_border, p.warning_bg) >= 4.5);
             assert!(contrast_ratio(p.control_border, p.toolbar_bg) >= 3.0);
             assert!(contrast_ratio(p.control_border, p.pill_bg) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn viewport_placeholder_surface_meets_wcag_aa_in_light_and_dark_themes() {
+        for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+            let p = ChromePalette::for_theme(theme);
+            let native_bg = p.viewport_surface_rgba();
+            let native_bg_rgba = Rgba {
+                r: f32::from(native_bg.r) / 255.0,
+                g: f32::from(native_bg.g) / 255.0,
+                b: f32::from(native_bg.b) / 255.0,
+                a: f32::from(native_bg.a) / 255.0,
+            };
+
+            // Viewport placeholder & fallback text must meet WCAG AA (>= 4.5:1) and AAA (>= 7:1)
+            // against both the GPUI surface_bg and NativeView backing color.
+            assert!(
+                contrast_ratio(p.text_primary, p.surface_bg) >= 7.0,
+                "{theme:?}: text_primary on surface_bg contrast too low"
+            );
+            assert!(
+                contrast_ratio(p.text_muted, p.surface_bg) >= 4.5,
+                "{theme:?}: text_muted on surface_bg contrast too low"
+            );
+            assert!(
+                contrast_ratio(p.text_primary, native_bg_rgba) >= 7.0,
+                "{theme:?}: text_primary on native viewport bg contrast too low"
+            );
+            assert!(
+                contrast_ratio(p.text_primary, p.warning_bg) >= 7.0,
+                "{theme:?}: text_primary on warning/crash banner bg contrast too low"
+            );
+
+            match theme {
+                ResolvedTheme::Dark => {
+                    assert!(
+                        relative_luminance(p.surface_bg) < 0.05,
+                        "Dark mode surface_bg must never be white/light"
+                    );
+                    assert!(
+                        relative_luminance(native_bg_rgba) < 0.05,
+                        "Dark mode native viewport backing must never be white/light"
+                    );
+                }
+                ResolvedTheme::Light => {
+                    assert!(
+                        relative_luminance(p.surface_bg) > 0.85,
+                        "Light mode surface_bg must be light"
+                    );
+                    assert!(
+                        relative_luminance(native_bg_rgba) > 0.85,
+                        "Light mode native viewport backing must be light"
+                    );
+                }
+            }
         }
     }
 }

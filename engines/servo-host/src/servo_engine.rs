@@ -2563,6 +2563,9 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     stylo_static_prefs::set_pref!("layout.css.overscroll-behavior.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.scroll-behavior.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.anchor-positioning.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.view-transitions.enabled", true);
 
     let servo = Rc::new(
         ServoBuilder::default()

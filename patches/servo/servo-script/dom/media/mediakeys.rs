@@ -15,8 +15,9 @@ use crate::dom::bindings::codegen::Bindings::MediaKeysBinding::MediaKeysMethods;
 use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::html::embedded_content::htmlmediaelement::HTMLMediaElement;
 use crate::dom::media::mediakeysession::MediaKeySession;
 use crate::dom::promise::Promise;
 
@@ -25,6 +26,10 @@ pub(crate) struct MediaKeys {
     reflector_: Reflector,
     key_system: String,
     server_certificate: DomRefCell<Option<Vec<u8>>>,
+    /// Sessions created from this `MediaKeys`; their usable keys decrypt attached media.
+    sessions: DomRefCell<Vec<Dom<MediaKeySession>>>,
+    /// Media elements whose `mediaKeys` attribute is this object.
+    attached_elements: DomRefCell<Vec<Dom<HTMLMediaElement>>>,
 }
 
 impl MediaKeys {
@@ -33,6 +38,8 @@ impl MediaKeys {
             reflector_: Reflector::new(),
             key_system,
             server_certificate: DomRefCell::new(None),
+            sessions: DomRefCell::new(Vec::new()),
+            attached_elements: DomRefCell::new(Vec::new()),
         }
     }
 
@@ -44,8 +51,39 @@ impl MediaKeys {
         reflect_dom_object(cx, Box::new(Self::new_inherited(key_system)), global)
     }
 
-    pub(crate) fn key_system(&self) -> &str {
-        &self.key_system
+    /// The usable content key for `kid` from any open session, if one has been licensed.
+    pub(crate) fn key_for(&self, kid: &[u8; 16]) -> Option<[u8; 16]> {
+        self.sessions
+            .borrow()
+            .iter()
+            .find_map(|session| session.usable_key(kid))
+    }
+
+    pub(crate) fn attach_media_element(&self, element: &HTMLMediaElement) {
+        let mut elements = self.attached_elements.borrow_mut();
+        if !elements.iter().any(|e| &**e == element) {
+            elements.push(Dom::from_ref(element));
+        }
+    }
+
+    pub(crate) fn detach_media_element(&self, element: &HTMLMediaElement) {
+        self.attached_elements
+            .borrow_mut()
+            .retain(|e| &**e != element);
+    }
+
+    /// Called by a session after `update()`/`close()`/`remove()` changed its usable keys, so
+    /// media blocked on a missing key can resume (<https://w3c.github.io/encrypted-media/#attempt-to-resume-playback-if-necessary>).
+    pub(crate) fn keys_changed(&self) {
+        let elements: Vec<DomRoot<HTMLMediaElement>> = self
+            .attached_elements
+            .borrow()
+            .iter()
+            .map(|e| DomRoot::from_ref(&**e))
+            .collect();
+        for element in elements {
+            element.attempt_to_resume_encrypted_media();
+        }
     }
 }
 
@@ -61,12 +99,15 @@ impl MediaKeysMethods<crate::DomTypeHolder> for MediaKeys {
                 "ClearKey only supports temporary sessions".to_owned(),
             )));
         }
-        Ok(MediaKeySession::new(
+        let session = MediaKeySession::new(
             cx,
             &self.global(),
             self.key_system.clone(),
             session_type,
-        ))
+            self,
+        );
+        self.sessions.borrow_mut().push(Dom::from_ref(&*session));
+        Ok(session)
     }
 
     /// <https://w3c.github.io/encrypted-media/#dom-mediakeys-setservercertificate>
@@ -85,7 +126,7 @@ impl MediaKeysMethods<crate::DomTypeHolder> for MediaKeys {
             return promise;
         }
         *self.server_certificate.borrow_mut() = Some(bytes);
-        // Per W3C EME §9.1.4: ClearKey does not require a server certificate, so resolve false.
+        // Per W3C EME §9.1.4: ClearKey does not use server certificates, so resolve false.
         promise.resolve_native(cx, &false);
         promise
     }

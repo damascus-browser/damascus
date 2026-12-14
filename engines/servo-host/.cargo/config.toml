@@ -1,0 +1,4 @@
+# Compile-time Stylo style-worker thread stack size (8 MiB, per servo/servo#43888)
+# to prevent stack overflow on deeply nested DOMs (e.g., Facebook / React trees).
+[env]
+SERVO_STYLE_THREAD_STACK_SIZE_KB = "8192"

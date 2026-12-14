@@ -446,13 +446,29 @@ fn pass8a_webrtc_peerconnection_datachannel_loopback_and_mediadevices() {
             try {
                 received = await new Promise(async (resolve, reject) => {
                     const timer = setTimeout(() => resolve("TIMEOUT:" + JSON.stringify(trace)), 6000);
+                    let pc1RemoteReady = false;
+                    let pc2RemoteReady = false;
+                    const pendingForPc1 = [];
+                    const pendingForPc2 = [];
                     pc1.onicecandidate = (e) => {
                         trace.push("pc1_ice:" + (e.candidate ? e.candidate.candidate.slice(0, 40) : "null"));
-                        if (e.candidate) pc2.addIceCandidate(e.candidate).catch((err) => trace.push("pc2_addIce_err:" + err));
+                        if (e.candidate) {
+                            if (pc2RemoteReady) {
+                                pc2.addIceCandidate(e.candidate).catch((err) => trace.push("pc2_addIce_err:" + err));
+                            } else {
+                                pendingForPc2.push(e.candidate);
+                            }
+                        }
                     };
                     pc2.onicecandidate = (e) => {
                         trace.push("pc2_ice:" + (e.candidate ? e.candidate.candidate.slice(0, 40) : "null"));
-                        if (e.candidate) pc1.addIceCandidate(e.candidate).catch((err) => trace.push("pc1_addIce_err:" + err));
+                        if (e.candidate) {
+                            if (pc1RemoteReady) {
+                                pc1.addIceCandidate(e.candidate).catch((err) => trace.push("pc1_addIce_err:" + err));
+                            } else {
+                                pendingForPc1.push(e.candidate);
+                            }
+                        }
                     };
                     pc1.oniceconnectionstatechange = () => trace.push("pc1_ice_state:" + pc1.iceConnectionState);
                     pc2.oniceconnectionstatechange = () => trace.push("pc2_ice_state:" + pc2.iceConnectionState);
@@ -473,12 +489,20 @@ fn pass8a_webrtc_peerconnection_datachannel_loopback_and_mediadevices() {
                     await pc1.setLocalDescription(offer);
                     trace.push("pc1_setLocal_ok");
                     await pc2.setRemoteDescription(offer);
+                    pc2RemoteReady = true;
+                    for (const c of pendingForPc2) {
+                        await pc2.addIceCandidate(c).catch((err) => trace.push("pc2_addIce_err:" + err));
+                    }
                     trace.push("pc2_setRemote_ok");
                     const ans = await pc2.createAnswer();
                     trace.push("answer_created:" + (ans ? ans.type : "null"));
                     await pc2.setLocalDescription(ans);
                     trace.push("pc2_setLocal_ok");
                     await pc1.setRemoteDescription(ans);
+                    pc1RemoteReady = true;
+                    for (const c of pendingForPc1) {
+                        await pc1.addIceCandidate(c).catch((err) => trace.push("pc1_addIce_err:" + err));
+                    }
                     trace.push("pc1_setRemote_ok");
                 });
             } finally {

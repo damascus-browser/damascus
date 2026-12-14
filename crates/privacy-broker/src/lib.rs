@@ -9,17 +9,25 @@
 //!   loopback HTTP/CONNECT proxy (`PrivacyBrokerProxy`).
 
 pub mod adblock;
+pub mod alt_svc;
 pub mod dns;
 pub mod fingerprint;
 pub mod fst_sinkhole;
+pub mod h3_client;
 pub mod html_filter;
 pub mod localcdn;
+pub mod net_ipc_server;
 pub mod policy;
 pub mod proxy;
 pub mod sanitizer;
 pub mod sinkhole;
+pub mod webtransport;
 
 pub use adblock::{AdblockEngine, CosmeticBundle, NetworkCheckResult};
+pub use alt_svc::{
+    AltSvcCache, AltSvcDirective, AltSvcEndpoint, DEFAULT_H3_FAILURE_COOLDOWN,
+    extract_h3_from_svcb, lookup_https_svcb_h3, parse_alt_svc_header,
+};
 pub use dns::{
     DnsCacheStore, DnsHopResult, DnsLookup, DnsResolution, DnsUncloaker, HickoryDnsLookup,
     MAX_CNAME_DEPTH, MockDnsLookup,
@@ -29,8 +37,12 @@ pub use fingerprint::{
     REDUCED_USER_AGENT, RFP_ACCEPT_LANGUAGE,
 };
 pub use fst_sinkhole::FstDomainSinkhole;
+pub use h3_client::{
+    UnifiedFetchOutcome, UnifiedFetchRequest, UnifiedHttpClient, UnifiedHttpConfig,
+};
 pub use html_filter::HtmlRewriterFilter;
 pub use localcdn::{LocalCdnAsset, LocalCdnRegistry, LocalCdnSubstitution};
+pub use net_ipc_server::{NetIpcServerConfig, NetIpcServerHandle};
 pub use policy::{
     FilterListSource, ListKind, PrivacyPolicy, PrivacyTier, TierPreset, container_partition_key,
     is_eff_yellowlist_domain, is_third_party_host, normalize_host, upgrade_https_only,
@@ -38,6 +50,9 @@ pub use policy::{
 pub use proxy::{IpFamily, PrivacyBrokerProxy, is_blocked_cloud_metadata_ip};
 pub use sanitizer::{SanitizeResult, UrlSanitizer};
 pub use sinkhole::{DomainSinkhole, SinkholeVerdict};
+pub use webtransport::{
+    WebTransportBroker, WebTransportConfig, WebTransportOpenRequest, WebTransportSession,
+};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1140,6 +1155,18 @@ impl PrivacyBroker {
     /// Clears any previously registered [`PrivacyEventSink`].
     pub fn clear_event_sink(&self) {
         self.telemetry.set_event_sink(None);
+    }
+
+    /// Starts the unified pure-Rust Network Process typed IPC server (`0600` Unix domain socket)
+    /// serving HTTP/1.1, HTTP/2, HTTP/3 (`quinn`/`h3`), and WebTransport (`wtransport`) requests
+    /// through this [`PrivacyBroker`].
+    pub fn start_net_ipc_server(
+        broker: Arc<RwLock<Self>>,
+        socket_path: std::path::PathBuf,
+        runtime: tokio::runtime::Handle,
+        config: NetIpcServerConfig,
+    ) -> Result<NetIpcServerHandle> {
+        net_ipc_server::start_net_ipc_server(broker, socket_path, runtime, config)
     }
 
     /// Returns a snapshot of aggregated privacy filter metrics.

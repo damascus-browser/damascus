@@ -1,19 +1,40 @@
-# Benchmarks: `rust-browser` (`--engine servo`) vs. Safari, Firefox & Chrome
+# Benchmarks: Damascus (`rust-browser --engine servo`) vs. Safari, Firefox & Chrome
 
-This report documents the automated benchmark and WPT standards compliance harnesses comparing tuned `--release` builds of `rust-browser` (`target/release/browser-shell` + `engines/servo-host/target/release/servo-host`, Seatbelt SBPL enabled, quad-buffered `IOSurface` zero-copy compositing, and audio strictly muted) against locally installed Safari, Firefox, and Chrome.
+This report documents the automated benchmark and WPT standards compliance harnesses comparing tuned `--release` builds of **Damascus** (`target/release/browser-shell` + `engines/servo-host/target/release/servo-host`, Seatbelt SBPL enabled, quad-buffered `IOSurface` zero-copy compositing, and audio strictly muted) against locally installed Safari, Firefox, and Chrome.
 
 ---
 
-## 1. How to Reproduce
+## 1. How to Reproduce & Fingerprinted Rolling-5 Peer Cache
 
-Build tuned `--release` binaries and execute the automated Python 3 (stdlib-only) harnesses inside `direnv exec .`:
+Build tuned `--release` binaries and execute the automated Python 3 (stdlib-only) harness inside `nix develop`:
 
 ```zsh
-direnv exec . cargo build --release --workspace &&
-direnv exec . cargo build --release --manifest-path engines/servo-host/Cargo.toml &&
-GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX GST_AUDIO_SINK=fakesink RUST_BROWSER_MUTE_AUDIO=1 \
-  direnv exec . python3 scripts/bench_4browser.py --runs 3
+nix develop --command cargo build --release --workspace &&
+nix develop --command cargo build --release --manifest-path engines/servo-host/Cargo.toml &&
+GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE,fakesink:MAX GST_AUDIO_SINK=fakesink RUST_BROWSER_MUTE_AUDIO=1 ORC_CODE=backup \
+  nix develop --command python3 scripts/bench_4browser.py --runs 3 --no-assert
 ```
+
+### Environment-Fingerprinted Rolling-5 Peer Cache (`docs/bench_peer_cache.json`)
+
+To eliminate ~4 minutes of repetitive Safari/Firefox/Chrome launches during iterative engine tuning while keeping peer comparisons statistically rigorous and honest, `scripts/bench_4browser.py` maintains an environment-fingerprinted **rolling-5 peer cache** at [`docs/bench_peer_cache.json`](bench_peer_cache.json):
+
+- **Always runs Damascus (`rust_browser`) fresh** and tags each run with `git_head`, `git_dirty`, and UTC `timestamp`.
+- **Per-peer deterministic fingerprint:** `{browser, browser_version, os_product_version, os_build, cpu_brand, workload_suite_sha256}` (extracted from macOS `Info.plist`, `sw_vers`, `sysctl -n machdep.cpu.brand_string`, and a SHA-256 digest of the core + `WL1`–`WL5` workload fixtures).
+- **Rolling-5 ring buffer & variance reporting:** On a fingerprint hit, peers skip live launch and display **`median ± stddev (min–max)`** across up to the last `5` runs (`[cache n/5]`). Any browser update, macOS update, CPU change, or `WL1`–`WL5` fixture change automatically invalidates that peer's cache key and triggers a fresh run.
+- **CLI flags:**
+  - `--peer-cache <path>` — override cache file path (default: `docs/bench_peer_cache.json`).
+  - `--refresh-peers` — force fresh runs of Safari/Firefox/Chrome and append them into the rolling-5 window.
+  - `--seed-cache-from <json>` — import `raw_runs` from an existing 4-browser JSON report (e.g. `/tmp/pass8b_bench4.json`) under current host fingerprints and exit.
+  - `--no-cache` — bypass cache reads/writes completely (always run all 4 browsers fresh).
+  - `--self-test` — fast offline verification of the fixture server, `WL6` markup/JS, stats math (`median`/`stddev`/`min`/`max`), fingerprint invalidation, rolling-5 ring-buffer eviction, and `--seed-cache-from` roundtrip (zero browser launches).
+
+### Offline `WL6: WebGL2 + Canvas2D GPU Stress (ms)` Workload
+
+`scripts/bench_4browser.py` includes a deterministic, self-hosted, zero-network **`WL6`** GPU workload (`benchWebglCanvasGpu()` on `/workloads.html`):
+- Fixed-seed PRNG (`mulberry32`), **24 frames × 2,048 instanced 3D cubes** (`49,152` instances / `1,769,472` triangles) with dual-light Blinn-Phong + procedural grid fragment shading on a `512×512` WebGL2 canvas (`gl.finish()` synchronization, zero `requestAnimationFrame` VSync clamping) paired with a deterministic `512×512` Canvas2D offscreen-layer blit + vector HUD composite pass.
+- Reported in its own row (`wl_webgl_canvas_gpu_ms`) while keeping the 5-workload **`WL Geomean (5-suite, ms)`** (`WL1`–`WL5`) untouched for historical comparability.
+- Isolated `wl6_sha256` keeps `WL1`–`WL5` peer cache entries valid when seeded from pre-`WL6` reports (peers display `N/A` for `WL6` until the next `--refresh-peers`).
 
 Additional harnesses:
 - **Firefox-only comparator**: `python3 scripts/bench_vs_firefox.py --runs 5` (flags: `--include-live`, `--json-out <path>`, `--allow-missing-firefox`).
@@ -22,7 +43,31 @@ Additional harnesses:
 
 ---
 
-## 2. Pass 7 Generalized Servo Performance Leap (`WL2`, `WL3`, `WL4` & `WL Geomean`)
+## 2. Pass 8B Authoritative 3-Run Muted 4-Browser Scorecard & Pass 8C Cache/WL6 Verification
+
+Executed strictly muted on macOS 27.2.1 (`26B131`, Apple Silicon arm64) with 1 warmup + 3 measured runs across all 4 browsers (`/tmp/pass8b_bench4.json`, seeded into [`docs/bench_peer_cache.json`](bench_peer_cache.json) as `3/5` rolling runs; Damascus `max_cpu_readback_count == 0`, `dropped_frames == 0.0`):
+
+| Metric | Damascus (Pass 8B, 3r) | Safari `v27.2` *(3/5 cache)* | Firefox `v153.9` *(3/5 cache)* | Chrome `v158.0` *(3/5 cache)* | Damascus Standing |
+|---|---:|---:|---:|---:|---|
+| **Startup (ms)** *(lower)* | **401.6** | 533.7 ± 32.9 | 1,476.2 ± 47.7 | 530.3 ± 13.0 | **Beats all 3** (`-24.3%` Chrome, `-24.8%` Safari, `-72.8%` FF) |
+| **Cold Load (ms)** *(lower)* | **45.3** | 90.0 ± 3.1 | 180.0 ± 3.2 | 328.4 ± 14.5 | **Beats all 3** (`-49.7%` Safari, `-74.8%` FF, `-86.2%` Chrome) |
+| **Warm Load / WL5 (ms)** *(lower)* | **8.67** | 2.00 ± 0.58 | 13.00 ± 4.58 | 6.90 ± 0.64 | **Beats FF (`-33.3%`)**; trails Chrome/Safari |
+| **FCP / LCP (ms)** *(lower)* | **60.8 / 45.3** | 60.0 / 60.0 | 143.0 / 143.0 | 320.0 / 320.0 | **LCP beats all 3** (`-24.5%` Safari) |
+| **120Hz Avg FPS / Frame p95** | **119.9 / 10.04 ms** | 59.1 / 18.00 ms | 120.0 / 9.12 ms | 120.0 / 9.30 ms | **`0.0` dropped frames, `0` CPU readbacks** |
+| **Input Latency p95 (µs)** *(lower)* | **1,660** | 13,000 ± 1,386 | 4,000 ± 577 | 4,360 ± 341 | **Beats all 3** (`2.4×` FF, `2.6×` Chrome, `7.8×` Safari) |
+| **RSS — Idle / 1 / 10 / 25 tabs (MiB)** *(lower)* | **181.2 / 202.3 / 353.1 / 439.4** | 336.6–2,120.5 | 1,295.4–2,516.1 | 616.7–3,271.7 | **Beats all 3** (`-46%` to `-87%` RSS across all tab counts) |
+| **MotionMark (local)** *(higher)* | **29,134.7** | 150.3 ± 0.2 | 12,253.1 ± 48.2 | 76,559.1 ± 1,021.2 | **Beats Safari & FF (`2.38×` FF)**; trails Chrome |
+| **Speedometer 3.1 (local)** *(higher)* | **35,294.1** | 60,000.0 ± 888.2 | 80,000.0 ± 1,489.9 | 55,045.9 ± 7,865.3 | **`+6.2%`** vs. Pass 6 (`33,241`); trails incumbents |
+| **WL1: Dashboard Reflow (ms)** *(lower)* | **33.60** | 38.00 ± 2.52 | 16.00 ± 0.58 | 15.30 ± 0.66 | **Beats Safari (`-11.6%`)**; trails FF/Chrome |
+| **WL2: Table / Feed Append (ms)** *(lower)* | **49.00** | 44.00 ± 0.58 | 25.00 ± 1.53 | 31.30 ± 1.79 | **`-33.6%`** vs. Pass 6 (`73.80 ms`) |
+| **WL3: Non-Geo Style Mutation (ms)** *(lower)* | **10.70** | 8.00 ± 0.00 | 12.00 ± 2.31 | 7.40 ± 0.17 | **Beats FF (`-10.8%`)**; **`-49.3%`** vs. Pass 6 (`21.10 ms`) |
+| **WL4: Shadow DOM Churn (ms)** *(lower)* | **14.60** | 17.00 ± 0.00 | 7.00 ± 0.00 | 8.20 ± 2.46 | **Beats Safari (`-14.1%`)** |
+| **WL Geomean (5-suite, ms)** *(lower)* | **18.65** | 13.75 ± 0.63 | 13.71 ± 0.53 | 11.85 ± 0.31 | **`-18.7%`** vs. Pass 6 (`22.93 ms`) |
+| **WL6: WebGL2/Canvas GPU (ms)** *(lower)* | **9.30** *(Pass 8C smoke)* | *N/A (unseeded)* | *N/A (unseeded)* | *N/A (unseeded)* | Verified in Pass 8C cache-hit smoke (`/tmp/pass8c_bench_cache_smoke.json`); peers populate on next `--refresh-peers` |
+
+---
+
+## 3. Pass 7 Generalized Servo Performance Leap (`WL2`, `WL3`, `WL4` & `WL Geomean`)
 
 Pass 7 (`#213`) targeted the two generalized bottlenecks surfaced by Pass 6's anti-overfitting 5-workload suite (`WL2 Table/Feed Append` and `WL3 Non-Geo Style Mutation`) with **4 spec-compliant, non-overfitted upstream Servo improvements** (`patches/servo/servo-layout` + `patches/servo/servo-script`, `MPL-2.0` preserved):
 

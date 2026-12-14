@@ -736,6 +736,14 @@ mod macos {
             self.ns_view.ivars().overlay_passthrough.set(passthrough);
         }
 
+        /// Updates the `NativeView` backing color to match the active theme before first frame or on theme change.
+        pub fn set_background(&self, bg: RgbaColor, cx: &mut App) {
+            if self.last_background.get() != Some(bg) {
+                self.last_background.set(Some(bg));
+                self.native_view.set_background(rgba_to_hsla(bg), cx);
+            }
+        }
+
         /// Registers the callback that receives pointer, scroll, pinch, key, and IME events.
         pub fn set_input_sink(&self, callback: ViewportInputCallback) {
             let mut guard = self
@@ -912,6 +920,8 @@ impl ViewportSurfaceHost {
     }
 
     pub fn set_overlay_passthrough(&self, _passthrough: bool) {}
+
+    pub fn set_background(&self, _bg: browser_core::RgbaColor, _cx: &mut App) {}
 
     pub fn set_input_sink(&self, callback: ViewportInputCallback) {
         let mut guard = self

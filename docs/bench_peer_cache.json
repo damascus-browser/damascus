@@ -1,0 +1,327 @@
+{
+  "schema_version": 1,
+  "window_size": 5,
+  "entries": {
+    "safari:fea58648c87ae21a": {
+      "fingerprint": {
+        "browser": "safari",
+        "browser_version": "27.2 (22625.2.8.11.9)",
+        "os_product_version": "27.2.1",
+        "os_build": "26B131",
+        "cpu_brand": "Apple M3 Max",
+        "workload_suite_sha256": "375f79448d42e45af6fab360be5ba8b82874e12eb0cec849286585dd704078d0"
+      },
+      "wl6_sha256": "f65b948b5b086dc9c9fb8f18f407fbf888f6d58771bc9f505d68df5d8830db69",
+      "updated_at": "2026-12-14T00:59:25Z",
+      "runs": [
+        {
+          "timestamp": "2026-12-14T00:59:25Z",
+          "source": "seeded:pass8b_bench4.json",
+          "metrics": {
+            "startup_ms": 533.7084579999924,
+            "cold_load_ms": 88.0,
+            "warm_load_ms": 2.0,
+            "fcp_ms": 57.0,
+            "lcp_ms": 57.0,
+            "avg_fps": 59.940059940059946,
+            "p95_frame_ms": 18.0,
+            "dropped_frames": 38.0,
+            "input_p50_us": 12000.0,
+            "input_p95_us": 15399.99999999999,
+            "input_p99_us": 19039.999999999993,
+            "speedometer_score": 60000.0,
+            "motionmark_score": 150.33783783783784,
+            "wl_dashboard_reflow_ms": 41.0,
+            "wl_table_feed_append_ms": 44.0,
+            "wl_non_geo_style_ms": 8.0,
+            "wl_shadow_dom_churn_ms": 17.0,
+            "wl_multi_asset_warm_ms": 2.0,
+            "wl_geomean_ms": 13.745517258363213,
+            "memory_rss_bytes": {
+              "idle": 352911360,
+              "tabs_1": 409812992,
+              "tabs_10": 1089617920,
+              "tabs_25": 2221670400
+            }
+          }
+        },
+        {
+          "timestamp": "2026-12-14T00:59:25Z",
+          "source": "seeded:pass8b_bench4.json",
+          "metrics": {
+            "startup_ms": 527.8247090000008,
+            "cold_load_ms": 94.0,
+            "warm_load_ms": 3.0,
+            "fcp_ms": 63.0,
+            "lcp_ms": 63.0,
+            "avg_fps": 59.10852713178294,
+            "p95_frame_ms": 18.0,
+            "dropped_frames": 37.0,
+            "input_p50_us": 12000.0,
+            "input_p95_us": 13000.0,
+            "input_p99_us": 13759.999999999998,
+            "speedometer_score": 61538.46153846154,
+            "motionmark_score": 149.93261455525607,
+            "wl_dashboard_reflow_ms": 38.0,
+            "wl_table_feed_append_ms": 43.0,
+            "wl_non_geo_style_ms": 8.0,
+            "wl_shadow_dom_churn_ms": 17.0,
+            "wl_multi_asset_warm_ms": 3.0,
+            "wl_geomean_ms": 14.614448899225257,
+            "memory_rss_bytes": {
+              "idle": 351830016,
+              "tabs_1": 408666112,
+              "tabs_10": 1092272128,
+              "tabs_25": 2223554560
+            }
+          }
+        },
+        {
+          "timestamp": "2026-12-14T00:59:25Z",
+          "source": "seeded:pass8b_bench4.json",
+          "metrics": {
+            "startup_ms": 587.4667090000116,
+            "cold_load_ms": 90.0,
+            "warm_load_ms": 2.0,
+            "fcp_ms": 60.0,
+            "lcp_ms": 60.0,
+            "avg_fps": 59.0,
+            "p95_frame_ms": 18.099999999999994,
+            "dropped_frames": 38.0,
+            "input_p50_us": 12000.0,
+            "input_p95_us": 13000.0,
+            "input_p99_us": 20599.999999999978,
+            "speedometer_score": 60000.0,
+            "motionmark_score": 150.33783783783784,
+            "wl_dashboard_reflow_ms": 36.0,
+            "wl_table_feed_append_ms": 44.0,
+            "wl_non_geo_style_ms": 8.0,
+            "wl_shadow_dom_churn_ms": 17.0,
+            "wl_multi_asset_warm_ms": 2.0,
+            "wl_geomean_ms": 13.392597483841255,
+            "memory_rss_bytes": {
+              "idle": 353484800,
+              "tabs_1": 410501120,
+              "tabs_10": 1093287936,
+              "tabs_25": 2225291264
+            }
+          }
+        }
+      ]
+    },
+    "firefox:52bb95e692b20d99": {
+      "fingerprint": {
+        "browser": "firefox",
+        "browser_version": "153.9.0 (15326.12.2)",
+        "os_product_version": "27.2.1",
+        "os_build": "26B131",
+        "cpu_brand": "Apple M3 Max",
+        "workload_suite_sha256": "375f79448d42e45af6fab360be5ba8b82874e12eb0cec849286585dd704078d0"
+      },
+      "wl6_sha256": "f65b948b5b086dc9c9fb8f18f407fbf888f6d58771bc9f505d68df5d8830db69",
+      "updated_at": "2026-12-14T00:59:25Z",
+      "runs": [
+        {
+          "timestamp": "2026-12-14T00:59:25Z",
+          "source": "seeded:pass8b_bench4.json",
+          "metrics": {
+            "startup_ms": 1419.081250000005,
+            "cold_load_ms": 181.0,
+            "warm_load_ms": 13.0,
+            "fcp_ms": 138.0,
+            "lcp_ms": 138.0,
+            "avg_fps": 119.99760004799903,
+            "p95_frame_ms": 9.129000000000005,
+            "dropped_frames": 0.0,
+            "input_p50_us": 3000.0,
+            "input_p95_us": 4000.0,
+            "input_p99_us": 4000.0,
+            "speedometer_score": 77419.35483870968,
+            "motionmark_score": 12265.024707732426,
+            "wl_dashboard_reflow_ms": 17.0,
+            "wl_table_feed_append_ms": 24.0,
+            "wl_non_geo_style_ms": 12.0,
+            "wl_shadow_dom_churn_ms": 7.0,
+            "wl_multi_asset_warm_ms": 13.0,
+            "wl_geomean_ms": 13.482690346099698,
+            "memory_rss_bytes": {
+              "idle": 1357299712,
+              "tabs_1": 1662009344,
+              "tabs_10": 2607742976,
+              "tabs_25": 2638774272
+            }
+          }
+        },
+        {
+          "timestamp": "2026-12-14T00:59:25Z",
+          "source": "seeded:pass8b_bench4.json",
+          "metrics": {
+            "startup_ms": 1513.8895420000154,
+            "cold_load_ms": 180.0,
+            "warm_load_ms": 10.0,
+            "fcp_ms": 143.0,
+            "lcp_ms": 143.0,
+            "avg_fps": 119.99280043197409,
+            "p95_frame_ms": 9.021000000000095,
+            "dropped_frames": 0.0,
+            "input_p50_us": 3000.0,
+            "input_p95_us": 4000.0,
+            "input_p99_us": 4759.999999999998,
+            "speedometer_score": 80000.0,
+            "motionmark_score": 12253.093149505488,
+            "wl_dashboard_reflow_ms": 16.0,
+            "wl_table_feed_append_ms": 27.0,
+            "wl_non_geo_style_ms": 16.0,
+            "wl_shadow_dom_churn_ms": 7.0,
+            "wl_multi_asset_warm_ms": 10.0,
+            "wl_geomean_ms": 13.706935018795296,
+            "memory_rss_bytes": {
+              "idle": 1376174080,
+              "tabs_1": 1622540288,
+              "tabs_10": 2605613056,
+              "tabs_25": 2638364672
+            }
+          }
+        },
+        {
+          "timestamp": "2026-12-14T00:59:25Z",
+          "source": "seeded:pass8b_bench4.json",
+          "metrics": {
+            "startup_ms": 1476.232374999995,
+            "cold_load_ms": 175.0,
+            "warm_load_ms": 19.0,
+            "fcp_ms": 177.0,
+            "lcp_ms": 177.0,
+            "avg_fps": 120.0,
+            "p95_frame_ms": 9.122000000000002,
+            "dropped_frames": 0.0,
+            "input_p50_us": 4000.0,
+            "input_p95_us": 5000.0,
+            "input_p99_us": 5000.0,
+            "speedometer_score": 80000.0,
+            "motionmark_score": 12176.303259607424,
+            "wl_dashboard_reflow_ms": 16.0,
+            "wl_table_feed_append_ms": 25.0,
+            "wl_non_geo_style_ms": 12.0,
+            "wl_shadow_dom_churn_ms": 7.0,
+            "wl_multi_asset_warm_ms": 19.0,
+            "wl_geomean_ms": 14.488338218229739,
+            "memory_rss_bytes": {
+              "idle": 1358348288,
+              "tabs_1": 1533427712,
+              "tabs_10": 2603286528,
+              "tabs_25": 2634858496
+            }
+          }
+        }
+      ]
+    },
+    "chrome:22c4f5bd24f73e2d": {
+      "fingerprint": {
+        "browser": "chrome",
+        "browser_version": "158.0.8127.109 (8127.109)",
+        "os_product_version": "27.2.1",
+        "os_build": "26B131",
+        "cpu_brand": "Apple M3 Max",
+        "workload_suite_sha256": "375f79448d42e45af6fab360be5ba8b82874e12eb0cec849286585dd704078d0"
+      },
+      "wl6_sha256": "f65b948b5b086dc9c9fb8f18f407fbf888f6d58771bc9f505d68df5d8830db69",
+      "updated_at": "2026-12-14T00:59:25Z",
+      "runs": [
+        {
+          "timestamp": "2026-12-14T00:59:25Z",
+          "source": "seeded:pass8b_bench4.json",
+          "metrics": {
+            "startup_ms": 533.5621669999995,
+            "cold_load_ms": 303.7000000476837,
+            "warm_load_ms": 6.900000095367432,
+            "fcp_ms": 320.0,
+            "lcp_ms": 320.0,
+            "avg_fps": 120.0,
+            "p95_frame_ms": 9.299999999999956,
+            "dropped_frames": 0.0,
+            "input_p50_us": 3300.0,
+            "input_p95_us": 4539.999999999999,
+            "input_p99_us": 4676.0,
+            "speedometer_score": 52516.41132375979,
+            "motionmark_score": 76559.13978494624,
+            "wl_dashboard_reflow_ms": 14.799999952316284,
+            "wl_table_feed_append_ms": 31.299999952316284,
+            "wl_non_geo_style_ms": 7.400000095367432,
+            "wl_shadow_dom_churn_ms": 7.900000095367432,
+            "wl_multi_asset_warm_ms": 6.900000095367432,
+            "wl_geomean_ms": 11.331901579279819,
+            "memory_rss_bytes": {
+              "idle": 656506880,
+              "tabs_1": 994918400,
+              "tabs_10": 2061893632,
+              "tabs_25": 3430596608
+            }
+          }
+        },
+        {
+          "timestamp": "2026-12-14T00:59:25Z",
+          "source": "seeded:pass8b_bench4.json",
+          "metrics": {
+            "startup_ms": 530.3062920000059,
+            "cold_load_ms": 328.40000009536743,
+            "warm_load_ms": 5.8999998569488525,
+            "fcp_ms": 320.0,
+            "lcp_ms": 320.0,
+            "avg_fps": 119.99206664022213,
+            "p95_frame_ms": 9.299999999999955,
+            "dropped_frames": 0.0,
+            "input_p50_us": 3200.0,
+            "input_p95_us": 4359.999999999999,
+            "input_p99_us": 4476.0,
+            "speedometer_score": 67226.89066650902,
+            "motionmark_score": 78327.83278327834,
+            "wl_dashboard_reflow_ms": 15.300000190734863,
+            "wl_table_feed_append_ms": 28.90000009536743,
+            "wl_non_geo_style_ms": 7.400000095367432,
+            "wl_shadow_dom_churn_ms": 12.299999952316284,
+            "wl_multi_asset_warm_ms": 5.8999998569488525,
+            "wl_geomean_ms": 11.888186875291307,
+            "memory_rss_bytes": {
+              "idle": 646627328,
+              "tabs_1": 966475776,
+              "tabs_10": 1970651136,
+              "tabs_25": 3311452160
+            }
+          }
+        },
+        {
+          "timestamp": "2026-12-14T00:59:25Z",
+          "source": "seeded:pass8b_bench4.json",
+          "metrics": {
+            "startup_ms": 509.5110830000067,
+            "cold_load_ms": 329.2000000476837,
+            "warm_load_ms": 7.1000001430511475,
+            "fcp_ms": 324.0,
+            "lcp_ms": 324.0,
+            "avg_fps": 120.0240048009602,
+            "p95_frame_ms": 9.300000000000011,
+            "dropped_frames": 0.0,
+            "input_p50_us": 3100.0,
+            "input_p95_us": 3880.0,
+            "input_p99_us": 4203.999999999999,
+            "speedometer_score": 55045.87168003632,
+            "motionmark_score": 76559.13978494625,
+            "wl_dashboard_reflow_ms": 16.09999990463257,
+            "wl_table_feed_append_ms": 32.39999985694885,
+            "wl_non_geo_style_ms": 7.700000047683716,
+            "wl_shadow_dom_churn_ms": 8.200000047683716,
+            "wl_multi_asset_warm_ms": 7.1000001430511475,
+            "wl_geomean_ms": 11.851866867768502,
+            "memory_rss_bytes": {
+              "idle": 628555776,
+              "tabs_1": 985743360,
+              "tabs_10": 2052620288,
+              "tabs_25": 3432103936
+            }
+          }
+        }
+      ]
+    }
+  }
+}

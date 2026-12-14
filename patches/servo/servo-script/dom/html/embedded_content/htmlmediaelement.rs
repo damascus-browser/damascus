@@ -83,6 +83,7 @@ use crate::dom::html::htmlaudioelement::HTMLAudioElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlsourceelement::HTMLSourceElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+use crate::dom::media::mediaencryptedevent::MediaEncryptedEvent;
 use crate::dom::media::mediakeys::MediaKeys;
 use crate::dom::media::mediasource::MediaSource;
 use crate::dom::mediaerror::MediaError;
@@ -544,12 +545,73 @@ impl HTMLMediaElement {
                 },
             }
         }
-        if self.mse_eos_pending.get() {
+        let has_pending_encrypted = self
+            .attached_media_source
+            .get()
+            .is_some_and(|ms| ms.has_pending_encrypted());
+        if self.mse_eos_pending.get() && !has_pending_encrypted {
             self.mse_eos_pending.set(false);
             if let Err(err) = player.lock().unwrap().end_of_stream() {
                 warn!("MSE end_of_stream on GStreamer appsrc failed: {err:?}");
             }
         }
+    }
+
+    pub(crate) fn content_key_for(&self, kid: &[u8; 16]) -> Option<[u8; 16]> {
+        self.media_keys.get().and_then(|mk| mk.key_for(kid))
+    }
+
+    pub(crate) fn attempt_to_resume_encrypted_media(&self) {
+        if let Some(ms) = self.attached_media_source.get() {
+            ms.retry_pending_encrypted();
+            if self.mse_eos_pending.get() && !ms.has_pending_encrypted() {
+                self.flush_mse_chunks_to_player();
+            }
+        }
+    }
+
+    pub(crate) fn queue_encrypted_event(&self, init_data_type: &str, init_data: Vec<u8>) {
+        let this = Trusted::new(self);
+        let generation_id = self.generation_id.get();
+        let init_data_type = init_data_type.to_owned();
+        self.owner_global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(queue_encrypted_event: move |cx| {
+                let this = this.root();
+                if generation_id != this.generation_id.get() {
+                    return;
+                }
+                let event = MediaEncryptedEvent::new(
+                    cx,
+                    &this.global(),
+                    Atom::from("encrypted"),
+                    false,
+                    false,
+                    DOMString::from(init_data_type),
+                    Some(init_data),
+                );
+                event.upcast::<Event>().fire(cx, this.upcast::<EventTarget>());
+            }));
+    }
+
+    pub(crate) fn queue_waitingforkey_event(&self) {
+        self.queue_media_element_task_to_fire_event(Atom::from("waitingforkey"));
+    }
+
+    pub(crate) fn report_encrypted_media_error(&self, reason: String) {
+        let this = Trusted::new(self);
+        let generation_id = self.generation_id.get();
+        self.owner_global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(report_encrypted_media_error: move |cx| {
+                let this = this.root();
+                if generation_id != this.generation_id.get() {
+                    return;
+                }
+                this.playback_error(cx, &reason);
+            }));
     }
 
     pub(crate) fn network_state(&self) -> NetworkState {
@@ -3813,7 +3875,17 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         media_keys: Option<&MediaKeys>,
     ) -> RootedPromise {
         let promise = Promise::new_in_realm(cx);
+        if let Some(prev) = self.media_keys.get() {
+            let same = media_keys.is_some_and(|mk| std::ptr::eq(&*prev, mk));
+            if !same {
+                prev.detach_media_element(self);
+            }
+        }
         self.media_keys.set(media_keys);
+        if let Some(mk) = media_keys {
+            mk.attach_media_element(self);
+        }
+        self.attempt_to_resume_encrypted_media();
         promise.resolve_native(cx, &());
         promise
     }

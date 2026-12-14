@@ -1333,6 +1333,9 @@ impl BrowserWindow {
 
     pub(crate) fn apply_theme_to_shell_and_tabs(&mut self, cx: &mut Context<Self>) {
         let palette = self.theme.palette();
+        if let Some(ref host) = self.viewport_host {
+            host.set_background(palette.viewport_surface_rgba(), cx);
+        }
         self.omnibox.update(cx, |input, cx| {
             input.set_palette(palette);
             cx.notify();

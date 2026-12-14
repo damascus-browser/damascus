@@ -2,6 +2,7 @@
 //! (macOS Mach-port `IOSurface`; Linux `SCM_RIGHTS` DMA-BUF stub).
 
 pub mod messages;
+pub mod net_ipc;
 pub mod privacy_channel;
 pub mod sandbox;
 

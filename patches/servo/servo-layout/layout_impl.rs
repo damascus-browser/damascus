@@ -556,7 +556,7 @@ impl Layout for LayoutThread {
             );
 
             if script::targeted_style_query_active() &&
-                !script::layout_dom::has_query_containers() &&
+                !document.has_query_containers() &&
                 pseudo.is_none() &&
                 self.have_added_user_agent_stylesheets &&
                 !self.device_has_changed &&
@@ -1547,13 +1547,14 @@ impl LayoutThread {
                 } else {
                     run_layout()
                 });
+                Self::apply_anchor_positioning(&fragment_tree);
 
                 *self.fragment_tree.borrow_mut() = Some(fragment_tree);
                 ran_layout = true;
             }
             drop(box_tree);
 
-            let changed_containers = self.sync_query_container_sizes();
+            let changed_containers = self.sync_query_container_sizes(document);
             if !changed_containers.is_empty() && container_query_pass == 0 {
                 if mark_changed_containers_for_restyle(dangerous_root_element, &changed_containers)
                 {
@@ -1599,28 +1600,282 @@ impl LayoutThread {
         )
     }
 
-    /// Walk the current `FragmentTree`, record every CSS size query container's
-    /// laid-out content box size, and return the `OpaqueNode`s whose size changed.
-    fn sync_query_container_sizes(&self) -> rustc_hash::FxHashSet<style::dom::OpaqueNode> {
-        let mut changed = rustc_hash::FxHashSet::default();
-        let fragment_tree = self.fragment_tree.borrow();
-        let Some(fragment_tree) = fragment_tree.as_ref() else {
-            return changed;
-        };
+    /// CSS Anchor Positioning Level 1: collect all `anchor-name` border-box rects in ICB
+    /// coordinates and resolve `position-anchor`, `anchor()`, `anchor-size()`, and
+    /// `position-area` on absolutely/fixed positioned fragments.
+    fn apply_anchor_positioning(fragment_tree: &FragmentTree) {
+        use style::values::DashedIdent;
+        use style::values::generics::length::{AnchorSizeKeyword, GenericSize};
+        use style::values::generics::position::{AnchorSideKeyword, GenericAnchorSide, Inset};
+        use style::values::specified::position::{PositionAnchorKeyword, PositionAreaKeyword};
+        use style::Atom;
 
-        fn visit_fragments(
+        type AnchorMap = rustc_hash::FxHashMap<Atom, crate::geom::PhysicalRect<Au>>;
+        type PhysVec = euclid::Vector2D<Au, style_traits::CSSPixel>;
+
+        fn collect_anchors(
             fragments: &[crate::fragment_tree::Fragment],
-            changed: &mut rustc_hash::FxHashSet<style::dom::OpaqueNode>,
+            parent_origin: PhysVec,
+            anchors: &mut AnchorMap,
         ) {
             for fragment in fragments {
-                visit_fragment(fragment, changed);
+                match fragment {
+                    crate::fragment_tree::Fragment::LayoutRoot(root) => {
+                        let inner = root.inner();
+                        collect_anchors(std::slice::from_ref(&inner), parent_origin, anchors);
+                    },
+                    crate::fragment_tree::Fragment::Box(b)
+                    | crate::fragment_tree::Fragment::Float(b) => {
+                        let style = b.style();
+                        let border_rect = b.border_rect().translate(parent_origin);
+                        for ident in style.get_box().anchor_name.value.0.iter() {
+                            anchors.insert(ident.0.clone(), border_rect);
+                        }
+                        let child_origin = parent_origin + b.content_rect().origin.to_vector();
+                        collect_anchors(&b.children, child_origin, anchors);
+                    },
+                    crate::fragment_tree::Fragment::Positioning(p) => {
+                        let child_origin = parent_origin + p.base.rect().origin.to_vector();
+                        collect_anchors(&p.children, child_origin, anchors);
+                    },
+                    _ => {},
+                }
             }
         }
 
-        fn visit_fragment(
-            fragment: &crate::fragment_tree::Fragment,
-            changed: &mut rustc_hash::FxHashSet<style::dom::OpaqueNode>,
+        let mut anchors = AnchorMap::default();
+        collect_anchors(
+            &fragment_tree.root_fragments,
+            PhysVec::zero(),
+            &mut anchors,
+        );
+        if anchors.is_empty() {
+            return;
+        }
+
+        fn lookup_anchor(
+            explicit: &style::values::generics::position::TreeScoped<DashedIdent>,
+            default_anchor: Option<&Atom>,
+            anchors: &AnchorMap,
+        ) -> Option<crate::geom::PhysicalRect<Au>> {
+            if !explicit.value.0.is_empty() {
+                anchors.get(&explicit.value.0).copied()
+            } else {
+                default_anchor.and_then(|name| anchors.get(name).copied())
+            }
+        }
+
+        fn resolve_anchor_coord(
+            anchor_rect: crate::geom::PhysicalRect<Au>,
+            side: &GenericAnchorSide<style::values::computed::Percentage>,
+            is_vertical: bool,
+            is_end_side: bool,
+        ) -> Au {
+            let (start, len) = if is_vertical {
+                (anchor_rect.origin.y, anchor_rect.size.height)
+            } else {
+                (anchor_rect.origin.x, anchor_rect.size.width)
+            };
+            match side {
+                GenericAnchorSide::Percentage(pct) => start + len.scale_by(pct.0),
+                GenericAnchorSide::Keyword(kw) => match kw {
+                    AnchorSideKeyword::Top | AnchorSideKeyword::Left => start,
+                    AnchorSideKeyword::Bottom | AnchorSideKeyword::Right => start + len,
+                    AnchorSideKeyword::Start | AnchorSideKeyword::SelfStart => start,
+                    AnchorSideKeyword::End | AnchorSideKeyword::SelfEnd => start + len,
+                    AnchorSideKeyword::Center => start + len / 2,
+                    AnchorSideKeyword::Inside => {
+                        if is_end_side {
+                            start + len
+                        } else {
+                            start
+                        }
+                    },
+                    AnchorSideKeyword::Outside => {
+                        if is_end_side {
+                            start
+                        } else {
+                            start + len
+                        }
+                    },
+                },
+            }
+        }
+
+        fn resolve_fragments(
+            fragments: &[crate::fragment_tree::Fragment],
+            parent_origin: PhysVec,
+            anchors: &AnchorMap,
         ) {
+            for fragment in fragments {
+                match fragment {
+                    crate::fragment_tree::Fragment::LayoutRoot(root) => {
+                        let inner = root.inner();
+                        resolve_fragments(std::slice::from_ref(&inner), parent_origin, anchors);
+                    },
+                    crate::fragment_tree::Fragment::Box(b)
+                    | crate::fragment_tree::Fragment::Float(b) => {
+                        let style = b.style();
+                        let pos = style.get_position();
+                        let is_abs = style.get_box().position.is_absolutely_positioned();
+                        if is_abs {
+                            let default_anchor = match &pos.position_anchor.value {
+                                PositionAnchorKeyword::Ident(ident) => Some(&ident.0),
+                                _ => None,
+                            };
+
+                            let mut rect = b.content_rect();
+                            let border = b.border_rect();
+                            let pad_border_left = rect.origin.x - border.origin.x;
+                            let pad_border_top = rect.origin.y - border.origin.y;
+                            let pad_border_w = border.size.width - rect.size.width;
+                            let pad_border_h = border.size.height - rect.size.height;
+                            let mut changed = false;
+
+                            // 1. Resolve `anchor-size()` on width/height.
+                            if let GenericSize::AnchorSizeFunction(ref f) = pos.width {
+                                if let Some(ar) = lookup_anchor(&f.target_element, default_anchor, anchors) {
+                                    let val = match f.size {
+                                        AnchorSizeKeyword::Height | AnchorSizeKeyword::Block | AnchorSizeKeyword::SelfBlock => ar.size.height,
+                                        _ => ar.size.width,
+                                    };
+                                    rect.size.width = (val - pad_border_w).max(Au::zero());
+                                    changed = true;
+                                }
+                            }
+                            if let GenericSize::AnchorSizeFunction(ref f) = pos.height {
+                                if let Some(ar) = lookup_anchor(&f.target_element, default_anchor, anchors) {
+                                    let val = match f.size {
+                                        AnchorSizeKeyword::Width | AnchorSizeKeyword::Inline | AnchorSizeKeyword::SelfInline => ar.size.width,
+                                        _ => ar.size.height,
+                                    };
+                                    rect.size.height = (val - pad_border_h).max(Au::zero());
+                                    changed = true;
+                                }
+                            }
+
+                            let cur_border_w = rect.size.width + pad_border_w;
+                            let cur_border_h = rect.size.height + pad_border_h;
+
+                            // 2. Resolve `anchor()` on top / bottom / left / right.
+                            let top_anchor = match &pos.top {
+                                Inset::AnchorFunction(f) => lookup_anchor(&f.target_element, default_anchor, anchors)
+                                    .map(|ar| resolve_anchor_coord(ar, &f.side, true, false)),
+                                _ => None,
+                            };
+                            let bottom_anchor = match &pos.bottom {
+                                Inset::AnchorFunction(f) => lookup_anchor(&f.target_element, default_anchor, anchors)
+                                    .map(|ar| resolve_anchor_coord(ar, &f.side, true, true)),
+                                _ => None,
+                            };
+                            let left_anchor = match &pos.left {
+                                Inset::AnchorFunction(f) => lookup_anchor(&f.target_element, default_anchor, anchors)
+                                    .map(|ar| resolve_anchor_coord(ar, &f.side, false, false)),
+                                _ => None,
+                            };
+                            let right_anchor = match &pos.right {
+                                Inset::AnchorFunction(f) => lookup_anchor(&f.target_element, default_anchor, anchors)
+                                    .map(|ar| resolve_anchor_coord(ar, &f.side, false, true)),
+                                _ => None,
+                            };
+
+                            if let (Some(t), Some(bt)) = (top_anchor, bottom_anchor) {
+                                rect.origin.y = t - parent_origin.y + pad_border_top;
+                                rect.size.height = (bt - t - pad_border_h).max(Au::zero());
+                                changed = true;
+                            } else if let Some(t) = top_anchor {
+                                rect.origin.y = t - parent_origin.y + pad_border_top;
+                                changed = true;
+                            } else if let Some(bt) = bottom_anchor {
+                                rect.origin.y = bt - cur_border_h - parent_origin.y + pad_border_top;
+                                changed = true;
+                            }
+
+                            if let (Some(l), Some(r)) = (left_anchor, right_anchor) {
+                                rect.origin.x = l - parent_origin.x + pad_border_left;
+                                rect.size.width = (r - l - pad_border_w).max(Au::zero());
+                                changed = true;
+                            } else if let Some(l) = left_anchor {
+                                rect.origin.x = l - parent_origin.x + pad_border_left;
+                                changed = true;
+                            } else if let Some(r) = right_anchor {
+                                rect.origin.x = r - cur_border_w - parent_origin.x + pad_border_left;
+                                changed = true;
+                            }
+
+                            // 3. Resolve `position-area` when `default_anchor` is specified and no explicit `anchor()` inset overrode it.
+                            if !changed && !pos.position_area.is_none() {
+                                if let Some(ar) = default_anchor.and_then(|n| anchors.get(n).copied()) {
+                                    let (first, second) = (pos.position_area.first, pos.position_area.second);
+                                    for kw in [first, second] {
+                                        match kw {
+                                            PositionAreaKeyword::Top | PositionAreaKeyword::BlockStart => {
+                                                rect.origin.y = ar.origin.y - cur_border_h - parent_origin.y + pad_border_top;
+                                                changed = true;
+                                            },
+                                            PositionAreaKeyword::Bottom | PositionAreaKeyword::BlockEnd => {
+                                                rect.origin.y = ar.origin.y + ar.size.height - parent_origin.y + pad_border_top;
+                                                changed = true;
+                                            },
+                                            PositionAreaKeyword::Left | PositionAreaKeyword::InlineStart => {
+                                                rect.origin.x = ar.origin.x - cur_border_w - parent_origin.x + pad_border_left;
+                                                changed = true;
+                                            },
+                                            PositionAreaKeyword::Right | PositionAreaKeyword::InlineEnd => {
+                                                rect.origin.x = ar.origin.x + ar.size.width - parent_origin.x + pad_border_left;
+                                                changed = true;
+                                            },
+                                            PositionAreaKeyword::Center => {
+                                                rect.origin.x = ar.origin.x + (ar.size.width - cur_border_w) / 2 - parent_origin.x + pad_border_left;
+                                                changed = true;
+                                            },
+                                            _ => {},
+                                        }
+                                    }
+                                }
+                            }
+
+                            if changed {
+                                b.base.set_rect(rect);
+                            }
+                        }
+
+                        let child_origin = parent_origin + b.content_rect().origin.to_vector();
+                        resolve_fragments(&b.children, child_origin, anchors);
+                    },
+                    crate::fragment_tree::Fragment::Positioning(p) => {
+                        let child_origin = parent_origin + p.base.rect().origin.to_vector();
+                        resolve_fragments(&p.children, child_origin, anchors);
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        resolve_fragments(&fragment_tree.root_fragments, PhysVec::zero(), &anchors);
+    }
+
+    /// Walk the current `FragmentTree`, collect every CSS size query container's laid-out
+    /// content box size, store them on `document` (replacing the previous layout's set, so
+    /// removed containers are evicted), and return the containers whose size changed.
+    fn sync_query_container_sizes(
+        &self,
+        document: ServoDangerousStyleDocument<'_>,
+    ) -> rustc_hash::FxHashSet<usize> {
+        let fragment_tree = self.fragment_tree.borrow();
+        let Some(fragment_tree) = fragment_tree.as_ref() else {
+            return Default::default();
+        };
+
+        type SizeMap = rustc_hash::FxHashMap<usize, euclid::default::Size2D<Option<Au>>>;
+
+        fn visit_fragments(fragments: &[crate::fragment_tree::Fragment], sizes: &mut SizeMap) {
+            for fragment in fragments {
+                visit_fragment(fragment, sizes);
+            }
+        }
+
+        fn visit_fragment(fragment: &crate::fragment_tree::Fragment, sizes: &mut SizeMap) {
             match fragment {
                 crate::fragment_tree::Fragment::Box(box_frag) |
                 crate::fragment_tree::Fragment::Float(box_frag) => {
@@ -1654,27 +1909,28 @@ impl LayoutThread {
                                 } else {
                                     euclid::default::Size2D::new(None, None)
                                 };
-                                if script::layout_dom::set_query_container_size(tag.node.0, size) {
-                                    changed.insert(tag.node);
-                                }
+                                // Fragmented containers (e.g. split across lines/columns)
+                                // produce several fragments; keep the first one.
+                                sizes.entry(tag.node.0).or_insert(size);
                             }
                         }
                     }
-                    visit_fragments(&box_frag.children, changed);
+                    visit_fragments(&box_frag.children, sizes);
                 },
                 crate::fragment_tree::Fragment::Positioning(pos_frag) => {
-                    visit_fragments(&pos_frag.children, changed);
+                    visit_fragments(&pos_frag.children, sizes);
                 },
                 crate::fragment_tree::Fragment::LayoutRoot(root_frag) => {
                     let inner = root_frag.inner();
-                    visit_fragment(&inner, changed);
+                    visit_fragment(&inner, sizes);
                 },
                 _ => {},
             }
         }
 
-        visit_fragments(&fragment_tree.root_fragments, &mut changed);
-        changed
+        let mut sizes = SizeMap::default();
+        visit_fragments(&fragment_tree.root_fragments, &mut sizes);
+        document.replace_query_container_sizes(sizes)
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
@@ -2315,10 +2571,10 @@ impl ReflowPhases {
 /// `dirty_descendants` along the ancestor chain back to `root`.
 fn mark_changed_containers_for_restyle(
     element: ServoDangerousStyleElement<'_>,
-    changed: &rustc_hash::FxHashSet<style::dom::OpaqueNode>,
+    changed: &rustc_hash::FxHashSet<usize>,
 ) -> bool {
     let mut marked_any = false;
-    if changed.contains(&element.as_node().opaque()) {
+    if changed.contains(&element.as_node().opaque().0) {
         if let Some(mut data) = element.mutate_data() {
             data.hint.insert(RestyleHint::restyle_subtree());
         }
