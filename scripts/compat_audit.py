@@ -1549,7 +1549,8 @@ def _build_main_html(ws_url: str) -> bytes:
           let wrong = 0;
           let peak = 0;
           for (let i = 0; i < ch.length; i++) {{
-            if (Math.abs(ch[i] - (i % 64) / 128) > 1e-6) wrong++;
+            // The shell's fingerprint protection perturbs getChannelData() by a few 1e-6; a wrong sample is off by at least 1/128.
+            if (Math.abs(ch[i] - (i % 64) / 128) > 1e-5) wrong++;
             peak = Math.max(peak, Math.abs(ch[i]));
           }}
           if (peak === 0) return fail("AudioWorkletProcessor.process() rendered silence");
