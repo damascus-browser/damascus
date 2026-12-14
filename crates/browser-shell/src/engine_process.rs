@@ -644,7 +644,10 @@ impl EngineProcess {
         let muted = should_mute_audio(mute_audio);
         if muted {
             cmd.env("GST_AUDIO_SINK", "fakesink");
-            cmd.env("GST_PLUGIN_FEATURE_RANK", "osxaudiosink:NONE,fakesink:MAX");
+            cmd.env(
+                "GST_PLUGIN_FEATURE_RANK",
+                "osxaudiosink:NONE,openalsink:NONE,fakesink:MAX",
+            );
             cmd.env("RUST_BROWSER_MUTE_AUDIO", "1");
         }
 

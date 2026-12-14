@@ -2583,6 +2583,9 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
             for plugin in ["webrtc", "nice", "dtls", "sctp", "rtp", "rtpmanager"] {
                 let _ = gstreamer::Plugin::load_by_name(plugin);
             }
+            if config.mute_audio || env_mute_audio_enabled() {
+                demote_real_audio_sinks();
+            }
         }
     }
 
@@ -5070,6 +5073,83 @@ fn compat_firefox_user_agent() -> &'static str {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0"
     } else {
         "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0"
+    }
+}
+
+/// Makes muting hold for every audio output path, not only the platform default sink.
+///
+/// `autoaudiosink` picks the highest-ranked `Sink/Audio` element, so demoting only
+/// `osxaudiosink` (as `GST_PLUGIN_FEATURE_RANK=osxaudiosink:NONE` does) lets it fall through to
+/// another real device sink such as `openalsink`. When muted, every real audio sink is ranked
+/// `NONE`; `autoaudiosink` then finds no candidate and uses its built-in `fakesink` fallback.
+#[cfg(feature = "media-gstreamer")]
+fn demote_real_audio_sinks() {
+    use gstreamer::prelude::*;
+
+    let registry = gstreamer::Registry::get();
+    for feature in registry.features(gstreamer::ElementFactory::static_type()) {
+        let Ok(factory) = feature.downcast::<gstreamer::ElementFactory>() else {
+            continue;
+        };
+        let klass = factory.metadata("klass").unwrap_or_default();
+        let is_audio_sink = klass.contains("Sink") && klass.contains("Audio");
+        let name = factory.name();
+        if is_audio_sink && !matches!(name.as_str(), "autoaudiosink" | "fakeaudiosink") {
+            factory.set_rank(gstreamer::Rank::NONE);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "media-gstreamer"))]
+mod mute_audio_sink_tests {
+    use gstreamer::prelude::*;
+
+    /// With muting applied, no real `Sink/Audio` element may keep a rank that `autoaudiosink`
+    /// would select, and `autoaudiosink` itself must resolve to a fake sink. Nothing is played:
+    /// the element is only brought to `READY`, after every device sink has been demoted.
+    #[test]
+    fn muted_autoaudiosink_never_selects_a_device_sink() {
+        if gstreamer::init().is_err() {
+            return;
+        }
+        super::demote_real_audio_sinks();
+
+        let registry = gstreamer::Registry::get();
+        for feature in registry.features(gstreamer::ElementFactory::static_type()) {
+            let factory = feature
+                .downcast::<gstreamer::ElementFactory>()
+                .expect("element factory feature");
+            let klass = factory.metadata("klass").unwrap_or_default();
+            let name = factory.name();
+            if klass.contains("Sink")
+                && klass.contains("Audio")
+                && !matches!(name.as_str(), "autoaudiosink" | "fakeaudiosink")
+            {
+                assert_eq!(
+                    factory.rank(),
+                    gstreamer::Rank::NONE,
+                    "audio sink {name} must be demoted while muted"
+                );
+            }
+        }
+
+        let Ok(auto) = gstreamer::ElementFactory::make("autoaudiosink").build() else {
+            return;
+        };
+        auto.set_state(gstreamer::State::Ready)
+            .expect("autoaudiosink reaches READY");
+        let children: Vec<String> = auto
+            .downcast_ref::<gstreamer::Bin>()
+            .expect("autoaudiosink is a bin")
+            .children()
+            .iter()
+            .filter_map(|child| child.factory().map(|factory| factory.name().to_string()))
+            .collect();
+        let _ = auto.set_state(gstreamer::State::Null);
+        assert!(
+            !children.is_empty() && children.iter().all(|name| name.starts_with("fake")),
+            "muted autoaudiosink must resolve to a fake sink, got {children:?}"
+        );
     }
 }
 
