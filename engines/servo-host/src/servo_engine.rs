@@ -2582,10 +2582,12 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     stylo_static_prefs::set_pref!("layout.css.scroll-behavior.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.anchor-positioning.enabled", true);
-    // Keep scroll-driven animations and view transitions disabled by default until
-    // layout/WebRender genuinely drive scroll timelines and visual transition snapshots
-    // (Fable P1-11 / P1-13).
-    stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", false);
+    // Scroll-driven animations: scroll and view progress timelines are sampled from the real
+    // scroll offsets once per rendering update and drive computed animated styles (Pass 8C-2B).
+    stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", true);
+    preferences.dom_scroll_driven_animations_enabled = true;
+    // Keep view transitions disabled by default until layout/WebRender genuinely drive visual
+    // transition snapshots (Fable P1-13).
     stylo_static_prefs::set_pref!("layout.css.view-transitions.enabled", false);
 
     // Pre-initialize GStreamer's plugin registry and preload WebRTC/ICE plugins on the main

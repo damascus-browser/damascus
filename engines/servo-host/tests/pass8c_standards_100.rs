@@ -27,8 +27,8 @@ fn pass8c_incomplete_apis_honestly_gated_off_by_default() {
     );
     assert_eq!(res["hasNavigation"], false, "Navigation API must be gated off: {res}");
     assert_eq!(res["hasStartViewTransition"], false, "View Transitions must be gated off: {res}");
-    assert_eq!(res["supportsScrollTimeline"], false, "scroll() timeline must be gated off: {res}");
-    assert_eq!(res["supportsViewTimeline"], false, "view() timeline must be gated off: {res}");
+    assert_eq!(res["supportsScrollTimeline"], true, "scroll() timeline is implemented: {res}");
+    assert_eq!(res["supportsViewTimeline"], true, "view() timeline is implemented: {res}");
 }
 
 #[test]

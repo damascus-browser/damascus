@@ -222,6 +222,17 @@ impl LiveServoHarness {
         }
         panic!("EvalJs request {request_id} timed out");
     }
+
+    /// Deliver an input event to the page, as the shell does for real user input.
+    pub fn send_input(&self, event: browser_core::InputEvent) {
+        self.shell
+            .tx
+            .send(ShellToEngine::Input {
+                tab_id: self.tab_id,
+                event,
+            })
+            .expect("send Input");
+    }
 }
 
 impl Drop for LiveServoHarness {

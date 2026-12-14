@@ -12,6 +12,8 @@ mod common;
 mod audioworklet;
 #[path = "pass8c2_standards/mediarecorder.rs"]
 mod mediarecorder;
+#[path = "pass8c2_standards/scrolltimeline.rs"]
+mod scrolltimeline;
 #[path = "pass8c2_standards/webcodecs.rs"]
 mod webcodecs;
 #[path = "pass8c2_standards/webtransport.rs"]
