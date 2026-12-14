@@ -13,6 +13,7 @@ use browser_ipc::net_ipc::{
     NetFetchRequest, NetFetchResult, NetHttpVersion, NetIpcConnection, NetIpcMessage,
     WebTransportOpenRequest as NetWtOpenRequest,
 };
+#[cfg(target_os = "macos")]
 use browser_ipc::sandbox::{SandboxConfig, SandboxOptions};
 use bytes::{Buf, Bytes};
 use hyper::Response;
