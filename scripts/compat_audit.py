@@ -24,6 +24,7 @@ import hashlib
 import http.server
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -243,10 +244,105 @@ class WsEchoServer:
 
 
 # ---------------------------------------------------------------------------
+# Companion WebTransport Echo Server (for the live behavioral WebTransport probe)
+# ---------------------------------------------------------------------------
+
+WT_ECHO_SERVER_EXAMPLE = "wt_echo_server"
+DEFAULT_WT_ECHO_SERVER = REPO_ROOT / "target" / "release" / "examples" / WT_ECHO_SERVER_EXAMPLE
+# Longest the audit waits for the fixture to be built when it is missing.
+WT_ECHO_SERVER_BUILD_TIMEOUT_S = 300
+
+
+class WtEchoServer:
+    """The `wt_echo_server` example of `privacy-broker`, run as a child process.
+
+    It is a test fixture: a Cargo example, built on request and never bundled with the app.
+    `fixture` is what the page gets: `{"url", "hash"}` when the server runs, `{"error"}` when
+    it does not. The probe FAILs on an error; it never passes without a live session.
+    """
+
+    def __init__(self, build_if_missing: bool = True) -> None:
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self.fixture: Dict[str, Any] = {"url": "", "hash": [], "error": "not started"}
+        try:
+            binary = self._locate(build_if_missing)
+            self._proc = subprocess.Popen(
+                [str(binary)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert self._proc.stdout is not None
+            ready, _, _ = select.select([self._proc.stdout], [], [], 10.0)
+            if not ready:
+                raise RuntimeError("the server did not report its port within 10 s")
+            info = json.loads(self._proc.stdout.readline())
+            self.fixture = {
+                # The server listens on IPv4 loopback only; `localhost` may resolve to `::1` first.
+                "url": f"https://127.0.0.1:{int(info['port'])}/echo",
+                "hash": list(bytes.fromhex(info["cert_sha256"])),
+                "error": "",
+            }
+        except Exception as exc:  # The probe reports this text and fails.
+            self.close()
+            self.fixture = {"url": "", "hash": [], "error": f"{type(exc).__name__}: {exc}"}
+
+    @staticmethod
+    def _locate(build_if_missing: bool) -> Path:
+        override = os.environ.get("DAMASCUS_WT_ECHO_SERVER")
+        if override:
+            if not Path(override).is_file():
+                raise FileNotFoundError(f"DAMASCUS_WT_ECHO_SERVER={override} is not a file")
+            return Path(override)
+        if DEFAULT_WT_ECHO_SERVER.is_file():
+            return DEFAULT_WT_ECHO_SERVER
+        if not build_if_missing:
+            raise FileNotFoundError(f"{DEFAULT_WT_ECHO_SERVER} is not built")
+        command = ["cargo", "build", "--release", "-p", "privacy-broker", "--example", WT_ECHO_SERVER_EXAMPLE]
+        print(f"[fixture] building the WebTransport echo server: {' '.join(command)}", file=sys.stderr)
+        try:
+            built = subprocess.run(
+                command,
+                cwd=REPO_ROOT,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=WT_ECHO_SERVER_BUILD_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(
+                f"building the fixture took longer than {WT_ECHO_SERVER_BUILD_TIMEOUT_S} s; "
+                f"build it first with: {' '.join(command)}"
+            ) from None
+        if built.returncode != 0:
+            tail = "\n".join(built.stderr.strip().splitlines()[-15:])
+            print(f"[fixture] the build failed:\n{tail}", file=sys.stderr)
+            last = tail.splitlines()[-1] if tail else "no output"
+            raise RuntimeError(f"building the fixture failed (exit {built.returncode}): {last}")
+        if not DEFAULT_WT_ECHO_SERVER.is_file():
+            raise FileNotFoundError(f"{DEFAULT_WT_ECHO_SERVER} was not produced by the build")
+        return DEFAULT_WT_ECHO_SERVER
+
+    def close(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            # The server exits when its stdin closes.
+            if proc.stdin is not None:
+                proc.stdin.close()
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+# ---------------------------------------------------------------------------
 # In-Page Conformance Probe Suites (`/compat_main.html` + `/compat_isolated.html`)
 # ---------------------------------------------------------------------------
 
-def _build_main_html(ws_url: str) -> bytes:
+def _build_main_html(ws_url: str, wt_fixture: Optional[Dict[str, Any]] = None) -> bytes:
     """Builds the main Secure-Context conformance page (152 probes across 14 categories).
 
     Five additional cross-origin-isolated probes run on `/compat_isolated.html`
@@ -333,6 +429,8 @@ def _build_main_html(ws_url: str) -> bytes:
   <script>
   (async function () {{
     const WS_URL = {json.dumps(ws_url)};
+    // The WebTransport echo fixture: its URL and certificate digest, or why it is not running.
+    const WT_FIXTURE = {json.dumps(wt_fixture or {"url": "", "hash": [], "error": "no fixture configured"})};
     const PROBE_TIMEOUT_MS = 2500;
     const results = [];
 
@@ -2062,9 +2160,56 @@ def _build_main_html(ws_url: str) -> bytes:
         }}
         const afterClose = await wt.createBidirectionalStream().then(() => "resolved", (e) => e.name);
         if (afterClose !== "InvalidStateError") return fail("createBidirectionalStream after close: " + afterClose);
-        return maxAge === 250
-          ? pass("URL validation + WebTransportError + datagram/stream surface + close() semantics")
-          : partial("incomingMaxAge=" + maxAge);
+        if (maxAge !== 250) return partial("incomingMaxAge=" + maxAge);
+
+        // A real session with the echo fixture: without it there is nothing to pass.
+        if (!WT_FIXTURE.url) return fail("WebTransport echo fixture is not running: " + WT_FIXTURE.error);
+        // The whole exchange gets less time than a probe has, so that a session that hangs
+        // is reported here, with the step it hung at, and not as a bare probe timeout.
+        const liveDeadline = performance.now() + Math.max(500, PROBE_TIMEOUT_MS - 700);
+        const within = (promise, what) => Promise.race([promise, new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("timed out waiting for " + what)),
+            Math.max(0, liveDeadline - performance.now())))]);
+        const enc = new TextEncoder(), dec = new TextDecoder();
+        const live = new WebTransport(WT_FIXTURE.url, {{
+          serverCertificateHashes: [{{ algorithm: "sha-256", value: new Uint8Array(WT_FIXTURE.hash) }}]
+        }});
+        try {{
+          await within(live.ready, "ready");
+          // A bidirectional stream: write, finish, and read the echo to its end.
+          const bidi = await within(live.createBidirectionalStream(), "createBidirectionalStream");
+          const streamWriter = bidi.writable.getWriter();
+          await within(streamWriter.write(enc.encode("audit-stream")), "stream write");
+          await within(streamWriter.close(), "stream close");
+          const streamReader = bidi.readable.getReader();
+          let echoed = "";
+          for (;;) {{
+            const {{ value, done }} = await within(streamReader.read(), "stream read");
+            if (done) break;
+            echoed += dec.decode(value, {{ stream: true }});
+          }}
+          if (echoed !== "bi-echo:audit-stream") return fail("stream echo: " + JSON.stringify(echoed));
+          // A datagram: unreliable, so it is sent again until its echo arrives.
+          const liveDg = live.datagrams;
+          const dgWriter = (typeof liveDg.createWritable === "function" ? liveDg.createWritable() : liveDg.writable).getWriter();
+          const dgReader = liveDg.readable.getReader();
+          let dgEcho = null;
+          const dgRead = dgReader.read().then((r) => {{ dgEcho = r.value ? dec.decode(r.value) : ""; }});
+          for (let i = 0; i < 40 && dgEcho === null; i++) {{
+            await within(dgWriter.write(enc.encode("audit-datagram")), "datagram write");
+            await Promise.race([dgRead, new Promise((resolve) => setTimeout(resolve, 100))]);
+          }}
+          if (dgEcho !== "echo:audit-datagram") return fail("datagram echo: " + JSON.stringify(dgEcho));
+          live.close({{ closeCode: 7, reason: "audit done" }});
+          const info = await within(live.closed, "closed");
+          if (info.closeCode !== 7 || info.reason !== "audit done") {{
+            return fail("closed: code=" + info.closeCode + " reason=" + info.reason);
+          }}
+        }} catch (e) {{
+          try {{ live.close(); }} catch (_) {{}}
+          return fail("live session: " + e);
+        }}
+        return pass("URL validation + WebTransportError + surface + close() semantics + live session: stream echo, datagram echo, close code");
       }});
 
     await runProbe("net.send_beacon", "realtime_networking", "P1", "behavioral",
@@ -2440,9 +2585,16 @@ def _build_isolated_html() -> bytes:
 class CompatAuditServer:
     """Deterministic offline HTTP/1.1 + WebSocket fixture server on localhost:0."""
 
-    def __init__(self) -> None:
+    def __init__(self, build_wt_fixture: bool = True) -> None:
         self.ws_server = WsEchoServer()
-        main_html = _build_main_html(self.ws_server.url)
+        self.wt_server = WtEchoServer(build_if_missing=build_wt_fixture)
+        if self.wt_server.fixture["error"]:
+            print(
+                f"[fixture] WebTransport echo server is not running ({self.wt_server.fixture['error']}); "
+                "the net.webtransport probe will FAIL",
+                file=sys.stderr,
+            )
+        main_html = _build_main_html(self.ws_server.url, self.wt_server.fixture)
         isolated_html = _build_isolated_html()
         warmup_html = b"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Audit Warmup</title></head><body>ok</body></html>"
         worker_js = b"self.onmessage = (e) => self.postMessage('worker:' + e.data);\n"
@@ -2566,6 +2718,7 @@ window.addEventListener("load", () => {
         self._server.shutdown()
         self._server.server_close()
         self.ws_server.close()
+        self.wt_server.close()
 
 
 # ---------------------------------------------------------------------------
@@ -3606,6 +3759,9 @@ def render_markdown_report(analysis: Dict[str, Any], raw_by_browser: Dict[str, D
     lines.append("# Validate fixture server, WebSocket echo, COOP/COEP headers, and scoring logic (<1s, no browsers launched)")
     lines.append("python3 scripts/compat_audit.py --self-test")
     lines.append("")
+    lines.append("# The net.webtransport probe needs the echo fixture; the audit builds it when it is missing")
+    lines.append("cargo build --release -p privacy-broker --example wt_echo_server")
+    lines.append("")
     lines.append("# Run full 4-browser muted conformance audit and regenerate this report")
     lines.append("python3 scripts/compat_audit.py --md-out docs/COMPATIBILITY_GAP.md --json-out docs/compat_audit.json")
     lines.append("```")
@@ -3618,7 +3774,7 @@ def render_markdown_report(analysis: Dict[str, Any], raw_by_browser: Dict[str, D
 # ---------------------------------------------------------------------------
 
 def run_self_test() -> int:
-    srv = CompatAuditServer()
+    srv = CompatAuditServer(build_wt_fixture=False)
     try:
         for path in (
             "/warmup.html",
