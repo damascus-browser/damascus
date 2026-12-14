@@ -42,7 +42,17 @@ use anyhow::{Context, Result, anyhow, bail};
 use browser_core::{ContainerId, ResourceKind, TabId};
 
 /// Protocol version negotiated in the [`NetIpcMessage::Hello`] / [`NetIpcMessage::HelloAck`] handshake.
-pub const NET_IPC_PROTOCOL_VERSION: u8 = 1;
+pub const NET_IPC_PROTOCOL_VERSION: u8 = 2;
+
+/// Bytes of one WebTransport stream the broker may send the client ahead of
+/// [`NetIpcMessage::WtStreamCredit`]. Every receiving stream starts with this much credit, and
+/// the broker never holds more than this for a stream.
+pub const WT_STREAM_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
+
+/// Peer-initiated WebTransport streams of one kind (bidirectional or unidirectional) the broker
+/// may announce to the client ahead of [`NetIpcMessage::WtIncomingStreamCredit`]. Every session
+/// starts with this much credit per kind, and the broker never holds more than this.
+pub const WT_INCOMING_STREAM_WINDOW: u32 = 16;
 /// Maximum size of a single inline frame body (larger payloads must use SHM handoff).
 pub const MAX_NET_IPC_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum size of a single shared-memory payload handed off via `SCM_RIGHTS`.
@@ -248,6 +258,23 @@ pub enum NetIpcMessage {
         stream_id: u64,
         code: u32,
     },
+    /// Client → broker: the client consumed `bytes` bytes of the half of a stream it reads from,
+    /// and the broker may send that many more.
+    ///
+    /// The broker stops reading a stream from the network while the stream has no credit, so
+    /// QUIC flow control pushes back on the peer instead of data piling up in the client.
+    WtStreamCredit {
+        session_id: u64,
+        stream_id: u64,
+        bytes: u32,
+    },
+    /// Client → broker: the client consumed `count` `WtIncomingStream` announcements of one
+    /// kind, and the broker may accept and announce that many more peer-initiated streams.
+    WtIncomingStreamCredit {
+        session_id: u64,
+        bidirectional: bool,
+        count: u32,
+    },
 }
 
 mod kind {
@@ -270,6 +297,8 @@ mod kind {
     pub const WT_ERROR: u8 = 0x37;
     pub const WT_STREAM_RESET: u8 = 0x38;
     pub const WT_STREAM_STOP: u8 = 0x39;
+    pub const WT_STREAM_CREDIT: u8 = 0x3a;
+    pub const WT_INCOMING_STREAM_CREDIT: u8 = 0x3b;
 }
 
 /// Message fields encoded ahead of an optional trailing bulk payload.
@@ -582,6 +611,26 @@ fn encode_message(msg: &NetIpcMessage) -> Result<EncodedFrame<'_>> {
             e.u32(*code);
             (kind::WT_STREAM_STOP, None)
         }
+        NetIpcMessage::WtStreamCredit {
+            session_id,
+            stream_id,
+            bytes,
+        } => {
+            e.u64(*session_id);
+            e.u64(*stream_id);
+            e.u32(*bytes);
+            (kind::WT_STREAM_CREDIT, None)
+        }
+        NetIpcMessage::WtIncomingStreamCredit {
+            session_id,
+            bidirectional,
+            count,
+        } => {
+            e.u64(*session_id);
+            e.bool(*bidirectional);
+            e.u32(*count);
+            (kind::WT_INCOMING_STREAM_CREDIT, None)
+        }
     };
     Ok(EncodedFrame {
         kind,
@@ -743,6 +792,16 @@ fn decode_message(kind: u8, body: &[u8], shm_payload: Option<Vec<u8>>) -> Result
             session_id: d.u64()?,
             stream_id: d.u64()?,
             code: d.u32()?,
+        },
+        kind::WT_STREAM_CREDIT => NetIpcMessage::WtStreamCredit {
+            session_id: d.u64()?,
+            stream_id: d.u64()?,
+            bytes: d.u32()?,
+        },
+        kind::WT_INCOMING_STREAM_CREDIT => NetIpcMessage::WtIncomingStreamCredit {
+            session_id: d.u64()?,
+            bidirectional: d.bool()?,
+            count: d.u32()?,
         },
         other => bail!("unknown net-ipc frame kind 0x{other:02x}"),
     };
@@ -1458,6 +1517,16 @@ mod tests {
                 session_id: 3,
                 stream_id: 1 << 63,
                 code: u32::MAX,
+            },
+            NetIpcMessage::WtStreamCredit {
+                session_id: 3,
+                stream_id: 1 << 63,
+                bytes: 16 * 1024,
+            },
+            NetIpcMessage::WtIncomingStreamCredit {
+                session_id: 3,
+                bidirectional: true,
+                count: 2,
             },
         ]
     }

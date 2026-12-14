@@ -10,6 +10,9 @@
 //!   `WtClose` -> [`WebTransportBroker`] (QUIC + HTTP/3 WebTransport bidi/uni streams, incoming
 //!   peer streams via `WtIncomingStream`, unreliable datagrams, per-stream `RESET_STREAM` /
 //!   `STOP_SENDING` in both directions, and peer-initiated session close reported as `WtClose`).
+//! - `WtStreamCredit` / `WtIncomingStreamCredit` -> receive flow control: the broker reads a
+//!   stream from the network, and accepts peer-initiated streams, only within the credit the
+//!   renderer granted, so an idle page makes QUIC flow control push back on the peer.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,10 +24,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use browser_core::ContainerId;
 use browser_ipc::net_ipc::{
-    NetIpcConnection, NetIpcMessage, NetResponseHead, accept_handshake, bind_net_ipc_listener,
+    NetIpcConnection, NetIpcMessage, NetResponseHead, WT_INCOMING_STREAM_WINDOW,
+    WT_STREAM_RECEIVE_WINDOW_BYTES, accept_handshake, bind_net_ipc_listener,
     verify_peer_is_same_user,
 };
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::AbortHandle;
 
 use crate::PrivacyBroker;
@@ -200,13 +204,90 @@ enum WtSendCmd {
 }
 
 type WtSendStreamMap = Arc<Mutex<HashMap<u64, mpsc::Sender<WtSendCmd>>>>;
-/// Per-stream one-shot channels that make the receive pump send `STOP_SENDING(code)`.
-type WtRecvStopMap = Arc<Mutex<HashMap<u64, oneshot::Sender<u32>>>>;
+/// What the renderer allows a pump to take from the network: a credit counter that the pump
+/// spends and the renderer refills, never above `window`.
+///
+/// The state is a counter, not a queue, so a renderer cannot grow broker memory by sending
+/// credit frames faster than the pump runs.
+struct WtCredit {
+    state: Mutex<WtCreditState>,
+    changed: Notify,
+    window: u32,
+}
+
+struct WtCreditState {
+    credit: u32,
+    /// Set by `WtStreamStop`: the pump sends `STOP_SENDING` with this code and ends.
+    stop: Option<u32>,
+}
+
+impl WtCredit {
+    fn new(window: u32) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WtCreditState {
+                credit: window,
+                stop: None,
+            }),
+            changed: Notify::new(),
+            window,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WtCreditState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The renderer returned credit. Credit beyond the window is ignored.
+    fn grant(&self, amount: u32) {
+        {
+            let mut state = self.lock();
+            state.credit = state.credit.saturating_add(amount).min(self.window);
+        }
+        self.changed.notify_one();
+    }
+
+    /// The renderer refuses the rest of the stream.
+    fn stop(&self, code: u32) {
+        self.lock().stop = Some(code);
+        self.changed.notify_one();
+    }
+
+    fn spend(&self, amount: u32) {
+        let mut state = self.lock();
+        state.credit = state.credit.saturating_sub(amount);
+    }
+
+    /// Waits until there is credit and returns it, or returns `Err(code)` once stopped.
+    async fn available(&self) -> Result<u32, u32> {
+        loop {
+            let changed = self.changed.notified();
+            {
+                let state = self.lock();
+                if let Some(code) = state.stop {
+                    return Err(code);
+                }
+                if state.credit > 0 {
+                    return Ok(state.credit);
+                }
+            }
+            changed.await;
+        }
+    }
+}
+
+/// Receive flow control of every stream of a session the renderer reads from, by stream id.
+type WtRecvCreditMap = Arc<Mutex<HashMap<u64, Arc<WtCredit>>>>;
 
 struct ActiveWtSession {
     session: Arc<WebTransportSession>,
     send_streams: WtSendStreamMap,
-    recv_stops: WtRecvStopMap,
+    recv_credits: WtRecvCreditMap,
+    /// Credit for accepting peer-initiated bidirectional streams.
+    accept_bi_credit: Arc<WtCredit>,
+    /// Credit for accepting peer-initiated unidirectional streams.
+    accept_uni_credit: Arc<WtCredit>,
     pump_handles: Arc<Mutex<Vec<AbortHandle>>>,
 }
 
@@ -228,21 +309,35 @@ impl ActiveWtSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         streams.clear();
-        self.recv_stops
+        self.recv_credits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
 }
 
-/// Registers the `STOP_SENDING` trigger for the receiving half of `stream_id`.
-fn register_recv_stop(recv_stops: &WtRecvStopMap, stream_id: u64) -> oneshot::Receiver<u32> {
-    let (tx, rx) = oneshot::channel();
-    recv_stops
+/// Registers the receive flow control of the receiving half of `stream_id`, with a full window.
+fn register_recv_credit(recv_credits: &WtRecvCreditMap, stream_id: u64) -> Arc<WtCredit> {
+    let credit = WtCredit::new(WT_STREAM_RECEIVE_WINDOW_BYTES);
+    recv_credits
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(stream_id, tx);
-    rx
+        .insert(stream_id, Arc::clone(&credit));
+    credit
+}
+
+/// Forgets the receive flow control of a stream whose receive pump ended.
+fn forget_recv_credit(recv_credits: &WtRecvCreditMap, stream_id: u64, credit: &Arc<WtCredit>) {
+    let mut guard = recv_credits
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A renderer may reuse a stream id: only remove the entry this pump registered.
+    if guard
+        .get(&stream_id)
+        .is_some_and(|current| Arc::ptr_eq(current, credit))
+    {
+        guard.remove(&stream_id);
+    }
 }
 
 struct ConnectionCleanupGuard {
@@ -535,7 +630,10 @@ fn handle_connection(
                             let session = Arc::new(session);
                             let send_streams: WtSendStreamMap =
                                 Arc::new(Mutex::new(HashMap::new()));
-                            let recv_stops: WtRecvStopMap = Arc::new(Mutex::new(HashMap::new()));
+                            let recv_credits: WtRecvCreditMap =
+                                Arc::new(Mutex::new(HashMap::new()));
+                            let accept_bi_credit = WtCredit::new(WT_INCOMING_STREAM_WINDOW);
+                            let accept_uni_credit = WtCredit::new(WT_INCOMING_STREAM_WINDOW);
                             let pump_handles = Arc::new(Mutex::new(Vec::new()));
 
                             // The pumps below wait behind this gate until `WtOpened` is queued,
@@ -570,7 +668,8 @@ fn handle_connection(
                             let bi_session = Arc::clone(&session);
                             let bi_tx = out_tx.clone();
                             let bi_send_map = Arc::clone(&send_streams);
-                            let bi_stop_map = Arc::clone(&recv_stops);
+                            let bi_credit_map = Arc::clone(&recv_credits);
+                            let bi_accept = Arc::clone(&accept_bi_credit);
                             let bi_seq = Arc::clone(&incoming_seq);
                             let bi_rt = rt.clone();
                             let mut bi_gate = opened_rx.clone();
@@ -578,7 +677,13 @@ fn handle_connection(
                                 if bi_gate.wait_for(|opened| *opened).await.is_err() {
                                     return;
                                 }
-                                while let Ok((send, recv)) = bi_session.accept_bi().await {
+                                // A stream is only accepted while the renderer has room for
+                                // its announcement; the rest stay with QUIC, whose stream
+                                // limit then pushes back on the peer.
+                                while bi_accept.available().await.is_ok()
+                                    && let Ok((send, recv)) = bi_session.accept_bi().await
+                                {
+                                    bi_accept.spend(1);
                                     let stream_id = INCOMING_WT_STREAM_ID_FLAG
                                         | bi_seq.fetch_add(1, Ordering::Relaxed);
                                     let (stx, srx) =
@@ -587,7 +692,7 @@ fn handle_connection(
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .insert(stream_id, stx);
-                                    let stop_rx = register_recv_stop(&bi_stop_map, stream_id);
+                                    let credit = register_recv_credit(&bi_credit_map, stream_id);
 
                                     if !enqueue_outbound(
                                         &bi_tx,
@@ -609,9 +714,11 @@ fn handle_connection(
                                     });
 
                                     let read_tx = bi_tx.clone();
+                                    let credit_map = Arc::clone(&bi_credit_map);
                                     bi_rt.spawn(async move {
-                                        pump_wt_recv(recv, stop_rx, session_id, stream_id, read_tx)
+                                        pump_wt_recv(recv, &credit, session_id, stream_id, read_tx)
                                             .await;
+                                        forget_recv_credit(&credit_map, stream_id, &credit);
                                     });
                                 }
                             });
@@ -620,17 +727,21 @@ fn handle_connection(
                             let uni_session = Arc::clone(&session);
                             let uni_tx = out_tx.clone();
                             let uni_seq = Arc::clone(&incoming_seq);
-                            let uni_stop_map = Arc::clone(&recv_stops);
+                            let uni_credit_map = Arc::clone(&recv_credits);
+                            let uni_accept = Arc::clone(&accept_uni_credit);
                             let uni_rt = rt.clone();
                             let mut uni_gate = opened_rx.clone();
                             let uni_handle = rt.spawn(async move {
                                 if uni_gate.wait_for(|opened| *opened).await.is_err() {
                                     return;
                                 }
-                                while let Ok(recv) = uni_session.accept_uni().await {
+                                while uni_accept.available().await.is_ok()
+                                    && let Ok(recv) = uni_session.accept_uni().await
+                                {
+                                    uni_accept.spend(1);
                                     let stream_id = INCOMING_WT_STREAM_ID_FLAG
                                         | uni_seq.fetch_add(1, Ordering::Relaxed);
-                                    let stop_rx = register_recv_stop(&uni_stop_map, stream_id);
+                                    let credit = register_recv_credit(&uni_credit_map, stream_id);
                                     if !enqueue_outbound(
                                         &uni_tx,
                                         NetIpcMessage::WtIncomingStream {
@@ -644,9 +755,11 @@ fn handle_connection(
                                         break;
                                     }
                                     let read_tx = uni_tx.clone();
+                                    let credit_map = Arc::clone(&uni_credit_map);
                                     uni_rt.spawn(async move {
-                                        pump_wt_recv(recv, stop_rx, session_id, stream_id, read_tx)
+                                        pump_wt_recv(recv, &credit, session_id, stream_id, read_tx)
                                             .await;
+                                        forget_recv_credit(&credit_map, stream_id, &credit);
                                     });
                                 }
                             });
@@ -702,7 +815,9 @@ fn handle_connection(
                             let active = ActiveWtSession {
                                 session,
                                 send_streams,
-                                recv_stops,
+                                recv_credits,
+                                accept_bi_credit,
+                                accept_uni_credit,
                                 pump_handles,
                             };
 
@@ -772,12 +887,12 @@ fn handle_connection(
                         (
                             Arc::clone(&s.session),
                             Arc::clone(&s.send_streams),
-                            Arc::clone(&s.recv_stops),
+                            Arc::clone(&s.recv_credits),
                             Arc::clone(&s.pump_handles),
                         )
                     })
                 };
-                if let Some((session, send_streams, recv_stops, pump_handles)) = entry {
+                if let Some((session, send_streams, recv_credits, pump_handles)) = entry {
                     // Register bounded outbound channel SYNCHRONOUSLY before spawning so immediate
                     // `WtStreamData` frames sent right after `WtStreamOpen` are never dropped!
                     let (stx, srx) = mpsc::channel::<WtSendCmd>(WT_STREAM_QUEUE_CAPACITY);
@@ -787,7 +902,8 @@ fn handle_connection(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         guard.insert(stream_id, stx);
                     }
-                    let stop_rx = bidirectional.then(|| register_recv_stop(&recv_stops, stream_id));
+                    let credit =
+                        bidirectional.then(|| register_recv_credit(&recv_credits, stream_id));
 
                     let out_tx = out_tx.clone();
                     let rt = runtime.clone();
@@ -800,10 +916,11 @@ fn handle_connection(
                                         pump_wt_send(send, srx, session_id, stream_id, write_tx)
                                             .await;
                                     });
-                                    let (_keep, never) = oneshot::channel();
-                                    let stop_rx = stop_rx.unwrap_or(never);
-                                    pump_wt_recv(recv, stop_rx, session_id, stream_id, out_tx)
-                                        .await;
+                                    if let Some(credit) = &credit {
+                                        pump_wt_recv(recv, credit, session_id, stream_id, out_tx)
+                                            .await;
+                                        forget_recv_credit(&recv_credits, stream_id, credit);
+                                    }
                                 }
                                 Err(err) => {
                                     let _ = enqueue_outbound(
@@ -838,6 +955,48 @@ fn handle_connection(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(handle.abort_handle());
+                }
+            }
+            NetIpcMessage::WtStreamCredit {
+                session_id,
+                stream_id,
+                bytes,
+            } => {
+                let credit = {
+                    let guard = wt_sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.get(&session_id).and_then(|s| {
+                        s.recv_credits
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&stream_id)
+                            .cloned()
+                    })
+                };
+                if let Some(credit) = credit {
+                    credit.grant(bytes);
+                }
+            }
+            NetIpcMessage::WtIncomingStreamCredit {
+                session_id,
+                bidirectional,
+                count,
+            } => {
+                let credit = {
+                    let guard = wt_sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.get(&session_id).map(|s| {
+                        Arc::clone(if bidirectional {
+                            &s.accept_bi_credit
+                        } else {
+                            &s.accept_uni_credit
+                        })
+                    })
+                };
+                if let Some(credit) = credit {
+                    credit.grant(count);
                 }
             }
             NetIpcMessage::WtStreamData {
@@ -893,14 +1052,14 @@ fn handle_connection(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.get(&session_id).and_then(|s| {
-                        s.recv_stops
+                        s.recv_credits
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remove(&stream_id)
                     })
                 };
                 if let Some(stop) = stop {
-                    let _ = stop.send(code);
+                    stop.stop(code);
                 }
             }
             NetIpcMessage::WtClose {
@@ -985,14 +1144,19 @@ async fn pump_wt_send(
     }
 }
 
-/// Owns the receiving half of a stream: forwards its bytes and FIN, reports a peer
-/// `RESET_STREAM` as `WtStreamReset`, and sends `STOP_SENDING` when `stop_rx` fires.
+/// Owns the receiving half of a stream: forwards its bytes and FIN within the credit the
+/// renderer granted, reports a peer `RESET_STREAM` as `WtStreamReset`, and sends `STOP_SENDING`
+/// when the renderer stops the stream.
+///
+/// While the stream has no credit it is not read at all, so its QUIC receive window fills and
+/// the peer is blocked by flow control. At most [`WT_STREAM_RECEIVE_WINDOW_BYTES`] of a stream
+/// are ever on their way to, or waiting in, the renderer.
 ///
 /// A read that fails because the whole session went away is not reported here: the session end
 /// watcher reports that once, with the close code and reason when there is one.
 async fn pump_wt_recv(
     mut recv: wtransport::RecvStream,
-    mut stop_rx: oneshot::Receiver<u32>,
+    credit: &WtCredit,
     session_id: u64,
     stream_id: u64,
     out_tx: mpsc::Sender<NetIpcMessage>,
@@ -1000,26 +1164,23 @@ async fn pump_wt_recv(
     use wtransport::error::StreamReadError;
 
     let mut buf = vec![0u8; 16 * 1024];
-    let mut stop_armed = true;
     loop {
-        let read = tokio::select! {
-            code = &mut stop_rx, if stop_armed => {
-                match code {
-                    Ok(code) => {
-                        recv.stop(crate::webtransport::webtransport_code_to_http3(code));
-                        return;
-                    }
-                    // The trigger was dropped without firing; keep reading.
-                    Err(_) => {
-                        stop_armed = false;
-                        continue;
-                    }
-                }
+        let allowed = match credit.available().await {
+            Ok(allowed) => (allowed as usize).min(buf.len()),
+            Err(code) => {
+                recv.stop(crate::webtransport::webtransport_code_to_http3(code));
+                return;
             }
-            read = recv.read(&mut buf) => read,
+        };
+        let read = tokio::select! {
+            // Credit or a stop arrived: look at the state again. Dropping the read is safe,
+            // it takes nothing from the stream until it completes.
+            () = credit.changed.notified() => continue,
+            read = recv.read(&mut buf[..allowed]) => read,
         };
         match read {
             Ok(Some(n)) if n > 0 => {
+                credit.spend(u32::try_from(n).unwrap_or(u32::MAX));
                 if !enqueue_outbound(
                     &out_tx,
                     NetIpcMessage::WtStreamData {
