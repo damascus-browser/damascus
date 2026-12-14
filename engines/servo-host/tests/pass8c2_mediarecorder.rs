@@ -2506,8 +2506,9 @@ fn pass8c2_mediarecorder_ending_tracks_in_quick_succession_always_stops() {
             r##"
             const context = new AudioContext();
             await context.resume();
+            // Never connected to `context.destination`: the tone only goes into the
+            // MediaStreamAudioDestinationNode of each run, nothing reaches a device.
             const oscillator = context.createOscillator();
-            oscillator.connect(context.createGain()).connect(context.destination);
             oscillator.start();
             const runs = [];
             for (let i = 0; i < 14; i++) {
