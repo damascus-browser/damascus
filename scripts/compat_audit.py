@@ -1519,12 +1519,47 @@ def _build_main_html(ws_url: str) -> bytes:
         return maxAbs > 0.1 ? pass("OfflineAudioContext rendered peak=" + maxAbs.toFixed(2)) : fail("silent output");
       }});
 
-    await runProbe("media.webaudio_worklet", "media_audio_drm", "P1", "capability",
-      "Low-latency audio DSP & noise suppression (Discord, Meet, Zoom)", () => {{
-        const AC = window.AudioContext || window.webkitAudioContext;
-        const hasWorklet = typeof window.AudioWorkletNode === "function";
-        if (typeof AC === "function" && hasWorklet) return pass("AudioContext + AudioWorkletNode present");
-        return typeof AC === "function" ? partial("AudioContext present, AudioWorkletNode missing") : fail("AudioContext missing");
+    await runProbe("media.webaudio_worklet", "media_audio_drm", "P1", "behavioral",
+      "Low-latency audio DSP & noise suppression (Discord, Meet, Zoom)", async () => {{
+        const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+        if (typeof OAC !== "function") return fail("OfflineAudioContext missing");
+        if (typeof window.AudioWorkletNode !== "function") return partial("OfflineAudioContext present, AudioWorkletNode missing");
+        const ctx = new OAC(1, 512, 44100);
+        if (!ctx.audioWorklet || typeof ctx.audioWorklet.addModule !== "function") return partial("AudioWorkletNode present, BaseAudioContext.audioWorklet missing");
+        const source = 'registerProcessor("audit-saw", class extends AudioWorkletProcessor {{' +
+          ' constructor() {{ super(); this.port.onmessage = (e) => this.port.postMessage({{ echo: e.data, sampleRate }}); }}' +
+          ' process(inputs, outputs, parameters) {{' +
+          '   const out = outputs[0][0];' +
+          '   for (let i = 0; i < out.length; i++) out[i] = ((currentFrame + i) % 64) / 64 * parameters.level[0];' +
+          '   return true; }}' +
+          ' static get parameterDescriptors() {{ return [{{ name: "level", defaultValue: 1, automationRate: "k-rate" }}]; }} }});';
+        const url = URL.createObjectURL(new Blob([source], {{ type: "application/javascript" }}));
+        try {{
+          await ctx.audioWorklet.addModule(url);
+          const node = new AudioWorkletNode(ctx, "audit-saw", {{ numberOfInputs: 0, parameterData: {{ level: 0.5 }} }});
+          if (!(node.parameters.get("level") instanceof AudioParam)) return fail("AudioWorkletNode.parameters has no AudioParam");
+          const reply = new Promise((resolve) => {{
+            node.port.onmessage = (e) => resolve(e.data);
+            setTimeout(() => resolve(null), 2000);
+          }});
+          node.port.postMessage("ping");
+          node.connect(ctx.destination);
+          const rendered = await ctx.startRendering();
+          const ch = rendered.getChannelData(0);
+          let wrong = 0;
+          let peak = 0;
+          for (let i = 0; i < ch.length; i++) {{
+            if (Math.abs(ch[i] - (i % 64) / 128) > 1e-6) wrong++;
+            peak = Math.max(peak, Math.abs(ch[i]));
+          }}
+          if (peak === 0) return fail("AudioWorkletProcessor.process() rendered silence");
+          if (wrong > 0) return fail("rendered PCM differs from what process() wrote at " + wrong + " of " + ch.length + " frames");
+          const message = await reply;
+          if (!message || message.echo !== "ping" || message.sampleRate !== 44100) return fail("no MessagePort reply from the processor");
+          return pass("process() rendered " + ch.length + " exact frames (peak=" + peak.toFixed(3) + "), port + AudioParam ok");
+        }} finally {{
+          URL.revokeObjectURL(url);
+        }}
       }});
 
     await runProbe("media.webcodecs", "media_audio_drm", "P1", "capability",
