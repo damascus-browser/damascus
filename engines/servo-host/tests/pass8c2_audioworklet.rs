@@ -453,10 +453,31 @@ fn pass8c2_audioworklet_error_paths() {
             uncloneableOptions: name(() => new AudioWorkletNode(ctx, "reporter",
               { processorOptions: { fn() {} } })),
             notAContext: name(() => new AudioWorkletNode({}, "reporter")),
+            // The specification has no limit. Ours is 256 inputs and 256 outputs.
+            manyOutputs: name(() => new AudioWorkletNode(ctx, "reporter", { numberOfOutputs: 256 })),
+            tooManyOutputs: name(() => new AudioWorkletNode(ctx, "reporter", { numberOfOutputs: 257 })),
+            tooManyInputs: name(() => new AudioWorkletNode(ctx, "reporter", { numberOfInputs: 257 })),
           };
+          // A module which can not be parsed rejects with its own error, a SyntaxError of
+          // the realm of the page.
+          const syntaxError = await ctx.audioWorklet.addModule(
+            "data:application/javascript,this is not javascript").then(() => null, (e) => e);
+          // A module which throws while it is evaluated was added nonetheless: the error
+          // is reported in the worklet, the promise resolves, and what the module
+          // registered before it threw is there.
+          const throwingModule = await rejection(addBlobModule(ctx, `
+            registerProcessor("registered-before-throw", class extends AudioWorkletProcessor {
+              process() { return false; }
+            });
+            throw new Error("boom while evaluating the module");
+          `));
           const modules = {
-            syntaxError: await rejection(ctx.audioWorklet.addModule(
-              "data:application/javascript,this is not javascript")),
+            syntaxError: syntaxError ? syntaxError.name : "resolved",
+            syntaxErrorIsSyntaxError: syntaxError instanceof SyntaxError,
+            syntaxErrorHasMessage: !!syntaxError && typeof syntaxError.message === "string" &&
+              syntaxError.message.length > 0,
+            throwingModule,
+            registeredBeforeThrow: name(() => new AudioWorkletNode(ctx, "registered-before-throw")),
             missing: await rejection(ctx.audioWorklet.addModule("blob:http://127.0.0.1/missing")),
             invalidUrl: await rejection(ctx.audioWorklet.addModule("http://[")),
           };
@@ -515,9 +536,16 @@ fn pass8c2_audioworklet_error_paths() {
     assert_eq!(node["channelCountZero"], "NotSupportedError", "{res}");
     assert_eq!(node["uncloneableOptions"], "DataCloneError", "{res}");
     assert_eq!(node["notAContext"], "TypeError", "{res}");
+    assert_eq!(node["manyOutputs"], "no error", "{res}");
+    assert_eq!(node["tooManyOutputs"], "NotSupportedError", "{res}");
+    assert_eq!(node["tooManyInputs"], "NotSupportedError", "{res}");
 
     let modules = &res["modules"];
-    assert_eq!(modules["syntaxError"], "AbortError", "{res}");
+    assert_eq!(modules["syntaxError"], "SyntaxError", "{res}");
+    assert_eq!(modules["syntaxErrorIsSyntaxError"], true, "{res}");
+    assert_eq!(modules["syntaxErrorHasMessage"], true, "{res}");
+    assert_eq!(modules["throwingModule"], "resolved", "{res}");
+    assert_eq!(modules["registeredBeforeThrow"], "no error", "{res}");
     assert_eq!(modules["missing"], "AbortError", "{res}");
     assert_eq!(modules["invalidUrl"], "SyntaxError", "{res}");
 
@@ -664,7 +692,6 @@ fn pass8c2_audioworklet_live_context_runs_and_survives_a_slow_processor() {
               }
               process(inputs, outputs) {
                 if (this.first === null) this.first = currentFrame;
-                outputs[0][0].fill(0.01);
                 if (++this.calls === 20) {
                   this.port.postMessage({ calls: this.calls, first: this.first, currentFrame, currentTime, sampleRate });
                 }
@@ -683,8 +710,10 @@ fn pass8c2_audioworklet_live_context_runs_and_survives_a_slow_processor() {
               }
             });
           `);
+          // Neither node is connected to the destination, and neither writes a sample:
+          // an AudioWorkletNode is rendered anyway, and this context, which plays to a
+          // real audio device, can not make a sound.
           const counter = new AudioWorkletNode(ctx, "counter");
-          counter.connect(ctx.destination);
           const counted = new Promise((resolve, reject) => {
             const timer = setTimeout(() => reject(new Error("the processor was not called 20 times")), 8000);
             counter.port.onmessage = (event) => { clearTimeout(timer); resolve(event.data); };
@@ -694,13 +723,11 @@ fn pass8c2_audioworklet_live_context_runs_and_survives_a_slow_processor() {
           const live = await counted;
           live.state = ctx.state;
           live.contextSampleRate = ctx.sampleRate;
-          counter.disconnect();
 
           // Now a processor which blocks for a quarter of a second per quantum.
           const slow = new AudioWorkletNode(ctx, "slow");
           let slowCalls = 0;
           slow.port.onmessage = (event) => { slowCalls = event.data; };
-          slow.connect(ctx.destination);
           const before = ctx.currentTime;
           const started = performance.now();
           await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -741,6 +768,378 @@ fn pass8c2_audioworklet_live_context_runs_and_survives_a_slow_processor() {
     );
     assert!(res["readTook"].as_f64().unwrap() < 500.0, "{res}");
     assert_eq!(res["state"], "closed", "{res}");
+}
+
+/// Eight seconds of sixteen output channels and an input: 3000 render quanta, each of which
+/// creates its `Float32Array`s anew and has the processor allocate on top. The garbage collector
+/// of the worklet runs many times while the arrays of a quantum are being created, and every
+/// sample of the rendering still has to be the one that the processor wrote.
+#[test]
+fn pass8c2_audioworklet_long_multichannel_render_survives_garbage_collection() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = harness.eval_js(
+        1,
+        r#"(async () => {
+          const QUANTA = 3000;
+          const CHANNELS = 8;
+          const ctx = new OfflineAudioContext(CHANNELS, QUANTA * 128, 48000);
+          await addBlobModule(ctx, `
+            registerProcessor("churn", class extends AudioWorkletProcessor {
+              constructor() {
+                super();
+                this.calls = 0;
+                this.kept = [];
+                this.shapes = new Set();
+                this.port.onmessage = () => this.port.postMessage({
+                  calls: this.calls,
+                  shapes: [...this.shapes],
+                  kept: this.kept.length,
+                });
+              }
+              process(inputs, outputs) {
+                this.calls++;
+                this.shapes.add(JSON.stringify([
+                  inputs.map((input) => input.length),
+                  outputs.map((output) => output.length),
+                ]));
+                // Garbage for the nursery, some of which survives a few quanta.
+                const junk = [];
+                for (let i = 0; i < 64; i++) junk.push({ i, text: "quantum " + currentFrame + i });
+                this.kept.push(junk);
+                if (this.kept.length > 4) this.kept.shift();
+                const bias = inputs[0][0];
+                for (let o = 0; o < outputs.length; o++) {
+                  for (let c = 0; c < outputs[o].length; c++) {
+                    const channel = outputs[o][c];
+                    for (let i = 0; i < channel.length; i++) {
+                      channel[i] = (((currentFrame + i) * (c + 1 + 10 * o)) % 251) / 251 - 0.5 + bias[i];
+                    }
+                  }
+                }
+                return true;
+              }
+            });
+          `);
+          const bias = new ConstantSourceNode(ctx, { offset: 0.125 });
+          const node = new AudioWorkletNode(ctx, "churn", {
+            numberOfOutputs: 2,
+            outputChannelCount: [CHANNELS, CHANNELS],
+          });
+          bias.connect(node);
+          bias.start();
+          // The second output is rendered as well, into nothing.
+          node.connect(ctx.destination, 0);
+
+          const started = performance.now();
+          const rendered = await ctx.startRendering();
+          const took = performance.now() - started;
+
+          const reply = nextMessage(node.port);
+          node.port.postMessage("report");
+          const report = await reply;
+
+          const bad = [];
+          const tail = [];
+          for (let c = 0; c < CHANNELS; c++) {
+            const pcm = rendered.getChannelData(c);
+            const expected = (i) => ((i * (c + 1)) % 251) / 251 - 0.5 + 0.125;
+            const wrong = mismatches(pcm, expected);
+            if (wrong.length) bad.push([c, wrong]);
+            // The last quantum on its own.
+            const first = pcm.length - 128;
+            tail.push(mismatches(pcm.subarray(first), (i) => expected(first + i)).length);
+          }
+          return {
+            channels: rendered.numberOfChannels,
+            length: rendered.length,
+            report,
+            bad,
+            tail,
+            lastSample: rendered.getChannelData(CHANNELS - 1)[rendered.length - 1],
+            expectedLastSample: Math.fround((((QUANTA * 128 - 1) * CHANNELS) % 251) / 251 - 0.5 + 0.125),
+            took,
+          };
+        })()"#,
+        true,
+    );
+    assert_eq!(res["channels"], 8, "{res}");
+    assert_eq!(res["length"], 3000 * 128, "{res}");
+    assert_eq!(res["report"]["calls"], 3000, "{res}");
+    // One mono input and two outputs of eight channels, for every quantum.
+    assert_eq!(res["report"]["shapes"], serde_json::json!(["[[1],[8,8]]"]), "{res}");
+    assert_eq!(res["bad"].as_array().unwrap().len(), 0, "rendered PCM differs: {res}");
+    assert_eq!(res["tail"], serde_json::json!([0, 0, 0, 0, 0, 0, 0, 0]), "{res}");
+    assert_eq!(res["lastSample"], res["expectedLastSample"], "{res}");
+    assert!(res["lastSample"].as_f64().unwrap() != 0.0, "{res}");
+}
+
+/// The return value of `process()` decides whether a node without an actively processing input
+/// keeps being rendered: a processor which returned `false` is not called again before one of
+/// its inputs is actively processing, and is called for as long as that input is.
+#[test]
+fn pass8c2_audioworklet_process_return_value_controls_active_processing() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = harness.eval_js(
+        1,
+        r#"(async () => {
+          const QUANTA = 40;
+          const RATE = 32768;
+          const ctx = new OfflineAudioContext(1, QUANTA * 128, RATE);
+          await addBlobModule(ctx, `
+            class Recorder extends AudioWorkletProcessor {
+              constructor(options) {
+                super();
+                this.result = options.processorOptions.result;
+                this.level = options.processorOptions.level;
+                // The quantum of every call, and the number of channels of the input.
+                this.calls = [];
+                this.port.onmessage = () => this.port.postMessage(this.calls);
+              }
+              process(inputs, outputs) {
+                this.calls.push([currentFrame / 128, inputs[0].length]);
+                const channel = outputs[0][0];
+                for (let i = 0; i < channel.length; i++) {
+                  channel[i] = this.level + (inputs[0].length ? inputs[0][0][i] : 0);
+                }
+                return this.result;
+              }
+            }
+            registerProcessor("recorder", Recorder);
+          `);
+          const recorder = (result, level) => new AudioWorkletNode(ctx, "recorder", {
+            processorOptions: { result, level },
+          });
+          const calls = (node) => {
+            const reply = nextMessage(node.port);
+            node.port.postMessage("calls");
+            return reply;
+          };
+
+          // Returns false and never has an input.
+          const idle = recorder(false, 0);
+          // Returns nothing at all, which is as good as false.
+          const implicit = recorder(undefined, 0);
+          // Returns true and never has an input: a source.
+          const source = recorder(true, 0);
+          // Returns false, and has an input which plays from the middle of quantum 10 to
+          // the middle of quantum 19.
+          const effect = recorder(false, 0.25);
+          const input = new ConstantSourceNode(ctx, { offset: 1 });
+          input.connect(effect);
+          input.start((10 * 128 + 64) / RATE);
+          input.stop((19 * 128 + 64) / RATE);
+          // Returns false, and has an input which plays all the time.
+          const fed = recorder(false, 0);
+          const always = new ConstantSourceNode(ctx, { offset: 1 });
+          always.connect(fed);
+          always.start();
+
+          effect.connect(ctx.destination);
+          const rendered = await ctx.startRendering();
+          return {
+            idle: await calls(idle),
+            implicit: await calls(implicit),
+            source: (await calls(source)).length,
+            effect: await calls(effect),
+            fed: (await calls(fed)).length,
+            // 0.25 from the one call before the processor returned false, silence while the
+            // node is not actively processing, and 0.25 plus the input in the quanta during
+            // which the input plays, which it only does for half of the first and the last.
+            bad: mismatches(rendered.getChannelData(0), (i) => {
+              const quantum = Math.floor(i / 128);
+              if (quantum === 0) return 0.25;
+              if (quantum < 10 || quantum > 19) return 0;
+              return i >= 10 * 128 + 64 && i < 19 * 128 + 64 ? 1.25 : 0.25;
+            }),
+          };
+        })()"#,
+        true,
+    );
+    // The active source flag is initially true, so that every processor is called once.
+    assert_eq!(res["idle"], serde_json::json!([[0, 0]]), "{res}");
+    assert_eq!(res["implicit"], serde_json::json!([[0, 0]]), "{res}");
+    assert_eq!(res["source"], 40, "a processor which returns true is always called: {res}");
+    let mut effect = vec![serde_json::json!([0, 0])];
+    effect.extend((10..20).map(|quantum| serde_json::json!([quantum, 1])));
+    assert_eq!(res["effect"], serde_json::Value::Array(effect), "{res}");
+    assert_eq!(res["fed"], 40, "a processor with an active input is always called: {res}");
+    assert_eq!(res["bad"].as_array().unwrap().len(), 0, "rendered PCM differs: {res}");
+}
+
+/// A processor which does not return from `process()` within the budget of an offline rendering
+/// has failed: the rendering goes on without it, waits for it only once, and the node is told.
+#[test]
+fn pass8c2_audioworklet_offline_render_gives_up_on_a_hung_processor() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = harness.eval_js(
+        1,
+        r#"(async () => {
+          const ctx = new OfflineAudioContext(1, 8 * 128, 44100);
+          await addBlobModule(ctx, `
+            let hungCalls = 0;
+            registerProcessor("hangs", class extends AudioWorkletProcessor {
+              process(inputs, outputs) {
+                hungCalls++;
+                // Longer than an offline rendering waits for a quantum, but not forever,
+                // so that the thread of the worklet can be asked afterwards.
+                const end = Date.now() + 6500;
+                while (Date.now() < end) {}
+                outputs[0][0].fill(0.75);
+                return true;
+              }
+            });
+            registerProcessor("steady", class extends AudioWorkletProcessor {
+              constructor() {
+                super();
+                this.calls = 0;
+                this.port.onmessage = () => this.port.postMessage({ hungCalls, calls: this.calls });
+              }
+              process(inputs, outputs) {
+                this.calls++;
+                outputs[0][0].fill(0.25);
+                return true;
+              }
+            });
+          `);
+          const hangs = new AudioWorkletNode(ctx, "hangs");
+          const steady = new AudioWorkletNode(ctx, "steady");
+          const errors = [];
+          hangs.onprocessorerror = (event) => errors.push({
+            type: event.type,
+            isErrorEvent: event instanceof ErrorEvent,
+            message: event.message,
+            target: event.target === hangs,
+          });
+          hangs.connect(ctx.destination);
+          steady.connect(ctx.destination);
+
+          const started = performance.now();
+          const rendered = await ctx.startRendering();
+          const took = performance.now() - started;
+
+          // Wait for the worklet to be done with the call that hung.
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          const reply = nextMessage(steady.port);
+          steady.port.postMessage("report");
+          return {
+            took,
+            errors,
+            report: await reply,
+            bad: mismatches(rendered.getChannelData(0), () => 0.25),
+          };
+        })()"#,
+        true,
+    );
+    let took = res["took"].as_f64().unwrap();
+    assert!(
+        (4900.0..9000.0).contains(&took),
+        "the rendering waits for the budget of one quantum, once: {res}"
+    );
+    assert_eq!(res["errors"].as_array().unwrap().len(), 1, "{res}");
+    let error = &res["errors"][0];
+    assert_eq!(error["type"], "processorerror", "{res}");
+    assert_eq!(error["isErrorEvent"], true, "{res}");
+    assert_eq!(error["target"], true, "{res}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not render a quantum within 5 seconds"),
+        "{res}"
+    );
+    assert_eq!(res["report"]["hungCalls"], 1, "a failed processor is not called again: {res}");
+    assert_eq!(res["report"]["calls"], 8, "{res}");
+    // What the hung processor wrote in the end is not part of the rendering.
+    assert_eq!(res["bad"].as_array().unwrap().len(), 0, "rendered PCM differs: {res}");
+}
+
+/// Closing a context stops its worklet: nothing answers on the port of a processor anymore and
+/// modules can no longer be added, while a quantum that was being rendered does not keep
+/// `close()` from resolving and other contexts are unaffected.
+#[test]
+fn pass8c2_audioworklet_closing_the_context_stops_the_worklet() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = harness.eval_js(
+        1,
+        r#"(async () => {
+          const source = `
+            registerProcessor("echo", class extends AudioWorkletProcessor {
+              constructor() {
+                super();
+                this.calls = 0;
+                this.port.onmessage = (event) => this.port.postMessage({ echo: event.data, calls: this.calls });
+              }
+              process(inputs, outputs) {
+                this.calls++;
+                // Slower than a render quantum, so that close() finds one in flight.
+                const end = Date.now() + 20;
+                while (Date.now() < end) {}
+                return true;
+              }
+            });
+          `;
+          const rejection = (promise) => promise.then(() => "resolved", (e) => e.name);
+          const ask = (node, data, wait) => new Promise((resolve) => {
+            const timer = setTimeout(() => resolve("no reply"), wait);
+            node.port.onmessage = (event) => { clearTimeout(timer); resolve(event.data); };
+            node.port.postMessage(data);
+          });
+
+          const ctx = new AudioContext();
+          await addBlobModule(ctx, source);
+          // Not connected to the destination, and silent: the node is rendered anyway,
+          // and this context, which plays to a real audio device, can not make a sound.
+          const node = new AudioWorkletNode(ctx, "echo");
+          // Let the processor run for a while.
+          let alive;
+          for (let i = 0; i < 100; i++) {
+            alive = await ask(node, "alive", 2000);
+            if (alive === "no reply" || alive.calls >= 3) break;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+
+          const started = performance.now();
+          await ctx.close();
+          const closeTook = performance.now() - started;
+          const state = ctx.state;
+          const afterClose = await ask(node, "after close", 1000);
+          const addModuleAfterClose = await rejection(addBlobModule(ctx, source));
+
+          // A context which is closed before its worklet was ever used.
+          const unused = new AudioContext();
+          await unused.close();
+          const addModuleUnused = await rejection(addBlobModule(unused, source));
+
+          // Another context is not affected, and neither is the page.
+          const offline = new OfflineAudioContext(1, 512, 44100);
+          await addBlobModule(offline, `
+            registerProcessor("fill", class extends AudioWorkletProcessor {
+              process(inputs, outputs) { outputs[0][0].fill(0.5); return true; }
+            });
+          `);
+          new AudioWorkletNode(offline, "fill").connect(offline.destination);
+          const rendered = await offline.startRendering();
+
+          return {
+            alive,
+            closeTook,
+            state,
+            afterClose,
+            addModuleAfterClose,
+            addModuleUnused,
+            bad: mismatches(rendered.getChannelData(0), () => 0.5),
+          };
+        })()"#,
+        true,
+    );
+    assert_eq!(res["alive"]["echo"], "alive", "{res}");
+    assert!(res["alive"]["calls"].as_u64().unwrap() >= 3, "{res}");
+    assert_eq!(res["state"], "closed", "{res}");
+    assert!(res["closeTook"].as_f64().unwrap() < 2000.0, "{res}");
+    assert_eq!(res["afterClose"], "no reply", "the worklet is gone: {res}");
+    assert_eq!(res["addModuleAfterClose"], "InvalidStateError", "{res}");
+    assert_eq!(res["addModuleUnused"], "InvalidStateError", "{res}");
+    assert_eq!(res["bad"].as_array().unwrap().len(), 0, "rendered PCM differs: {res}");
 }
 
 /// The JavaScript of the `media.webaudio_worklet` probe of `scripts/compat_audit.py`, which can
