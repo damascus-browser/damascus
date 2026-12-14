@@ -2016,9 +2016,55 @@ def _build_main_html(ws_url: str) -> bytes:
         return (gum && gdm) ? pass("getUserMedia + getDisplayMedia present") : partial("gum=" + gum + " gdm=" + gdm);
       }});
 
-    await runProbe("net.webtransport", "realtime_networking", "P2", "capability",
-      "HTTP/3 QUIC low-latency streams & datagrams", () => {{
-        return typeof window.WebTransport === "function" ? pass("WebTransport present") : fail("missing");
+    await runProbe("net.webtransport", "realtime_networking", "P2", "behavioral",
+      "HTTP/3 QUIC low-latency streams & datagrams", async () => {{
+        if (typeof WebTransport !== "function") return fail("WebTransport missing");
+        const thrown = (fn) => {{ try {{ fn(); return "no-throw"; }} catch (e) {{ return e.name; }} }};
+        // URL validation: https only, no fragment; pinned certificates need a dedicated connection.
+        const httpErr = thrown(() => new WebTransport("http://localhost:1/wt"));
+        const fragErr = thrown(() => new WebTransport("https://localhost:1/wt#frag"));
+        const poolErr = thrown(() => new WebTransport("https://localhost:1/wt", {{
+          allowPooling: true,
+          serverCertificateHashes: [{{ algorithm: "sha-256", value: new Uint8Array(32) }}]
+        }}));
+        if (httpErr !== "SyntaxError" || fragErr !== "SyntaxError" || poolErr !== "NotSupportedError") {{
+          return fail("validation: http=" + httpErr + " fragment=" + fragErr + " pooling+hashes=" + poolErr);
+        }}
+        const err = new WebTransportError("probe", {{ source: "stream", streamErrorCode: 3 }});
+        if (!(err instanceof DOMException) || err.name !== "WebTransportError" || err.source !== "stream" || err.streamErrorCode !== 3) {{
+          return fail("WebTransportError: name=" + err.name + " source=" + err.source + " code=" + err.streamErrorCode);
+        }}
+        // Real construction. Nothing is awaited from the network: the session is closed while
+        // it is still connecting, which the spec defines without any server involved.
+        const wt = new WebTransport("https://localhost:1/wt");
+        const dg = wt.datagrams;
+        const surface = {{
+          promises: wt.ready instanceof Promise && wt.closed instanceof Promise,
+          datagrams: dg instanceof WebTransportDatagramDuplexStream
+            && dg.readable instanceof ReadableStream && typeof dg.maxDatagramSize === "number"
+            // Editor's Draft: createWritable(); older shipped surface: a single writable.
+            && (typeof dg.createWritable === "function" ? dg.createWritable() : dg.writable) instanceof WritableStream,
+          incoming: wt.incomingBidirectionalStreams instanceof ReadableStream
+            && wt.incomingUnidirectionalStreams instanceof ReadableStream,
+          create: typeof wt.createBidirectionalStream === "function"
+            && typeof wt.createUnidirectionalStream === "function"
+        }};
+        const missing = Object.keys(surface).filter((k) => !surface[k]);
+        if (missing.length) {{ wt.close(); return fail("surface missing: " + missing.join(",")); }}
+        dg.incomingMaxAge = 250;
+        const maxAge = dg.incomingMaxAge;
+        wt.close();
+        const readyErr = await wt.ready.then(() => null, (e) => e);
+        const closedErr = await wt.closed.then(() => null, (e) => e);
+        const sessionErr = (e) => e instanceof WebTransportError && e.source === "session";
+        if (!sessionErr(readyErr) || !sessionErr(closedErr)) {{
+          return fail("close() while connecting: ready=" + (readyErr && readyErr.name) + " closed=" + (closedErr && closedErr.name));
+        }}
+        const afterClose = await wt.createBidirectionalStream().then(() => "resolved", (e) => e.name);
+        if (afterClose !== "InvalidStateError") return fail("createBidirectionalStream after close: " + afterClose);
+        return maxAge === 250
+          ? pass("URL validation + WebTransportError + datagram/stream surface + close() semantics")
+          : partial("incomingMaxAge=" + maxAge);
       }});
 
     await runProbe("net.send_beacon", "realtime_networking", "P1", "behavioral",
