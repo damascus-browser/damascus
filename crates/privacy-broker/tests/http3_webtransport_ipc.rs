@@ -1241,6 +1241,17 @@ async fn webtransport_private_network_guard_refuses_more_private_destinations() 
     .expect_err("private page -> loopback must be refused");
     assert!(err.contains("private-network guard"), "{err}");
 
+    // An initiator that is not a serialized origin is refused outright, in either mode: it
+    // would otherwise be sent to the server as the Origin header.
+    for broker in [&guarded, &fixture_mode] {
+        for origin in ["http://localhost:3000/app", "http://localhost\r\nx: y", "localhost"] {
+            let err = open(broker.clone(), by_name.clone(), Some(origin), LOOPBACK.1)
+                .await
+                .expect_err("a malformed origin must be refused");
+            assert!(err.contains("not a serialized origin"), "{err}");
+        }
+    }
+
     // A loopback page may connect to loopback with the guard on: local development works.
     open(guarded.clone(), by_name.clone(), LOOPBACK.0, LOOPBACK.1)
         .await

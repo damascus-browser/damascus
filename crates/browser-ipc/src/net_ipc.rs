@@ -182,9 +182,12 @@ pub struct WebTransportOpenRequest {
     pub container_id: ContainerId,
     pub url: String,
     pub top_level_url: Option<String>,
-    /// The serialized origin of the document or worker that opens the session, `None` when it
-    /// is opaque. The broker's private-network guard uses it, with `top_level_url`, to decide
-    /// which address spaces the session may connect to; a missing origin counts as public.
+    /// The serialized origin of the document or worker that opens the session (`"null"` when
+    /// it is opaque). The broker sends it as the `Origin` header of the session request, and
+    /// its private-network guard uses it, with `top_level_url`, to decide which address
+    /// spaces the session may connect to; a missing origin counts as public. The broker
+    /// refuses a value that is not a serialized origin, but it cannot check that the value
+    /// is true: it is supplied by the renderer.
     pub initiator_origin: Option<String>,
     /// W3C `serverCertificateHashes` (SHA-256 of the DER certificate) for pinned self-signed servers.
     pub server_certificate_hashes: Vec<[u8; 32]>,

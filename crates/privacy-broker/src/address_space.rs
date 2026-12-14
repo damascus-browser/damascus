@@ -124,6 +124,21 @@ pub fn address_space_of_origin(origin: Option<&str>) -> AddressSpace {
     }
 }
 
+/// Whether `origin` is exactly what serializing an origin produces: `null`, or
+/// `scheme://host[:port]` of an `http:` or `https:` URL in its canonical form (lower case, no
+/// default port, no path, no credentials). Anything else must not be forwarded as an `Origin`
+/// header.
+#[must_use]
+pub fn is_serialized_origin(origin: &str) -> bool {
+    if origin == "null" {
+        return true;
+    }
+    let Ok(url) = Url::parse(origin) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == origin
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +220,41 @@ mod tests {
                 reachable,
                 "{destination:?} from {initiator:?}"
             );
+        }
+    }
+
+    #[test]
+    fn only_serialized_origins_are_accepted() {
+        for origin in [
+            "null",
+            "https://example.com",
+            "https://example.com:8443",
+            "http://localhost:3000",
+            "http://127.0.0.1",
+            "http://[::1]:8080",
+            "https://xn--bcher-kva.example",
+        ] {
+            assert!(is_serialized_origin(origin), "{origin}");
+        }
+        for origin in [
+            "",
+            "Null",
+            "https://example.com/",
+            "https://example.com/path",
+            "https://example.com:443",
+            "https://EXAMPLE.com",
+            "https://user@example.com",
+            "https://example.com?x",
+            "https://example.com#x",
+            "https://example.com\r\nx-injected: 1",
+            "https://example.com https://other.example",
+            "file://",
+            "javascript:alert(1)",
+            "wss://example.com",
+            "example.com",
+            " https://example.com",
+        ] {
+            assert!(!is_serialized_origin(origin), "{origin:?}");
         }
     }
 

@@ -44,6 +44,8 @@ enum ServerSaw {
     /// The client reset a bidirectional stream the server was reading, with this WebTransport
     /// stream error code (decoded from the HTTP/3 error code on the wire).
     ClientReset(Option<u32>),
+    /// A session request arrived with this `Origin` header.
+    SessionOrigin(Option<String>),
     /// The client closed the session.
     SessionClosed { code: u64, reason: String },
 }
@@ -251,6 +253,7 @@ async fn spawn_server(
                 let Ok(request) = incoming.await else {
                     return;
                 };
+                let _ = saw.send(ServerSaw::SessionOrigin(request.origin().map(str::to_owned)));
                 let Ok(connection) = request.accept().await else {
                     return;
                 };
@@ -574,6 +577,24 @@ fn webtransport_ready_streams_incoming_streams_datagrams_and_close_end_to_end() 
         code: 7,
         reason: "done".to_owned(),
     });
+}
+
+#[test]
+fn webtransport_session_request_carries_the_pages_origin() {
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        r#"
+        const wt = connect();
+        await wt.ready;
+        wt.close();
+        return { origin: location.origin };
+        "#,
+    );
+    let origin = res["origin"].as_str().expect("the page's origin").to_owned();
+    assert!(origin.starts_with("http://127.0.0.1:"), "{origin}");
+    // The server sees exactly the origin the page has, as the Origin header.
+    fixture.expect_server_saw(ServerSaw::SessionOrigin(Some(origin)));
 }
 
 #[test]

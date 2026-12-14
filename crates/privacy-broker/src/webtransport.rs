@@ -32,7 +32,9 @@ use url::Url;
 use wtransport::config::{DnsLookupFuture, DnsResolver};
 use wtransport::tls::Sha256Digest;
 
-use crate::address_space::{AddressSpace, address_space_of_ip, address_space_of_origin};
+use crate::address_space::{
+    AddressSpace, address_space_of_ip, address_space_of_origin, is_serialized_origin,
+};
 use crate::policy::normalize_host;
 use crate::proxy::is_blocked_cloud_metadata_ip;
 use crate::sinkhole::SinkholeVerdict;
@@ -70,9 +72,14 @@ pub struct WebTransportOpenRequest {
     pub tab_id: TabId,
     /// The URL of the top-level document of the page that opens the session.
     pub source_url: Option<String>,
-    /// The serialized origin of the document or worker that opens the session, `None` when it
-    /// is opaque or unknown. Together with `source_url` it decides which address spaces the
-    /// session may connect to (see the module documentation).
+    /// The serialized origin of the document or worker that opens the session: `"null"` when
+    /// it is opaque, `None` when no page is involved. It is sent to the server as the `Origin`
+    /// header (none when `None`), and together with `source_url` it decides which address
+    /// spaces the session may connect to (see the module documentation).
+    ///
+    /// `open_session` refuses a value that is not a serialized origin. It cannot tell whether
+    /// the value is true: over `net_ipc` it comes from the renderer, so a compromised renderer
+    /// can name any origin, as a non-browser client could.
     pub initiator_origin: Option<String>,
     /// Optional W3C `WebTransportOptions.serverCertificateHashes` (SHA-256 leaf cert pinning).
     pub server_certificate_hashes: Vec<[u8; 32]>,
@@ -372,6 +379,11 @@ impl WebTransportBroker {
 
     /// Evaluates privacy policy and opens a WebTransport over HTTP/3 session to `req.url`.
     pub async fn open_session(&self, req: &WebTransportOpenRequest) -> Result<WebTransportSession> {
+        if let Some(origin) = req.initiator_origin.as_deref()
+            && !is_serialized_origin(origin)
+        {
+            bail!("WebTransport initiator origin is not a serialized origin");
+        }
         let parsed =
             Url::parse(&req.url).with_context(|| format!("invalid WebTransport URL '{}'", req.url))?;
         if parsed.scheme() != "https" {
@@ -459,10 +471,15 @@ impl WebTransportBroker {
 
         let endpoint = wtransport::Endpoint::client(client_cfg)
             .context("failed to initialize wtransport client endpoint")?;
+        let mut connect_options = wtransport::endpoint::ConnectOptions::builder(&effective_url);
+        if let Some(origin) = req.initiator_origin.as_deref() {
+            connect_options = connect_options.add_header("origin", origin);
+        }
+        let connect_options = connect_options.build();
 
         let connection = tokio::time::timeout(
             self.config.connect_timeout,
-            endpoint.connect(&effective_url),
+            endpoint.connect(connect_options),
         )
         .await
         .map_err(|_| anyhow!("WebTransport connect timed out for {effective_url}"))?

@@ -51,7 +51,9 @@ pub use policy::{
 pub use proxy::{IpFamily, PrivacyBrokerProxy, is_blocked_cloud_metadata_ip};
 pub use sanitizer::{SanitizeResult, UrlSanitizer};
 pub use sinkhole::{DomainSinkhole, SinkholeVerdict};
-pub use address_space::{AddressSpace, address_space_of_ip, address_space_of_origin};
+pub use address_space::{
+    AddressSpace, address_space_of_ip, address_space_of_origin, is_serialized_origin,
+};
 pub use webtransport::{
     WebTransportBroker, WebTransportConfig, WebTransportOpenRequest, WebTransportSession,
     http3_code_to_webtransport, webtransport_code_to_http3,
