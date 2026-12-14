@@ -3,8 +3,9 @@
 //!
 //! Enforces every `PrivacyBroker` layer (DNS/CNAME sinkhole, `adblock-rust`, LocalCDN,
 //! ClearURLs, `Sec-GPC`/`DNT`, EFF yellowlist header stripping, cloud-metadata SSRF blocking,
-//! and `lol_html` HTML filtering) uniformly across HTTP/1.1, HTTP/2, and HTTP/3 with automatic
-//! Happy Eyeballs H3 -> H2/H1.1 fallback and container-partitioned `Alt-Svc` caching.
+//! and `lol_html` HTML filtering) uniformly across HTTP/1.1, HTTP/2, and HTTP/3 with sequential
+//! H3-first + fast-timeout fallback to H2/H1.1 (strictly for idempotent methods) and
+//! `(ContainerId, top_level_site)`-partitioned `Alt-Svc` + DNS `HTTPS`/`SVCB` discovery.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -14,6 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use browser_core::{ContainerId, ResourceKind, TabId};
 use browser_ipc::net_ipc::NetHttpVersion;
 use bytes::{Buf, Bytes};
+use hickory_resolver::TokioResolver;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -23,14 +25,16 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-use crate::alt_svc::{AltSvcCache, DEFAULT_H3_FAILURE_COOLDOWN};
+use crate::alt_svc::{AltSvcCache, DEFAULT_H3_FAILURE_COOLDOWN, lookup_https_svcb_h3};
 use crate::policy::{TierPreset, is_eff_yellowlist_domain, is_third_party_host, normalize_host};
 use crate::proxy::is_blocked_cloud_metadata_ip;
 use crate::sinkhole::SinkholeVerdict;
 use crate::{EvaluateRequest, PrivacyBroker, PrivacyDecision};
 
 /// Hard cap on a single buffered HTTP response body (32 MiB).
-const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Upper bound on any single HTTP/3 fallback attempt before switching to TCP.
+const MAX_H3_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Configuration for [`UnifiedHttpClient`].
 #[derive(Clone, Debug)]
@@ -45,6 +49,8 @@ pub struct UnifiedHttpConfig {
     pub request_timeout: Duration,
     /// Cooldown duration after an HTTP/3 failure before re-attempting QUIC for the same origin.
     pub h3_failure_cooldown: Duration,
+    /// Maximum response body size in bytes (defaults to [`MAX_RESPONSE_BODY_BYTES`] = 32 MiB).
+    pub max_response_body_bytes: usize,
     /// Master switch for HTTP/3 attempts (defaults to `true`).
     pub enable_h3: bool,
 }
@@ -57,6 +63,7 @@ impl Default for UnifiedHttpConfig {
             tcp_connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(30),
             h3_failure_cooldown: DEFAULT_H3_FAILURE_COOLDOWN,
+            max_response_body_bytes: MAX_RESPONSE_BODY_BYTES,
             enable_h3: true,
         }
     }
@@ -103,6 +110,7 @@ pub struct UnifiedHttpClient {
     config: UnifiedHttpConfig,
     h3_tls_config: Arc<rustls::ClientConfig>,
     tcp_tls_config: Arc<rustls::ClientConfig>,
+    svcb_resolver: Option<Arc<TokioResolver>>,
 }
 
 impl UnifiedHttpClient {
@@ -128,10 +136,18 @@ impl UnifiedHttpClient {
             config,
             h3_tls_config,
             tcp_tls_config,
+            svcb_resolver: None,
         })
     }
 
-    /// Returns a handle to the container-partitioned [`AltSvcCache`].
+    /// Attaches an optional [`TokioResolver`] used for RFC 9460 DNS `HTTPS`/`SVCB` HTTP/3 discovery.
+    #[must_use]
+    pub fn with_svcb_resolver(mut self, resolver: Arc<TokioResolver>) -> Self {
+        self.svcb_resolver = Some(resolver);
+        self
+    }
+
+    /// Returns a handle to the partitioned [`AltSvcCache`].
     #[must_use]
     pub fn alt_svc(&self) -> &Arc<AltSvcCache> {
         &self.alt_svc
@@ -149,8 +165,6 @@ impl UnifiedHttpClient {
             is_main_frame: req.is_main_frame,
         };
 
-        // Never auto-upgrade localhost/loopback plain HTTP test URLs unless policy demands it;
-        // `evaluate_request` already handles HTTPS-Only with loopback awareness.
         let decision = {
             let guard = self
                 .broker
@@ -233,27 +247,75 @@ impl UnifiedHttpClient {
             }
         };
 
-        // Happy Eyeballs H3 <-> H2/H1.1: try HTTP/3 if HTTPS and advertised (or preferred) and
-        // not in failure cooldown, falling back automatically to TCP H2/H1.1 on UDP/QUIC error.
+        // Sequential H3-first with fast bounded timeout + automatic fallback to TCP H2/H1.1
+        // ONLY for idempotent methods (`GET`, `HEAD`, `OPTIONS`) so non-idempotent requests
+        // (`POST`, `PUT`, `PATCH`, `DELETE`) are never replayed.
+        let idempotent = is_idempotent_method(&req.method);
+        let h3_budget = self
+            .config
+            .h3_connect_timeout
+            .min(MAX_H3_ATTEMPT_TIMEOUT)
+            .min((self.config.request_timeout / 3).max(Duration::from_millis(50)));
+        let remaining_tcp_budget = self
+            .config
+            .request_timeout
+            .saturating_sub(h3_budget)
+            .max(Duration::from_millis(100));
+
         let mut response: Option<RawHttpResponse> = None;
         if scheme == "https" && self.config.enable_h3 {
-            let h3_target = self
-                .alt_svc
-                .lookup_h3_endpoint(&req.container_id, &scheme, &normalized_host, port)
-                .or_else(|| {
-                    if req.prefer_h3
-                        && !self.alt_svc.is_h3_in_cooldown(
-                            &req.container_id,
-                            &scheme,
-                            &normalized_host,
-                            port,
-                        )
-                    {
-                        Some((normalized_host.clone(), port))
-                    } else {
-                        None
-                    }
-                });
+            let mut h3_target = self.alt_svc.lookup_h3_endpoint(
+                &req.container_id,
+                &site_host,
+                &scheme,
+                &normalized_host,
+                port,
+            );
+
+            // Optional RFC 9460 DNS HTTPS/SVCB discovery on cache miss when not in cooldown.
+            if h3_target.is_none()
+                && !self.alt_svc.is_h3_in_cooldown(
+                    &req.container_id,
+                    &site_host,
+                    &scheme,
+                    &normalized_host,
+                    port,
+                )
+                && let Some(ref resolver) = self.svcb_resolver
+                && normalized_host != "localhost"
+                && normalized_host.parse::<IpAddr>().is_err()
+            {
+                let discovered = lookup_https_svcb_h3(resolver, &normalized_host, port).await;
+                if !discovered.is_empty() {
+                    self.alt_svc.record_https_svcb(
+                        &req.container_id,
+                        &site_host,
+                        &normalized_host,
+                        port,
+                        discovered,
+                    );
+                    h3_target = self.alt_svc.lookup_h3_endpoint(
+                        &req.container_id,
+                        &site_host,
+                        &scheme,
+                        &normalized_host,
+                        port,
+                    );
+                }
+            }
+
+            if h3_target.is_none()
+                && req.prefer_h3
+                && !self.alt_svc.is_h3_in_cooldown(
+                    &req.container_id,
+                    &site_host,
+                    &scheme,
+                    &normalized_host,
+                    port,
+                )
+            {
+                h3_target = Some((normalized_host.clone(), port));
+            }
 
             if let Some((h3_host, h3_port)) = h3_target {
                 let h3_ips = if normalize_host(&h3_host) == normalized_host {
@@ -269,8 +331,13 @@ impl UnifiedHttpClient {
                 };
 
                 if let Some(ips) = h3_ips {
+                    let h3_timeout = if idempotent {
+                        h3_budget
+                    } else {
+                        self.config.request_timeout
+                    };
                     let h3_res = tokio::time::timeout(
-                        self.config.request_timeout,
+                        h3_timeout,
                         self.send_http3(
                             &req.method,
                             &parsed,
@@ -287,15 +354,39 @@ impl UnifiedHttpClient {
                         Ok(Ok(raw)) => {
                             response = Some(raw);
                         }
-                        Ok(Err(_)) | Err(_) => {
-                            // Automatic Happy Eyeballs fallback to TCP H2/H1.1 + cooldown!
+                        Ok(Err(err)) => {
                             self.alt_svc.mark_h3_failed(
                                 &req.container_id,
+                                &site_host,
                                 &scheme,
                                 &normalized_host,
                                 port,
                                 self.config.h3_failure_cooldown,
                             );
+                            if !idempotent {
+                                return Err(err).with_context(|| {
+                                    format!(
+                                        "HTTP/3 {} failed (refusing non-idempotent TCP replay)",
+                                        req.method
+                                    )
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            self.alt_svc.mark_h3_failed(
+                                &req.container_id,
+                                &site_host,
+                                &scheme,
+                                &normalized_host,
+                                port,
+                                self.config.h3_failure_cooldown,
+                            );
+                            if !idempotent {
+                                bail!(
+                                    "HTTP/3 {} timed out (refusing non-idempotent TCP replay)",
+                                    req.method
+                                );
+                            }
                         }
                     }
                 }
@@ -306,7 +397,7 @@ impl UnifiedHttpClient {
             Some(r) => r,
             None => {
                 tokio::time::timeout(
-                    self.config.request_timeout,
+                    remaining_tcp_budget,
                     self.send_tcp_h2_or_h1(
                         &req.method,
                         &parsed,
@@ -323,21 +414,28 @@ impl UnifiedHttpClient {
             }
         };
 
-        // Record any `Alt-Svc` header into container-partitioned cache.
-        for (name, value) in &raw.headers {
-            if name.eq_ignore_ascii_case("alt-svc") {
-                self.alt_svc.record_header(
-                    &req.container_id,
-                    &scheme,
-                    &normalized_host,
-                    port,
-                    value,
-                );
+        // Record `Alt-Svc` headers ONLY from HTTPS responses into `(container, site)` cache.
+        if scheme == "https" {
+            for (name, value) in &raw.headers {
+                if name.eq_ignore_ascii_case("alt-svc") {
+                    self.alt_svc.record_header(
+                        &req.container_id,
+                        &site_host,
+                        &scheme,
+                        &normalized_host,
+                        port,
+                        value,
+                    );
+                }
             }
         }
 
-        // Apply streaming `lol_html` HTML filtering on `text/html` when enabled by tier.
-        if preset.html_filtering && is_html_content_type(&raw.headers) && !raw.body.is_empty() {
+        // Apply streaming `lol_html` HTML filtering on uncompressed `text/html` when enabled.
+        if preset.html_filtering
+            && is_html_content_type(&raw.headers)
+            && !has_compressed_content_encoding(&raw.headers)
+            && !raw.body.is_empty()
+        {
             let (filtered, _stripped) = {
                 let guard = self
                     .broker
@@ -346,6 +444,7 @@ impl UnifiedHttpClient {
                 guard.filter_html(&parsed, &raw.body)
             };
             raw.body = filtered;
+            update_content_length_header(&mut raw.headers, raw.body.len());
         }
 
         Ok(UnifiedFetchOutcome::Response {
@@ -500,6 +599,7 @@ impl UnifiedHttpClient {
         let status = resp.status().as_u16();
         let resp_headers = collect_header_pairs(resp.headers());
 
+        let max_bytes = self.config.max_response_body_bytes;
         let mut resp_body = Vec::new();
         while let Some(mut chunk) = stream
             .recv_data()
@@ -507,8 +607,11 @@ impl UnifiedHttpClient {
             .context("HTTP/3 recv_data failed")?
         {
             let remaining = chunk.remaining();
-            if resp_body.len().saturating_add(remaining) > MAX_RESPONSE_BODY_BYTES {
-                bail!("HTTP/3 response body exceeds {MAX_RESPONSE_BODY_BYTES} byte limit");
+            if resp_body.len().saturating_add(remaining) > max_bytes {
+                drop(send_request);
+                driver_task.abort();
+                endpoint.close(0u32.into(), b"body_too_large");
+                bail!("HTTP/3 response body exceeds {max_bytes} byte limit");
             }
             while chunk.has_remaining() {
                 let slice = chunk.chunk();
@@ -569,6 +672,7 @@ impl UnifiedHttpClient {
         })?;
 
         let req_body = Full::new(Bytes::copy_from_slice(body));
+        let max_bytes = self.config.max_response_body_bytes;
 
         if scheme == "https" {
             let server_name = ServerName::try_from(
@@ -588,10 +692,12 @@ impl UnifiedHttpClient {
                 .is_some_and(|proto| proto == b"h2");
 
             if negotiated_h2 {
-                let (mut sender, conn) =
-                    hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
-                        .await
-                        .context("HTTP/2 client handshake failed")?;
+                let (mut sender, conn) = hyper::client::conn::http2::handshake(
+                    TokioExecutor::new(),
+                    TokioIo::new(tls_stream),
+                )
+                .await
+                .context("HTTP/2 client handshake failed")?;
                 let conn_task = tokio::spawn(async move {
                     let _ = conn.await;
                 });
@@ -600,9 +706,9 @@ impl UnifiedHttpClient {
                     .send_request(http_req)
                     .await
                     .context("HTTP/2 send_request failed")?;
-                let raw = collect_hyper_response(resp, NetHttpVersion::Http2).await?;
+                let raw = collect_hyper_response(resp, NetHttpVersion::Http2, max_bytes).await;
                 conn_task.abort();
-                return Ok(raw);
+                return raw;
             }
 
             let (mut sender, conn) =
@@ -617,9 +723,9 @@ impl UnifiedHttpClient {
                 .send_request(http_req)
                 .await
                 .context("HTTP/1.1 TLS send_request failed")?;
-            let raw = collect_hyper_response(resp, NetHttpVersion::Http11).await?;
+            let raw = collect_hyper_response(resp, NetHttpVersion::Http11, max_bytes).await;
             conn_task.abort();
-            return Ok(raw);
+            return raw;
         }
 
         // Plaintext HTTP/1.1
@@ -634,9 +740,9 @@ impl UnifiedHttpClient {
             .send_request(http_req)
             .await
             .context("HTTP/1.1 send_request failed")?;
-        let raw = collect_hyper_response(resp, NetHttpVersion::Http11).await?;
+        let raw = collect_hyper_response(resp, NetHttpVersion::Http11, max_bytes).await;
         conn_task.abort();
-        Ok(raw)
+        raw
     }
 }
 
@@ -650,6 +756,12 @@ struct RawHttpResponse {
     version: NetHttpVersion,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+fn is_idempotent_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        || method.eq_ignore_ascii_case("HEAD")
+        || method.eq_ignore_ascii_case("OPTIONS")
 }
 
 fn build_tls_config(
@@ -742,14 +854,15 @@ fn build_http_request<B>(
         .with_context(|| format!("invalid HTTP URI '{uri_str}'"))?;
 
     let mut builder = Request::builder().method(http_method).uri(uri);
-    let mut has_host = false;
+    // Unconditionally strip any renderer-supplied `Host` header so a compromised renderer cannot
+    // front another hostname on a shared CDN IP.
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("host") {
-            has_host = true;
+            continue;
         }
         builder = builder.header(name.as_str(), value.as_str());
     }
-    if !has_host && let Some(host) = url.host_str() {
+    if let Some(host) = url.host_str() {
         let host_header = match url.port() {
             Some(p) => format!("{host}:{p}"),
             None => host.to_owned(),
@@ -762,26 +875,31 @@ fn build_http_request<B>(
         .context("failed to construct hyper HTTP request")
 }
 
+/// Reads an HTTP/1.1 or HTTP/2 response body incrementally, enforcing `max_bytes` as each frame
+/// arrives so an oversized upstream body can never exhaust broker memory.
 async fn collect_hyper_response(
     resp: hyper::Response<hyper::body::Incoming>,
     version: NetHttpVersion,
+    max_bytes: usize,
 ) -> Result<RawHttpResponse> {
     let status = resp.status().as_u16();
     let headers = collect_header_pairs(resp.headers());
-    let collected = resp
-        .into_body()
-        .collect()
-        .await
-        .context("failed to read HTTP response body")?;
-    let bytes = collected.to_bytes();
-    if bytes.len() > MAX_RESPONSE_BODY_BYTES {
-        bail!("HTTP response body exceeds {MAX_RESPONSE_BODY_BYTES} byte limit");
+    let mut incoming = resp.into_body();
+    let mut body = Vec::new();
+    while let Some(frame_res) = incoming.frame().await {
+        let frame = frame_res.context("failed to read HTTP response frame")?;
+        if let Some(data) = frame.data_ref() {
+            if body.len().saturating_add(data.len()) > max_bytes {
+                bail!("HTTP response body exceeds {max_bytes} byte limit");
+            }
+            body.extend_from_slice(data);
+        }
     }
     Ok(RawHttpResponse {
         status,
         version,
         headers,
-        body: bytes.to_vec(),
+        body,
     })
 }
 
@@ -800,4 +918,66 @@ fn is_html_content_type(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("text/html")
     })
+}
+
+fn has_compressed_content_encoding(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-encoding")
+            && !v.trim().is_empty()
+            && !v.trim().eq_ignore_ascii_case("identity")
+    })
+}
+
+fn update_content_length_header(headers: &mut Vec<(String, String)>, new_len: usize) {
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+    headers.push(("content-length".to_owned(), new_len.to_string()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_http_request_overwrites_renderer_supplied_host_header() {
+        let url = Url::parse("https://allowed.example:8443/path?a=1").unwrap();
+        let req = build_http_request(
+            "GET",
+            &url,
+            &[
+                ("Host".to_owned(), "evil-fronted.example".to_owned()),
+                ("X-Test".to_owned(), "ok".to_owned()),
+            ],
+            (),
+            true,
+        )
+        .unwrap();
+        assert_eq!(req.headers().get("host").unwrap(), "allowed.example:8443");
+        assert_eq!(req.headers().get_all("host").iter().count(), 1);
+        assert_eq!(req.headers().get("x-test").unwrap(), "ok");
+    }
+
+    #[test]
+    fn compressed_content_encoding_and_idempotency_checks() {
+        assert!(has_compressed_content_encoding(&[(
+            "Content-Encoding".to_owned(),
+            "gzip".to_owned()
+        )]));
+        assert!(has_compressed_content_encoding(&[(
+            "content-encoding".to_owned(),
+            "br".to_owned()
+        )]));
+        assert!(!has_compressed_content_encoding(&[(
+            "content-encoding".to_owned(),
+            "identity".to_owned()
+        )]));
+        assert!(!has_compressed_content_encoding(&[]));
+
+        assert!(is_idempotent_method("GET"));
+        assert!(is_idempotent_method("HEAD"));
+        assert!(is_idempotent_method("OPTIONS"));
+        assert!(!is_idempotent_method("POST"));
+        assert!(!is_idempotent_method("PUT"));
+        assert!(!is_idempotent_method("PATCH"));
+        assert!(!is_idempotent_method("DELETE"));
+    }
 }

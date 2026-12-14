@@ -69,6 +69,9 @@ pub enum CdmError {
 
     #[error("CDM sandbox enforcement failed: {0}")]
     Sandbox(String),
+
+    #[error("unauthorized CDM control operation: {0}")]
+    Unauthorized(String),
 }
 
 impl CdmError {
@@ -93,6 +96,7 @@ impl CdmError {
             Self::PayloadTooLarge { .. } => "PAYLOAD_TOO_LARGE",
             Self::Ipc(_) => "IPC_ERROR",
             Self::Sandbox(_) => "SANDBOX_ERROR",
+            Self::Unauthorized(_) => "UNAUTHORIZED",
         }
     }
 }

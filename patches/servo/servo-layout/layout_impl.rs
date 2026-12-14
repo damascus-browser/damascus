@@ -8,7 +8,19 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock};
+
+static LAYOUT_SAW_QUERY_CONTAINER: AtomicBool = AtomicBool::new(false);
+static LAYOUT_SAW_ANCHOR_NAME: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_layout_saw_query_container() {
+    LAYOUT_SAW_QUERY_CONTAINER.store(true, AtomicOrdering::Relaxed);
+}
+
+pub(crate) fn note_layout_saw_anchor_name() {
+    LAYOUT_SAW_ANCHOR_NAME.store(true, AtomicOrdering::Relaxed);
+}
 
 use accesskit::{ActionRequest, Node};
 use app_units::Au;
@@ -1542,19 +1554,33 @@ impl LayoutThread {
                         .unwrap()
                         .layout(recalc_style_traversal.context(), viewport_size)
                 };
+                LAYOUT_SAW_QUERY_CONTAINER.store(false, AtomicOrdering::Relaxed);
+                LAYOUT_SAW_ANCHOR_NAME.store(false, AtomicOrdering::Relaxed);
                 let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
                     pool.install(run_layout)
                 } else {
                     run_layout()
                 });
-                Self::apply_anchor_positioning(&fragment_tree);
+                let saw_anchor = LAYOUT_SAW_ANCHOR_NAME.load(AtomicOrdering::Relaxed);
+                if saw_anchor {
+                    Self::apply_anchor_positioning(&fragment_tree);
+                }
 
                 *self.fragment_tree.borrow_mut() = Some(fragment_tree);
                 ran_layout = true;
             }
             drop(box_tree);
 
-            let changed_containers = self.sync_query_container_sizes(document);
+            let saw_query_container = LAYOUT_SAW_QUERY_CONTAINER.load(AtomicOrdering::Relaxed);
+            let changed_containers = if saw_query_container {
+                self.sync_query_container_sizes(document)
+            } else if document.has_query_containers() {
+                // Previously had query containers, now all removed: evict in O(1) without walking.
+                document.replace_query_container_sizes(Default::default())
+            } else {
+                // Zero-walk fast path for ordinary documents without size query containers (Fable P2-5).
+                Default::default()
+            };
             if !changed_containers.is_empty() && container_query_pass == 0 {
                 if mark_changed_containers_for_restyle(dangerous_root_element, &changed_containers)
                 {

@@ -113,9 +113,31 @@ impl SourceBuffer {
     /// media element, holding segments back while their content key is unavailable.
     /// <https://w3c.github.io/encrypted-media/#initdata-encountered> and
     /// <https://w3c.github.io/encrypted-media/#wait-for-key>.
-    fn submit_media_bytes(&self, bytes: Vec<u8>) {
+    ///
+    /// Enforces a hard upper bound on queued undecrypted bytes/chunks (`32 MiB` / `256` chunks)
+    /// so a page that never supplies a key cannot exhaust renderer memory (Fable P2-8).
+    fn submit_media_bytes(&self, bytes: Vec<u8>) -> Fallible<()> {
+        const MAX_PENDING_ENCRYPTED_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_PENDING_ENCRYPTED_CHUNKS: usize = 256;
+        {
+            let queue = self.pending_encrypted.borrow();
+            let queued_bytes: usize = queue.iter().map(Vec::len).sum();
+            if queue.len() >= MAX_PENDING_ENCRYPTED_CHUNKS ||
+                queued_bytes.saturating_add(bytes.len()) > MAX_PENDING_ENCRYPTED_BYTES
+            {
+                return Err(Error::QuotaExceeded {
+                    quota: Some(script_bindings::num::Finite::wrap(
+                        MAX_PENDING_ENCRYPTED_BYTES as f64,
+                    )),
+                    requested: Some(script_bindings::num::Finite::wrap(
+                        queued_bytes.saturating_add(bytes.len()) as f64,
+                    )),
+                });
+            }
+        }
         self.pending_encrypted.borrow_mut().push_back(bytes);
         self.retry_pending_encrypted();
+        Ok(())
     }
 
     /// Process queued segments in order until one still lacks its key.
@@ -333,7 +355,7 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
             }
             // Decrypt CENC-protected segments (if any), then push the media bytes into the
             // attached HTMLMediaElement's GStreamer appsrc.
-            self.submit_media_bytes(bytes);
+            self.submit_media_bytes(bytes)?;
         }
 
         self.queue_update_lifecycle(generation);

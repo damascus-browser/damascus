@@ -20,7 +20,7 @@ debug = false
 
 [features]
 default = ["media-gstreamer"]
-media-gstreamer = ["servo/media-gstreamer"]
+media-gstreamer = ["servo/media-gstreamer", "dep:gstreamer"]
 
 [dependencies]
 accesskit_consumer = "0.35"
@@ -33,6 +33,7 @@ dpi = "0.1"
 euclid = "0.22"
 gleam = "0.15"
 glow = "0.17"
+gstreamer = { version = "0.25.4", optional = true }
 http = "1.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 ipc-channel = "0.23"

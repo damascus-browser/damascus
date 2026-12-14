@@ -2564,17 +2564,30 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     stylo_static_prefs::set_pref!("layout.css.scroll-behavior.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.anchor-positioning.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.view-transitions.enabled", true);
+    // Keep scroll-driven animations and view transitions disabled by default until
+    // layout/WebRender genuinely drive scroll timelines and visual transition snapshots
+    // (Fable P1-11 / P1-13).
+    stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", false);
+    stylo_static_prefs::set_pref!("layout.css.view-transitions.enabled", false);
 
-    let servo = Rc::new(
-        ServoBuilder::default()
-            .opts(opts)
-            .preferences(preferences)
-            .event_loop_waker(Box::new(waker.clone()))
-            .build(),
-    );
+    // Pre-initialize GStreamer's plugin registry and preload WebRTC/ICE plugins on the main
+    // thread BEFORE activating the OS renderer sandbox so `gst-plugin-scanner` and registry
+    // cache reads succeed outside Seatbelt/Landlock, while every Servo and GStreamer worker
+    // thread is still spawned AFTER sandbox activation (P0-2).
+    #[cfg(feature = "media-gstreamer")]
+    {
+        if let Err(err) = gstreamer::init() {
+            tracing::warn!(error = %err, "pre-sandbox GStreamer init failed");
+        } else {
+            for plugin in ["webrtc", "nice", "dtls", "sctp", "rtp", "rtpmanager"] {
+                let _ = gstreamer::Plugin::load_by_name(plugin);
+            }
+        }
+    }
 
+    // P0-2: Apply the OS renderer sandbox BEFORE `ServoBuilder::build()` spawns Servo's
+    // script, layout, webrender, and net threads so every renderer thread inherits full
+    // Landlock + seccomp-bpf (TSYNC) / Seatbelt confinement from birth.
     if config.sandbox {
         let sandbox_cfg = browser_ipc::sandbox::SandboxConfig {
             container_dir: Some(active_container_dir),
@@ -2585,6 +2598,14 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         browser_ipc::sandbox::apply_renderer_sandbox(&sandbox_cfg)
             .context("failed to apply renderer sandbox")?;
     }
+
+    let servo = Rc::new(
+        ServoBuilder::default()
+            .opts(opts)
+            .preferences(preferences)
+            .event_loop_waker(Box::new(waker.clone()))
+            .build(),
+    );
 
     let (privacy_job_tx, privacy_workers) = if let Some(client) = &privacy_client {
         let (job_tx, job_rx) = bounded::<PrivacyEvalJob>(PRIVACY_JOB_QUEUE_CAPACITY);

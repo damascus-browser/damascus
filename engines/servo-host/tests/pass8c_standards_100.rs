@@ -1,309 +1,119 @@
-//! Pass 8C-1: genuine behavioral integration tests for the 5 tractable W3C/WHATWG web standards
-//! (`input.navigation_api`, `css.view_transitions`, `gfx2d.svg_smil`,
-//! `css.scroll_driven_animations`, `css.anchor_positioning`) plus the 8 MiB Stylo style-worker
-//! stack size regression test for deeply nested DOMs (servo/servo#43888).
+//! Pass 8C-1 + Fable Remediation behavioral integration tests:
+//! - Genuine CSS Anchor Positioning (`anchor-name`, `position-anchor`, `anchor()`, `anchor-size()`)
+//! - Genuine SVG SMIL (`href` targeting, smooth RGB color interpolation, `fill="freeze"` &
+//!   `fill="remove"` base-attribute restoration, `animateTransform`, `set`)
+//! - Honest default-off gating for incomplete APIs (Fable P1-10 Navigation API, P1-11
+//!   scroll-driven animations, P1-13 View Transitions) so real websites never hit broken shims
+//! - 8 MiB Stylo style-worker stack size regression test (servo/servo#43888)
+//! - Dark Mode UA contrast fix regression test (servo/servo#48630)
 
 mod common;
 
 use common::LiveServoHarness;
 
 #[test]
-fn pass8c_navigation_api_lifecycle_and_intercept() {
-    let html = r#"<!doctype html><html><body><div id="out"></div></body></html>"#;
+fn pass8c_incomplete_apis_honestly_gated_off_by_default() {
+    let html = r#"<!doctype html><html><body></body></html>"#;
     let harness = LiveServoHarness::start(html);
     let res = harness.eval_js(
         1,
-        r##"(async () => {
-          const nav = window.navigation;
-          const initialLen = nav.entries().length;
-          const entry0 = nav.currentEntry;
-          const initCanBack = nav.canGoBack;
-          const initCanFwd = nav.canGoForward;
-
-          let changeCount = 0;
-          nav.addEventListener("currententrychange", () => { changeCount++; });
-          nav.updateCurrentEntry({ state: { step: 0, label: "root" } });
-          const state0 = nav.currentEntry.getState();
-
-          let interceptedUrl = null;
-          let handlerRan = false;
-          let successCount = 0;
-          nav.addEventListener("navigatesuccess", () => { successCount++; });
-          nav.addEventListener("navigate", (ev) => {
-            if (ev.destination.url.endsWith("#cancel")) {
-              ev.preventDefault();
-              return;
-            }
-            if (ev.canIntercept) {
-              if (!interceptedUrl) interceptedUrl = ev.destination.url;
-              ev.intercept({
-                handler: async () => {
-                  await Promise.resolve();
-                  handlerRan = true;
-                  document.getElementById("out").textContent = "intercepted";
-                }
-              });
-            }
-          });
-
-          const r1 = nav.navigate("#section-1", { state: { step: 1 } });
-          const committed1 = await r1.committed;
-          const finished1 = await r1.finished;
-          const lenAfterPush = nav.entries().length;
-          const canBackAfterPush = nav.canGoBack;
-
-          // Canceled navigation must reject and keep currentEntry intact.
-          let cancelRejected = false;
-          try {
-            await nav.navigate("#cancel").committed;
-          } catch (e) {
-            cancelRejected = (e && e.name === "AbortError");
-          }
-          const keyAfterCancel = nav.currentEntry.key;
-
-          // Traverse back to entry0, then forward again.
-          await nav.back().finished;
-          const afterBackKey = nav.currentEntry.key;
-          const canFwdAfterBack = nav.canGoForward;
-
-          await nav.forward().finished;
-          const afterFwdKey = nav.currentEntry.key;
-
-          await nav.traverseTo(entry0.key).finished;
-          const afterTraverseKey = nav.currentEntry.key;
-
-          return {
-            initialLen,
-            initCanBack,
-            initCanFwd,
-            state0Step: state0 && state0.step,
-            changeCount,
-            interceptedEndsWithHash: !!(interceptedUrl && interceptedUrl.endsWith("#section-1")),
-            handlerRan,
-            outText: document.getElementById("out").textContent,
-            sameEntry: committed1.key === finished1.key,
-            step1: finished1.getState() && finished1.getState().step,
-            lenAfterPush,
-            canBackAfterPush,
-            successCount,
-            cancelRejected,
-            keptEntryOnCancel: keyAfterCancel === finished1.key,
-            backMatchedEntry0: afterBackKey === entry0.key,
-            canFwdAfterBack,
-            fwdMatchedEntry1: afterFwdKey === finished1.key,
-            traverseMatchedEntry0: afterTraverseKey === entry0.key,
-          };
-        })()"##,
-        true,
+        r#"(() => ({
+          hasNavigation: "navigation" in window && window.navigation !== undefined,
+          hasStartViewTransition: typeof document.startViewTransition === "function",
+          supportsScrollTimeline: CSS.supports("animation-timeline", "scroll()"),
+          supportsViewTimeline: CSS.supports("animation-timeline", "view()")
+        }))()"#,
+        false,
     );
-    assert_eq!(res["initialLen"].as_u64(), Some(1), "res={res}");
-    assert_eq!(res["initCanBack"], false, "res={res}");
-    assert_eq!(res["initCanFwd"], false, "res={res}");
-    assert_eq!(res["state0Step"].as_u64(), Some(0), "res={res}");
-    assert_eq!(res["interceptedEndsWithHash"], true, "res={res}");
-    assert_eq!(res["handlerRan"], true, "res={res}");
-    assert_eq!(res["outText"], "intercepted", "res={res}");
-    assert_eq!(res["sameEntry"], true, "res={res}");
-    assert_eq!(res["step1"].as_u64(), Some(1), "res={res}");
-    assert_eq!(res["lenAfterPush"].as_u64(), Some(2), "res={res}");
-    assert_eq!(res["canBackAfterPush"], true, "res={res}");
-    assert_eq!(res["cancelRejected"], true, "res={res}");
-    assert_eq!(res["keptEntryOnCancel"], true, "res={res}");
-    assert_eq!(res["backMatchedEntry0"], true, "res={res}");
-    assert_eq!(res["canFwdAfterBack"], true, "res={res}");
-    assert_eq!(res["fwdMatchedEntry1"], true, "res={res}");
-    assert_eq!(res["traverseMatchedEntry0"], true, "res={res}");
-    assert!(res["successCount"].as_u64().unwrap_or(0) >= 4, "res={res}");
+    assert_eq!(res["hasNavigation"], false, "Navigation API must be gated off: {res}");
+    assert_eq!(res["hasStartViewTransition"], false, "View Transitions must be gated off: {res}");
+    assert_eq!(res["supportsScrollTimeline"], false, "scroll() timeline must be gated off: {res}");
+    assert_eq!(res["supportsViewTimeline"], false, "view() timeline must be gated off: {res}");
 }
 
 #[test]
-fn pass8c_view_transitions_lifecycle_and_skip() {
-    let html = r#"<!doctype html><html><head><style>
-      #box { view-transition-name: hero; view-transition-class: card; }
-    </style></head><body><div id="box">before</div></body></html>"#;
-    let harness = LiveServoHarness::start(html);
-    let res = harness.eval_js(
-        1,
-        r#"(async () => {
-          const order = [];
-          const vt = document.startViewTransition({
-            update: async () => {
-              order.push("update");
-              document.getElementById("box").textContent = "after";
-            },
-            types: ["slide", "fade"]
-          });
-          const hasSlide = vt.types.has("slide");
-          const typesSize = vt.types.size;
-
-          await vt.updateCallbackDone;
-          order.push("updateDone");
-          await vt.ready;
-          order.push("ready");
-          await vt.finished;
-          order.push("finished");
-
-          // Test skipTransition() rejecting `ready` while still finishing cleanly.
-          const vt2 = document.startViewTransition(() => {
-            document.getElementById("box").textContent = "skipped-update";
-          });
-          vt2.skipTransition();
-          let readyRejected = false;
-          try {
-            await vt2.ready;
-          } catch (e) {
-            readyRejected = (e && e.name === "AbortError");
-          }
-          await vt2.updateCallbackDone;
-          await vt2.finished;
-
-          return {
-            order,
-            hasSlide,
-            typesSize,
-            boxText: document.getElementById("box").textContent,
-            readyRejected,
-            supportsName: CSS.supports("view-transition-name", "hero"),
-            computedName: getComputedStyle(document.getElementById("box")).viewTransitionName
-          };
-        })()"#,
-        true,
-    );
-    assert_eq!(
-        res["order"],
-        serde_json::json!(["update", "updateDone", "ready", "finished"]),
-        "res={res}"
-    );
-    assert_eq!(res["hasSlide"], true, "res={res}");
-    assert_eq!(res["typesSize"].as_u64(), Some(2), "res={res}");
-    assert_eq!(res["boxText"], "skipped-update", "res={res}");
-    assert_eq!(res["readyRejected"], true, "res={res}");
-    assert_eq!(res["supportsName"], true, "res={res}");
-    assert_eq!(res["computedName"], "hero", "res={res}");
-}
-
-#[test]
-fn pass8c_svg_smil_animation_elements_and_interpolation() {
-    let html = r#"<!doctype html><html><body>
+fn pass8c_svg_smil_href_color_interpolation_and_base_restore() {
+    let html = r##"<!doctype html><html><body>
       <svg width="200" height="200">
-        <rect id="r" x="10" y="10" width="20" height="20" fill="red">
-          <animate id="anim" attributeName="x" from="10" to="110" dur="100ms" fill="freeze" begin="indefinite"/>
+        <rect id="r" x="10" y="10" width="20" height="20" fill="#ff0000">
+          <animate id="animFreeze" attributeName="x" from="10" to="110" dur="80ms" fill="freeze" begin="indefinite"/>
+          <animate id="animRemove" attributeName="y" to="90" dur="80ms" fill="remove" begin="indefinite"/>
           <animateTransform id="at" attributeName="transform" type="translate" from="0 0" to="50 20" dur="80ms" fill="freeze" begin="indefinite"/>
           <animateMotion id="am" dur="1s" begin="indefinite"/>
-          <set id="st" attributeName="fill" to="green" begin="indefinite"/>
+          <set id="st" attributeName="stroke" to="green" fill="freeze" begin="indefinite"/>
         </rect>
+        <rect id="hrefTarget" x="5" y="5" width="20" height="20" fill="#ff0000"/>
+        <animate id="animColor" href="#hrefTarget" attributeName="fill" from="#ff0000" to="#0000ff" dur="200ms" fill="remove" begin="indefinite"/>
       </svg>
-    </body></html>"#;
+    </body></html>"##;
     let harness = LiveServoHarness::start(html);
     let res = harness.eval_js(
         1,
         r#"(async () => {
           const r = document.getElementById("r");
-          const anim = document.getElementById("anim");
+          const hrefTarget = document.getElementById("hrefTarget");
+          const animFreeze = document.getElementById("animFreeze");
+          const animRemove = document.getElementById("animRemove");
+          const animColor = document.getElementById("animColor");
           const at = document.getElementById("at");
           const am = document.getElementById("am");
           const st = document.getElementById("st");
 
           const typesOk = (
-            anim instanceof SVGAnimateElement &&
-            anim instanceof SVGAnimationElement &&
+            animFreeze instanceof SVGAnimateElement &&
+            animFreeze instanceof SVGAnimationElement &&
             at instanceof SVGAnimateTransformElement &&
             am instanceof SVGAnimateMotionElement &&
             st instanceof SVGSetElement
           );
-          const targetOk = anim.targetElement === r;
-          const dur = anim.getSimpleDuration();
+          const parentTargetOk = animFreeze.targetElement === r;
+          const hrefTargetOk = animColor.targetElement === hrefTarget;
+          const dur = animFreeze.getSimpleDuration();
 
-          anim.beginElement();
+          animFreeze.beginElement();
+          animRemove.beginElement();
+          animColor.beginElement();
           at.beginElement();
           st.beginElement();
 
+          // Mid-flight color interpolation check (~90ms into 200ms #ff0000 -> #0000ff).
+          await new Promise((resolve) => setTimeout(resolve, 90));
+          const midFill = hrefTarget.getAttribute("fill");
+
+          // Wait past completion of all animations.
           await new Promise((resolve) => setTimeout(resolve, 260));
 
           return {
             typesOk,
-            targetOk,
+            parentTargetOk,
+            hrefTargetOk,
             dur,
             finalX: parseFloat(r.getAttribute("x")),
-            finalFill: r.getAttribute("fill"),
+            restoredY: parseFloat(r.getAttribute("y")),
+            finalStroke: r.getAttribute("stroke"),
             finalTransform: r.getAttribute("transform"),
-            curTime: anim.getCurrentTime()
+            midFill,
+            restoredColor: hrefTarget.getAttribute("fill"),
+            curTime: animFreeze.getCurrentTime()
           };
         })()"#,
         true,
     );
     assert_eq!(res["typesOk"], true, "res={res}");
-    assert_eq!(res["targetOk"], true, "res={res}");
-    assert!((res["dur"].as_f64().unwrap_or(0.0) - 0.1).abs() < 0.01, "res={res}");
-    assert!((res["finalX"].as_f64().unwrap_or(0.0) - 110.0).abs() < 1.0, "res={res}");
-    assert_eq!(res["finalFill"], "green", "res={res}");
+    assert_eq!(res["parentTargetOk"], true, "res={res}");
+    assert_eq!(res["hrefTargetOk"], true, "href=#hrefTarget must resolve: {res}");
+    assert!((res["dur"].as_f64().unwrap_or(0.0) - 0.08).abs() < 0.01, "res={res}");
+    assert!((res["finalX"].as_f64().unwrap_or(0.0) - 110.0).abs() < 1.0, "freeze must hold 110: {res}");
+    assert!((res["restoredY"].as_f64().unwrap_or(0.0) - 10.0).abs() < 0.5, "fill=remove must restore base y=10: {res}");
+    assert_eq!(res["finalStroke"], "green", "res={res}");
     assert_eq!(res["finalTransform"], "translate(50 20)", "res={res}");
-}
-
-#[test]
-fn pass8c_scroll_driven_animations_css_and_timelines() {
-    let html = r#"<!doctype html><html><head><style>
-      #scroller { width: 200px; height: 200px; overflow-y: scroll; scroll-timeline-name: --sc; }
-      #spacer { height: 1200px; position: relative; }
-      #subject { position: absolute; top: 400px; height: 100px; width: 100px; view-timeline-name: --vt; }
-      #anim { animation-timeline: scroll(); animation-range: entry 0% cover 100%; }
-    </style></head><body>
-      <div id="scroller"><div id="spacer"><div id="subject"></div></div></div>
-      <div id="anim"></div>
-    </body></html>"#;
-    let harness = LiveServoHarness::start(html);
-    let res = harness.eval_js(
-        1,
-        r#"(() => {
-          const scroller = document.getElementById("scroller");
-          const subject = document.getElementById("subject");
-          const st = new ScrollTimeline({ source: scroller, axis: "block" });
-          const vt = new ViewTimeline({ subject, axis: "block" });
-
-          scroller.scrollTop = 0;
-          const t0 = st.currentTime;
-          const v0 = vt.currentTime;
-
-          const maxScroll = scroller.scrollHeight - scroller.clientHeight;
-          scroller.scrollTop = maxScroll / 2;
-          const t50 = st.currentTime;
-          const v50 = vt.currentTime;
-
-          scroller.scrollTop = maxScroll;
-          const t100 = st.currentTime;
-          const v100 = vt.currentTime;
-
-          return {
-            supportsScroll: CSS.supports("animation-timeline", "scroll()"),
-            supportsView: CSS.supports("animation-timeline", "view()"),
-            supportsScrollName: CSS.supports("scroll-timeline-name", "--sc"),
-            supportsViewName: CSS.supports("view-timeline-name", "--vt"),
-            supportsRange: CSS.supports("animation-range", "entry 0% cover 100%"),
-            sourceMatch: st.source === scroller,
-            subjectMatch: vt.subject === subject,
-            axis: st.axis,
-            startOffset: vt.startOffset,
-            endOffset: vt.endOffset,
-            t0, t50, t100,
-            v0, v50, v100
-          };
-        })()"#,
-        false,
-    );
-    assert_eq!(res["supportsScroll"], true, "res={res}");
-    assert_eq!(res["supportsView"], true, "res={res}");
-    assert_eq!(res["supportsScrollName"], true, "res={res}");
-    assert_eq!(res["supportsViewName"], true, "res={res}");
-    assert_eq!(res["supportsRange"], true, "res={res}");
-    assert_eq!(res["sourceMatch"], true, "res={res}");
-    assert_eq!(res["subjectMatch"], true, "res={res}");
-    assert_eq!(res["axis"], "block", "res={res}");
-    assert!((res["t0"].as_f64().unwrap_or(-1.0) - 0.0).abs() < 1.0, "res={res}");
-    assert!((res["t50"].as_f64().unwrap_or(-1.0) - 50.0).abs() < 2.0, "res={res}");
-    assert!((res["t100"].as_f64().unwrap_or(-1.0) - 100.0).abs() < 1.0, "res={res}");
     assert!(
-        res["v100"].as_f64().unwrap_or(0.0) > res["v0"].as_f64().unwrap_or(0.0),
-        "ViewTimeline currentTime must advance as container scrolls past subject: {res}"
+        res["midFill"].as_str().unwrap_or("").starts_with("rgb("),
+        "color animation should interpolate smoothly to rgb(...): {res}"
+    );
+    assert_eq!(
+        res["restoredColor"], "#ff0000",
+        "fill=remove must restore original #ff0000 color: {res}"
     );
 }
 
@@ -417,11 +227,8 @@ fn pass8c_stylo_deep_dom_stack_size_8mb() {
 
 #[test]
 fn pass8c_dark_mode_unstyled_page_uses_light_canvas_text_contrast() {
-    // Plain unstyled HTML (NO <meta name="color-scheme">, NO CSS color/background), matching
-    // the exact Dark Mode contrast regression from #275/#276.
     let html = r#"<!doctype html><html><head><title>Warmup</title></head><body><p id="p">Engine bootstrap ready.</p><p id="darkOpt" style="color-scheme: light dark; color: CanvasText; background: Canvas;">Opted-in dark</p></body></html>"#;
     let harness = LiveServoHarness::start_with_theme(html, browser_core::ResolvedTheme::Dark);
-
     let res = harness.eval_js(
         1,
         r#"(() => {
@@ -436,13 +243,10 @@ fn pass8c_dark_mode_unstyled_page_uses_light_canvas_text_contrast() {
         false,
     );
     assert_eq!(res["prefersDark"], true, "WebView should report prefers-color-scheme: dark: {res}");
-    // Unstyled <p> without `color-scheme: dark` MUST resolve CanvasText to dark/black (`rgb(0, 0, 0)`),
-    // NOT light grey `rgb(232, 232, 232)` on a white canvas!
     assert_eq!(
         res["pColor"], "rgb(0, 0, 0)",
         "unstyled page in Dark Mode must keep black text on white canvas (>=21:1 contrast): {res}"
     );
-    // Opted-in `color-scheme: light dark` element MUST still receive dark Canvas + light CanvasText!
     assert_eq!(res["darkOptColor"], "rgb(232, 232, 232)", "res={res}");
     assert_eq!(res["darkOptBg"], "rgb(30, 30, 30)", "res={res}");
 }

@@ -332,9 +332,9 @@ async fn http3_get_post_adblock_and_clearurls_end_to_end() {
         }
     }
 
-    // `Alt-Svc` header from the H3 response was recorded in the container-partitioned cache!
+    // `Alt-Svc` header from the H3 response was recorded in the `(container, site)` cache!
     assert_eq!(
-        alt_svc.lookup_h3_endpoint(&container, "https", "localhost", h3_port),
+        alt_svc.lookup_h3_endpoint(&container, "localhost", "https", "localhost", h3_port),
         Some(("localhost".to_owned(), h3_port))
     );
 
@@ -434,6 +434,7 @@ async fn happy_eyeballs_h3_failure_falls_back_to_tcp_http1_and_records_cooldown(
     // Advertise H3 on the TCP-only port (where no UDP/QUIC listener exists).
     alt_svc.record_header(
         &container,
+        "localhost",
         "https",
         "localhost",
         tcp_port,
@@ -488,11 +489,53 @@ async fn happy_eyeballs_h3_failure_falls_back_to_tcp_http1_and_records_cooldown(
     }
 
     // Cooldown must now be active so subsequent requests skip QUIC immediately.
-    assert!(alt_svc.is_h3_in_cooldown(&container, "https", "localhost", tcp_port));
+    assert!(alt_svc.is_h3_in_cooldown(&container, "localhost", "https", "localhost", tcp_port));
     assert_eq!(
-        alt_svc.lookup_h3_endpoint(&container, "https", "localhost", tcp_port),
+        alt_svc.lookup_h3_endpoint(&container, "localhost", "https", "localhost", tcp_port),
         None
     );
+
+    // P1-8: Non-idempotent POST must NEVER replay over TCP when H3 fails!
+    let alt_svc_post = Arc::new(AltSvcCache::new());
+    alt_svc_post.record_header(
+        &container,
+        "localhost",
+        "https",
+        "localhost",
+        tcp_port,
+        &format!(r#"h3=":{tcp_port}"; ma=300"#),
+    );
+    let post_client = UnifiedHttpClient::new(
+        build_test_broker(),
+        Arc::clone(&alt_svc_post),
+        UnifiedHttpConfig {
+            extra_root_certs: vec![cert.cert_der.clone()],
+            h3_connect_timeout: Duration::from_millis(200),
+            request_timeout: Duration::from_millis(500),
+            ..UnifiedHttpConfig::default()
+        },
+    )
+    .expect("create POST client");
+    let post_res = post_client
+        .fetch(&UnifiedFetchRequest {
+            method: "POST".to_owned(),
+            url: format!("https://localhost:{tcp_port}/no-replay"),
+            headers: Vec::new(),
+            body: b"charge-card-once".to_vec(),
+            container_id: container.clone(),
+            tab_id: TabId::new(),
+            resource_kind: ResourceKind::XhrFetch,
+            source_url: None,
+            top_level_url: None,
+            is_main_frame: false,
+            prefer_h3: true,
+        })
+        .await;
+    assert!(
+        post_res.is_err(),
+        "expected non-idempotent POST not to replay over TCP, got {post_res:?}"
+    );
+    assert!(alt_svc_post.is_h3_in_cooldown(&container, "localhost", "https", "localhost", tcp_port));
 
     tcp_handle.abort();
 }
@@ -625,6 +668,7 @@ async fn net_ipc_unix_socket_end_to_end_inline_shm_blocked_webtransport_and_zero
                 connect_timeout: Duration::from_secs(5),
             },
             prefer_h3: true,
+            bound_container_id: None,
         },
     )
     .expect("start_net_ipc_server");
@@ -744,6 +788,40 @@ async fn net_ipc_unix_socket_end_to_end_inline_shm_blocked_webtransport_and_zero
             other => panic!("expected WtDatagram echo, got {other:?}"),
         }
 
+        // P1-14: Immediate WtStreamOpen + WtStreamData back-to-back must NOT drop data!
+        conn.send(&NetIpcMessage::WtStreamOpen {
+            session_id: 42,
+            stream_id: 7,
+            bidirectional: true,
+        })
+        .expect("send WtStreamOpen");
+        conn.send(&NetIpcMessage::WtStreamData {
+            session_id: 42,
+            stream_id: 7,
+            data: b"immediate-bidi-payload".to_vec(),
+            fin: true,
+        })
+        .expect("send WtStreamData");
+
+        let mut bi_collected = Vec::new();
+        loop {
+            match conn.recv().expect("recv WtStreamData").expect("some msg") {
+                NetIpcMessage::WtStreamData {
+                    session_id: 42,
+                    stream_id: 7,
+                    data,
+                    fin,
+                } => {
+                    bi_collected.extend_from_slice(&data);
+                    if fin {
+                        break;
+                    }
+                }
+                other => panic!("expected WtStreamData echo, got {other:?}"),
+            }
+        }
+        assert_eq!(bi_collected, b"bi-echo:immediate-bidi-payload");
+
         conn.send(&NetIpcMessage::WtClose {
             session_id: 42,
             code: 0,
@@ -771,5 +849,284 @@ async fn net_ipc_unix_socket_end_to_end_inline_shm_blocked_webtransport_and_zero
     server.shutdown();
     h3_handle.abort();
     wt_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn fable_hardening_bound_container_fetch_cancel_body_cap_and_html_encoding() {
+    // Plain HTTP/1.1 test server exposing:
+    // - `/oversized`: streams 16 KiB (used to verify incremental body cap at 4 KiB -> P1-6)
+    // - `/gzip-html`: returns raw gzip bytes with `Content-Encoding: gzip` (must NOT be filtered -> P1-7)
+    // - `/plain-html`: returns uncompressed HTML with `<a ping="https://t.test">` (filtered + Content-Length updated -> P1-7)
+    // - `/slow`: sleeps 5 seconds (used to verify FetchCancel aborts immediately -> P1-5)
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind plain http server");
+    let http_port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let Ok(n) = tcp.read(&mut req_buf).await else {
+                    return;
+                };
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                match path {
+                    "/oversized" => {
+                        let body = vec![b'A'; 16 * 1024];
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = tcp.write_all(head.as_bytes()).await;
+                        let _ = tcp.write_all(&body).await;
+                    }
+                    "/gzip-html" => {
+                        let fake_gzip: &[u8] = &[0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd];
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            fake_gzip.len()
+                        );
+                        let _ = tcp.write_all(head.as_bytes()).await;
+                        let _ = tcp.write_all(fake_gzip).await;
+                    }
+                    "/plain-html" => {
+                        let html = b"<html><body><a href=\"/ok\" ping=\"https://tracker.test\">hi</a></body></html>";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            html.len()
+                        );
+                        let _ = tcp.write_all(head.as_bytes()).await;
+                        let _ = tcp.write_all(html).await;
+                    }
+                    "/slow" => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let _ = tcp
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow")
+                            .await;
+                    }
+                    _ => {
+                        let _ = tcp
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                    }
+                }
+                let _ = tcp.shutdown().await;
+            });
+        }
+    });
+
+    let broker = build_test_broker();
+    let alt_svc = Arc::new(AltSvcCache::new());
+    let client = UnifiedHttpClient::new(
+        Arc::clone(&broker),
+        Arc::clone(&alt_svc),
+        UnifiedHttpConfig {
+            max_response_body_bytes: 4096,
+            ..UnifiedHttpConfig::default()
+        },
+    )
+    .expect("create client");
+    let container = ContainerId::default_container();
+
+    // P1-6: Oversized HTTP/1.1 response is rejected incrementally at 4 KiB cap.
+    let oversized = client
+        .fetch(&UnifiedFetchRequest {
+            method: "GET".to_owned(),
+            url: format!("http://127.0.0.1:{http_port}/oversized"),
+            headers: Vec::new(),
+            body: Vec::new(),
+            container_id: container.clone(),
+            tab_id: TabId::new(),
+            resource_kind: ResourceKind::XhrFetch,
+            source_url: None,
+            top_level_url: None,
+            is_main_frame: false,
+            prefer_h3: false,
+        })
+        .await;
+    assert!(
+        oversized.is_err(),
+        "expected oversized response to be rejected, got {oversized:?}"
+    );
+
+    // P1-7: Compressed `Content-Encoding: gzip` HTML is passed through untouched.
+    let gzip_out = client
+        .fetch(&UnifiedFetchRequest {
+            method: "GET".to_owned(),
+            url: format!("http://127.0.0.1:{http_port}/gzip-html"),
+            headers: Vec::new(),
+            body: Vec::new(),
+            container_id: container.clone(),
+            tab_id: TabId::new(),
+            resource_kind: ResourceKind::Document,
+            source_url: None,
+            top_level_url: None,
+            is_main_frame: true,
+            prefer_h3: false,
+        })
+        .await
+        .expect("gzip html fetch");
+    match gzip_out {
+        UnifiedFetchOutcome::Response { body, .. } => {
+            assert_eq!(body, vec![0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd]);
+        }
+        other => panic!("expected response, got {other:?}"),
+    }
+
+    // P1-7: Uncompressed HTML is filtered and Content-Length is updated to exact filtered length.
+    let plain_out = client
+        .fetch(&UnifiedFetchRequest {
+            method: "GET".to_owned(),
+            url: format!("http://127.0.0.1:{http_port}/plain-html"),
+            headers: Vec::new(),
+            body: Vec::new(),
+            container_id: container.clone(),
+            tab_id: TabId::new(),
+            resource_kind: ResourceKind::Document,
+            source_url: None,
+            top_level_url: None,
+            is_main_frame: true,
+            prefer_h3: false,
+        })
+        .await
+        .expect("plain html fetch");
+    match plain_out {
+        UnifiedFetchOutcome::Response { headers, body, .. } => {
+            let text = String::from_utf8(body.clone()).expect("utf8");
+            assert!(!text.contains("ping="), "expected ping attribute stripped: {text}");
+            let cl = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .map(|(_, v)| v.as_str());
+            assert_eq!(cl, Some(body.len().to_string().as_str()));
+        }
+        other => panic!("expected response, got {other:?}"),
+    }
+
+    // P1-3 (broker-bound container_id) + P1-5 (FetchCancel aborts in-flight fetch).
+    let cert = generate_ephemeral_localhost_cert();
+    let (h3_port, h3_handle) = spawn_h3_test_server(&cert).await;
+    let bound_container = ContainerId::work();
+    let spoofed_container = ContainerId::personal();
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("damascus-fable-ipc-{}-{unique}", std::process::id()));
+    let sock_path = tmp_dir.join("net.sock");
+
+    let mut server = PrivacyBroker::start_net_ipc_server(
+        Arc::clone(&broker),
+        sock_path.clone(),
+        tokio::runtime::Handle::current(),
+        NetIpcServerConfig {
+            http: UnifiedHttpConfig {
+                extra_root_certs: vec![cert.cert_der.clone()],
+                ..UnifiedHttpConfig::default()
+            },
+            webtransport: WebTransportConfig {
+                extra_root_certs: vec![cert.cert_der.clone()],
+                connect_timeout: Duration::from_secs(5),
+            },
+            prefer_h3: true,
+            bound_container_id: Some(bound_container.clone()),
+        },
+    )
+    .expect("start_net_ipc_server");
+
+    let sock_for_client = sock_path.clone();
+    let spoofed_clone = spoofed_container.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut conn = NetIpcConnection::connect(&sock_for_client).expect("connect");
+
+        // Send a request claiming `spoofed_container`; broker MUST bind it to `bound_container`.
+        let res = conn
+            .fetch_blocking(NetFetchRequest {
+                request_id: 100,
+                tab_id: TabId::new(),
+                container_id: spoofed_clone.clone(),
+                method: "GET".to_owned(),
+                url: format!("https://localhost:{h3_port}/bound-check"),
+                headers: Vec::new(),
+                top_level_url: None,
+                resource_kind: ResourceKind::XhrFetch,
+                is_main_frame: false,
+                body: Vec::new(),
+            })
+            .expect("fetch");
+        assert!(matches!(res, NetFetchResult::Response { .. }));
+
+        // P1-5: Start slow request 200, immediately send FetchCancel { request_id: 200 },
+        // then send fast request 201 and assert 201 completes quickly without waiting 5s!
+        conn.send(&NetIpcMessage::FetchStart(NetFetchRequest {
+            request_id: 200,
+            tab_id: TabId::new(),
+            container_id: spoofed_clone.clone(),
+            method: "GET".to_owned(),
+            url: format!("http://127.0.0.1:{http_port}/slow"),
+            headers: Vec::new(),
+            top_level_url: None,
+            resource_kind: ResourceKind::XhrFetch,
+            is_main_frame: false,
+            body: Vec::new(),
+        }))
+        .expect("send slow");
+        conn.send(&NetIpcMessage::FetchCancel { request_id: 200 })
+            .expect("send cancel");
+
+        let started = std::time::Instant::now();
+        let fast = conn
+            .fetch_blocking(NetFetchRequest {
+                request_id: 201,
+                tab_id: TabId::new(),
+                container_id: spoofed_clone,
+                method: "GET".to_owned(),
+                url: format!("http://127.0.0.1:{http_port}/fast"),
+                headers: Vec::new(),
+                top_level_url: None,
+                resource_kind: ResourceKind::XhrFetch,
+                is_main_frame: false,
+                body: Vec::new(),
+            })
+            .expect("fast fetch after cancel");
+        assert!(matches!(fast, NetFetchResult::Response { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "fast request after FetchCancel took {:?}",
+            started.elapsed()
+        );
+    })
+    .await
+    .expect("client joined");
+
+    // Verify Alt-Svc was recorded under `bound_container`, NOT `spoofed_container`!
+    assert_eq!(
+        server
+            .alt_svc()
+            .lookup_h3_endpoint(&bound_container, "localhost", "https", "localhost", h3_port),
+        Some(("localhost".to_owned(), h3_port))
+    );
+    assert_eq!(
+        server.alt_svc().lookup_h3_endpoint(
+            &spoofed_container,
+            "localhost",
+            "https",
+            "localhost",
+            h3_port
+        ),
+        None
+    );
+
+    server.shutdown();
+    h3_handle.abort();
+    server_task.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -10,7 +10,7 @@ use browser_core::{
 use browser_ipc::{
     EngineControlServer, EngineToShell, PrivacyControlServer, ShellControlChannel, ShellToEngine,
 };
-use privacy_broker::{PrivacyBroker, PrivacyBrokerProxy};
+use privacy_broker::{NetIpcServerConfig, NetIpcServerHandle, PrivacyBroker, PrivacyBrokerProxy};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -74,6 +74,8 @@ pub struct PrivacyRuntime {
     pub broker: Arc<RwLock<PrivacyBroker>>,
     pub proxy: PrivacyBrokerProxy,
     pub proxy_addr: SocketAddr,
+    net_ipc_handle: Option<NetIpcServerHandle>,
+    net_ipc_dir: Option<tempfile::TempDir>,
     proxy_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     proxy_thread: Option<JoinHandle<()>>,
 }
@@ -112,11 +114,42 @@ impl PrivacyRuntime {
         Self::start_with_broker(Arc::new(RwLock::new(broker)))
     }
 
-    /// Starts the loopback proxy backed by a caller-supplied `Arc<RwLock<PrivacyBroker>>`.
+    /// Starts the loopback proxy backed by a caller-supplied `Arc<RwLock<PrivacyBroker>>`,
+    /// alongside the unified `0600` Unix-socket `net_ipc` server (with graceful fallback).
     pub fn start_with_broker(broker: Arc<RwLock<PrivacyBroker>>) -> Result<Self> {
-        let (addr_tx, addr_rx) = mpsc::channel::<Result<(PrivacyBrokerProxy, SocketAddr)>>();
+        let net_ipc_dir = match tempfile::Builder::new()
+            .prefix("damascus-net-ipc-")
+            .tempdir()
+        {
+            Ok(dir) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        dir.path(),
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+                Some(dir)
+            }
+            Err(err) => {
+                warn!(
+                    ?err,
+                    "failed to create 0700 runtime directory for PrivacyBroker net_ipc socket"
+                );
+                None
+            }
+        };
+        let net_ipc_socket_target = net_ipc_dir
+            .as_ref()
+            .map(|dir| dir.path().join("net-ipc.sock"));
+
+        type ProxyInitResult =
+            Result<(PrivacyBrokerProxy, SocketAddr, Option<NetIpcServerHandle>)>;
+        let (addr_tx, addr_rx) = mpsc::channel::<ProxyInitResult>();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let broker_for_proxy = Arc::clone(&broker);
+        let broker_for_net_ipc = Arc::clone(&broker);
 
         let proxy_thread = thread::Builder::new()
             .name("privacy-broker-proxy".into())
@@ -136,7 +169,31 @@ impl PrivacyRuntime {
                 rt.block_on(async move {
                     match PrivacyBrokerProxy::start_handle(broker_for_proxy).await {
                         Ok((proxy, addr, inner_shutdown)) => {
-                            let _ = addr_tx.send(Ok((proxy, addr)));
+                            let net_ipc_handle = net_ipc_socket_target.and_then(|sock_path| {
+                                match PrivacyBroker::start_net_ipc_server(
+                                    Arc::clone(&broker_for_net_ipc),
+                                    sock_path.clone(),
+                                    tokio::runtime::Handle::current(),
+                                    NetIpcServerConfig::default(),
+                                ) {
+                                    Ok(handle) => {
+                                        info!(
+                                            socket = %handle.socket_path().display(),
+                                            "PrivacyBroker unified net_ipc server started"
+                                        );
+                                        Some(handle)
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            ?err,
+                                            socket = %sock_path.display(),
+                                            "failed to start PrivacyBroker net_ipc server; falling back to HTTP proxy"
+                                        );
+                                        None
+                                    }
+                                }
+                            });
+                            let _ = addr_tx.send(Ok((proxy, addr, net_ipc_handle)));
                             let _ = (&mut stop_rx).await;
                             let _ = inner_shutdown.send(());
                         }
@@ -148,7 +205,7 @@ impl PrivacyRuntime {
             })
             .context("failed to spawn privacy-broker-proxy thread")?;
 
-        let (proxy, proxy_addr) = addr_rx
+        let (proxy, proxy_addr, net_ipc_handle) = addr_rx
             .recv()
             .context("privacy-broker-proxy thread exited before binding")??;
 
@@ -158,9 +215,19 @@ impl PrivacyRuntime {
             broker,
             proxy,
             proxy_addr,
+            net_ipc_handle,
+            net_ipc_dir,
             proxy_shutdown_tx: Some(stop_tx),
             proxy_thread: Some(proxy_thread),
         })
+    }
+
+    /// Returns the active `0600` Unix-socket path for the unified `net_ipc` server, if started.
+    #[must_use]
+    pub fn net_ipc_socket_path(&self) -> Option<&Path> {
+        self.net_ipc_handle
+            .as_ref()
+            .map(NetIpcServerHandle::socket_path)
     }
 
     /// Binds (or returns the existing) isolated loopback proxy address dedicated to `container_id`.
@@ -172,6 +239,8 @@ impl PrivacyRuntime {
 
 impl Drop for PrivacyRuntime {
     fn drop(&mut self) {
+        // Shut down the net_ipc accept loop and unlink the socket while the proxy Tokio runtime is alive.
+        drop(self.net_ipc_handle.take());
         if let Ok(guard) = self.broker.read() {
             let _ = guard.flush_dns_cache();
         }
@@ -181,6 +250,7 @@ impl Drop for PrivacyRuntime {
         if let Some(handle) = self.proxy_thread.take() {
             let _ = handle.join();
         }
+        drop(self.net_ipc_dir.take());
     }
 }
 
@@ -223,6 +293,7 @@ pub fn wake_channel() -> (WakeTx, WakeRx) {
 }
 
 /// Parameters for spawning an out-of-process renderer daemon.
+#[derive(Clone)]
 pub struct EngineSpawnConfig {
     pub selection: EngineSelection,
     pub container_id: ContainerId,
@@ -233,6 +304,7 @@ pub struct EngineSpawnConfig {
     pub profile_dir: Option<PathBuf>,
     pub privacy_broker: Option<Arc<RwLock<PrivacyBroker>>>,
     pub privacy_proxy_addr: Option<SocketAddr>,
+    pub net_ipc_socket_path: Option<PathBuf>,
     pub wake_tx: Option<WakeTx>,
 }
 
@@ -251,6 +323,19 @@ pub struct EngineProcess {
     privacy_thread: Option<JoinHandle<()>>,
     privacy_connected: Arc<AtomicBool>,
     ephemeral_dir: Option<tempfile::TempDir>,
+}
+
+fn apply_net_ipc_socket_to_command(
+    cmd: &mut Command,
+    selection: EngineSelection,
+    socket_path: Option<&Path>,
+) {
+    if selection == EngineSelection::Servo
+        && let Some(path) = socket_path
+    {
+        cmd.arg("--net-ipc-socket").arg(path);
+        cmd.env("DAMASCUS_NET_IPC_SOCKET", path);
+    }
 }
 
 fn should_enable_sandbox() -> bool {
@@ -500,6 +585,29 @@ impl EngineProcess {
     }
 
     pub(crate) fn spawn_with_audio_mute(cfg: EngineSpawnConfig, mute_audio: bool) -> Result<Self> {
+        let can_retry_without_net_ipc_flag =
+            cfg.selection == EngineSelection::Servo && cfg.net_ipc_socket_path.is_some();
+        match Self::spawn_with_audio_mute_inner(cfg.clone(), mute_audio, true) {
+            Ok(proc) => Ok(proc),
+            Err(err)
+                if can_retry_without_net_ipc_flag
+                    && err.to_string().contains("exited prematurely") =>
+            {
+                warn!(
+                    ?err,
+                    "servo-host exited prematurely with --net-ipc-socket; retrying with DAMASCUS_NET_IPC_SOCKET env only for binary compatibility"
+                );
+                Self::spawn_with_audio_mute_inner(cfg, mute_audio, false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn spawn_with_audio_mute_inner(
+        cfg: EngineSpawnConfig,
+        mute_audio: bool,
+        pass_net_ipc_flag: bool,
+    ) -> Result<Self> {
         let EngineSpawnConfig {
             selection,
             container_id,
@@ -510,6 +618,7 @@ impl EngineProcess {
             profile_dir,
             privacy_broker,
             privacy_proxy_addr,
+            net_ipc_socket_path,
             wake_tx,
         } = cfg;
         let control_server = EngineControlServer::bind()?;
@@ -629,6 +738,13 @@ impl EngineProcess {
             if selection == EngineSelection::Servo {
                 cmd.arg("--privacy-proxy").arg(addr.to_string());
             }
+        }
+        if pass_net_ipc_flag {
+            apply_net_ipc_socket_to_command(&mut cmd, selection, net_ipc_socket_path.as_deref());
+        } else if selection == EngineSelection::Servo
+            && let Some(path) = net_ipc_socket_path.as_deref()
+        {
+            cmd.env("DAMASCUS_NET_IPC_SOCKET", path);
         }
 
         info!(
@@ -1096,6 +1212,10 @@ impl EngineSupervisor {
                     profile_dir: self.profile_dir.clone(),
                     privacy_broker: Some(Arc::clone(&self.privacy.broker)),
                     privacy_proxy_addr: Some(container_proxy_addr),
+                    net_ipc_socket_path: self
+                        .privacy
+                        .net_ipc_socket_path()
+                        .map(Path::to_path_buf),
                     wake_tx: Some(self.wake_tx.clone()),
                 },
                 self.mute_audio,
@@ -1666,5 +1786,59 @@ mod tests {
         // Intentional shutdown (`stop == true`) is NOT misclassified as a crash.
         stop.store(true, Ordering::Release);
         assert!(proc.check_crashed().is_none());
+    }
+
+    #[test]
+    fn privacy_runtime_starts_net_ipc_0600_socket_and_propagates_to_servo_cmd() {
+        let rt = PrivacyRuntime::start_default().expect("PrivacyRuntime should start");
+        let sock_path = rt
+            .net_ipc_socket_path()
+            .expect("PrivacyRuntime must start net_ipc Unix socket")
+            .to_path_buf();
+        assert!(sock_path.exists(), "net_ipc socket file must exist");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(sock_mode, 0o600, "net_ipc socket must be 0600");
+            let parent_mode = std::fs::metadata(sock_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o700, "net_ipc runtime dir must be 0700");
+        }
+
+        let mut servo_cmd = Command::new("servo-host");
+        apply_net_ipc_socket_to_command(&mut servo_cmd, EngineSelection::Servo, Some(&sock_path));
+        let args: Vec<&std::ffi::OsStr> = servo_cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("--net-ipc-socket"),
+                sock_path.as_os_str(),
+            ]
+        );
+        let has_env = servo_cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("DAMASCUS_NET_IPC_SOCKET")
+                && v == Some(sock_path.as_os_str())
+        });
+        assert!(has_env, "DAMASCUS_NET_IPC_SOCKET env must be set");
+
+        let mut test_renderer_cmd = Command::new("engine-host");
+        apply_net_ipc_socket_to_command(
+            &mut test_renderer_cmd,
+            EngineSelection::TestRenderer,
+            Some(&sock_path),
+        );
+        assert!(test_renderer_cmd.get_args().next().is_none());
+        assert!(test_renderer_cmd.get_envs().next().is_none());
+
+        drop(rt);
+        assert!(
+            !sock_path.exists(),
+            "net_ipc socket must be cleaned up on PrivacyRuntime drop"
+        );
     }
 }

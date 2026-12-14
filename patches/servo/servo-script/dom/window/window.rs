@@ -1653,11 +1653,6 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         self.Document().history(cx)
     }
 
-    /// <https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation>
-    fn Navigation(&self, cx: &mut JSContext) -> DomRoot<Navigation> {
-        self.navigation.or_init(|| Navigation::new(cx, self))
-    }
-
     /// <https://w3c.github.io/IndexedDB/#factory-interface>
     fn IndexedDB(&self, cx: &mut JSContext) -> DomRoot<IDBFactory> {
         self.upcast::<GlobalScope>().ensure_indexeddb_factory(cx)

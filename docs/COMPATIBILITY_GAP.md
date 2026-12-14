@@ -1,6 +1,6 @@
 # Web Standards Completeness Gap Audit (Damascus vs. Safari, Firefox & Chrome)
 
-- **Generated (UTC):** `2026-12-14T01:45:14Z`
+- **Generated (UTC):** `2026-12-14T02:43:21Z`
 - **Command:** `python3 scripts/compat_audit.py` (offline deterministic `http://localhost:<port>`, strictly muted across all 4 browsers)
 - **Total Conformance Probes:** **157** concrete behavioral & capability checks across **14 categories** (`/compat_main.html` + COOP/COEP `/compat_isolated.html`)
 
@@ -8,14 +8,14 @@
 
 | Browser | Pass | Partial | Fail / Timeout | Total | Pass Rate | User-Agent |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **Damascus (Servo)** | 153 | 1 | 3 | 157 | **97.5%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0` |
+| **Damascus (Servo)** | 150 | 1 | 6 | 157 | **95.5%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0` |
 | **Safari (WebKit)** | 150 | 1 | 6 | 157 | **95.5%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15` |
 | **Firefox (Gecko)** | 153 | 0 | 4 | 157 | **97.5%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) Gecko/20100101 Firefox/153.0` |
 | **Chrome (Blink)** | 155 | 0 | 2 | 157 | **98.7%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36` |
 
 ### Headline Gap Summary
-- **3-of-3 Incumbent Baseline Parity Gap** (Safari + Firefox + Chrome all `PASS`, Damascus `FAIL`/`PARTIAL`): **4 probes** (**0 P0 Daily-Driver Blockers**, **3 P1 Modern Baseline**, **1 P2 Niche**).
-- **2-of-3 Incumbent Gap** (2 of Safari/Firefox/Chrome `PASS`, Damascus `FAIL`/`PARTIAL`): **0 probes** (**0 P0**, **0 P1**).
+- **3-of-3 Incumbent Baseline Parity Gap** (Safari + Firefox + Chrome all `PASS`, Damascus `FAIL`/`PARTIAL`): **6 probes** (**0 P0 Daily-Driver Blockers**, **3 P1 Modern Baseline**, **3 P2 Niche**).
+- **2-of-3 Incumbent Gap** (2 of Safari/Firefox/Chrome `PASS`, Damascus `FAIL`/`PARTIAL`): **1 probes** (**0 P0**, **0 P1**).
 
 ## 2. Per-Category Conformance Matrix (`PASS / PARTIAL / FAIL`)
 
@@ -24,7 +24,7 @@
 | 1. HTML5, Forms, Popovers & Dialogs | 12 | **100%** (12/0/0) | **100%** (12/0/0) | **100%** (12/0/0) | **100%** (12/0/0) |
 | 2. DOM, Observers & Web Components | 13 | **100%** (13/0/0) | **92%** (12/0/1) | **100%** (13/0/0) | **100%** (13/0/0) |
 | 3. CSS Layout & Responsive | 12 | **100%** (12/0/0) | **100%** (12/0/0) | **100%** (12/0/0) | **100%** (12/0/0) |
-| 4. Modern CSS, Color & Animations | 14 | **100%** (14/0/0) | **100%** (14/0/0) | **93%** (13/0/1) | **100%** (14/0/0) |
+| 4. Modern CSS, Color & Animations | 14 | **86%** (12/0/2) | **100%** (14/0/0) | **93%** (13/0/1) | **100%** (14/0/0) |
 | 5. Core Web APIs, Fetch & Streams | 14 | **100%** (14/0/0) | **93%** (13/1/0) | **100%** (14/0/0) | **100%** (14/0/0) |
 | 6. JS Built-ins, Intl & Web Crypto | 11 | **100%** (11/0/0) | **91%** (10/0/1) | **100%** (11/0/0) | **100%** (11/0/0) |
 | 7. Storage, Caching & Offline | 10 | **100%** (10/0/0) | **90%** (9/0/1) | **90%** (9/0/1) | **100%** (10/0/0) |
@@ -33,7 +33,7 @@
 | 10. Canvas 2D, SVG & Web Fonts | 9 | **100%** (9/0/0) | **89%** (8/0/1) | **100%** (9/0/0) | **100%** (9/0/0) |
 | 11. 3D Graphics: WebGL & WebGPU | 8 | **100%** (8/0/0) | **100%** (8/0/0) | **100%** (8/0/0) | **100%** (8/0/0) |
 | 12. Real-Time & Networking | 8 | **88%** (7/0/1) | **100%** (8/0/0) | **100%** (8/0/0) | **100%** (8/0/0) |
-| 13. Security, Input, Clipboard & A11y | 16 | **100%** (16/0/0) | **94%** (15/0/1) | **100%** (16/0/0) | **100%** (16/0/0) |
+| 13. Security, Input, Clipboard & A11y | 16 | **94%** (15/0/1) | **94%** (15/0/1) | **100%** (16/0/0) | **100%** (16/0/0) |
 | 14. WebAssembly (WASM) | 11 | **100%** (11/0/0) | **100%** (11/0/0) | **100%** (11/0/0) | **100%** (11/0/0) |
 
 ## 3. P0 Daily-Driver Blockers (0 probes — All 3 Incumbents PASS)
@@ -52,19 +52,23 @@ Modern Baseline features supported by Safari, Firefox, and Chrome that are missi
 | `media.webcodecs` | `media_audio_drm` | **FAIL** | `WebCodecs missing` | Browser video editors, low-latency cloud gaming & streaming | 4. Large Engine Epic (multi-quarter, high rebase cost) |
 | `media.mediarecorder` | `media_audio_drm` | **FAIL** | `missing` | In-browser screen/voice recording (Loom, Slack clips, Discord) | 4. Large Engine Epic (multi-quarter, high rebase cost) |
 
-## 5. P2 Niche / Emerging Gaps (1 probes — All 3 Incumbents PASS)
+## 5. P2 Niche / Emerging Gaps (3 probes — All 3 Incumbents PASS)
 
 Lower-priority or specialized standards supported by all 3 incumbents.
 
 | Probe ID | Category | Damascus | Observed Detail | Real-World Impact | Remediation Bucket |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| `css.view_transitions` | `css_modern` | **FAIL** | `missing` | SPA / MPA native animated page transitions | 4. Large Engine Epic (multi-quarter, high rebase cost) |
 | `net.webtransport` | `realtime_networking` | **FAIL** | `missing` | HTTP/3 QUIC low-latency streams & datagrams | 4. Large Engine Epic (multi-quarter, high rebase cost) |
+| `input.navigation_api` | `security_input_a11y` | **FAIL** | `missing` | Modern SPA History replacement (`window.navigation`) | 4. Large Engine Epic (multi-quarter, high rebase cost) |
 
-## 6. 2-of-3 Incumbent Gaps (0 probes — 2 of Safari/Firefox/Chrome PASS)
+## 6. 2-of-3 Incumbent Gaps (1 probes — 2 of Safari/Firefox/Chrome PASS)
 
 Features where two major engines already ship support (often Chrome + Firefox or Chrome + Safari) and `rust-browser` does not yet pass.
 
-_None — zero gaps in this tier._
+| Probe ID | Category | Damascus | Safari / Firefox / Chrome | Observed Detail | Real-World Impact | Remediation Bucket |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `css.scroll_driven_animations` | `css_modern` | **FAIL** | PASS/FAIL/PASS | `unsupported` | Compositor-driven scroll parallax & reading progress bars | 4. Large Engine Epic (multi-quarter, high rebase cost) |
 
 ## 7. Evidence-Backed Engine Strategy & Servo Patchset Assessment
 
@@ -77,7 +81,7 @@ _None — zero gaps in this tier._
 
 ### Three-Way Engine Strategy Comparison (Measured Data)
 
-Across **157 real behavioral & capability probes**, **Damascus** (Servo) scores **97.5%** vs. **Safari 95.5%**, **Firefox 97.5%**, and **Chrome 98.7%** (**0 P0 Daily-Driver Blockers** where all 3 incumbents pass + **0 P0** where 2 of 3 pass).
+Across **157 real behavioral & capability probes**, **Damascus** (Servo) scores **95.5%** vs. **Safari 95.5%**, **Firefox 97.5%**, and **Chrome 98.7%** (**0 P0 Daily-Driver Blockers** where all 3 incumbents pass + **0 P0** where 2 of 3 pass).
 
 | Strategy | P0 Gaps Closed Quickly | Remaining Unclosed Gaps | Rebase / Maintenance Tax | Verdict |
 | :--- | :--- | :--- | :--- | :--- |
@@ -103,16 +107,21 @@ python3 scripts/compat_audit.py --self-test
 python3 scripts/compat_audit.py --md-out docs/COMPATIBILITY_GAP.md --json-out docs/compat_audit.json
 ```
 
-## 8. Known Rendering / Depth Follow-ups (Pass 9 — Honest Accounting)
+## 8. Known Rendering / Depth Follow-ups & Honest Gating (Post-Fable Remediation)
 
-All 153 passing probes execute real W3C/WHATWG DOM, layout, or media logic backed by behavioral integration tests in `engines/servo-host/tests/`. To keep our engineering accounting 100% transparent, the following deeper rendering/spec edges remain tracked for **Pass 9**:
+Following the independent Claude Fable 5.2 audit (`code-reviews/FABLE_REVIEW_PASS8C_FINDINGS.md`), all 5 previously existence-only probes in `scripts/compat_audit.py` were upgraded to behavioral probes, and incomplete features that could break feature-detecting sites were **honestly gated OFF by default**:
 
-| Area | Current Pass 8C-1 Behavior (Verified) | Pass 9 Depth Follow-up |
+- **Honestly Gated OFF (`FAIL` in this audit — deferred until full engine integration):**
+  - `input.navigation_api` (Fable P1-10): gated OFF until `window.navigation` integrates end-to-end with Servo session history, link clicks, `pushState`, and real loads.
+  - `css.scroll_driven_animations` (Fable P1-11): `layout.css.scroll-driven-animations.enabled` gated OFF until layout/animation compositing actually drives timelines.
+  - `css.view_transitions` (Fable P1-13): gated OFF until WebRender composites `::view-transition-old` / `::view-transition-new` visual snapshots.
+- **Passing Behavioral Probes with Documented Pass 9 Depth Follow-ups:**
+
+| Area | Current Verified Behavior (`PASS`) | Pass 9 Depth Follow-up |
 | :--- | :--- | :--- |
-| **`css.view_transitions`** | Full JS/DOM lifecycle (`startViewTransition`, `updateCallbackDone`/`ready`/`finished` ordering, `skipTransition()` → `AbortError`, `ViewTransitionTypeSet`) + `view-transition-name`/`view-transition-class` | WebRender compositing of `::view-transition-old` / `::view-transition-new` cross-fade snapshot pseudo-elements |
-| **`css.anchor_positioning`** | Live border-box anchor resolution for `anchor-name`, `position-anchor`, `anchor()`, `anchor-size()`, and `position-area` on abspos/fixed fragments | `@position-try` overflow fallback flipping and `calc(anchor(...) + ...)` arithmetic |
-| **`gfx2d.svg_smil`** | `SVGAnimationElement` + `<animate>` / `<animateTransform>` / `<set>` timer-driven attribute & transform interpolation | `<animateMotion>` path-tangent motion (`<mpath>`) and `syncbase` event triggers (`id.end+1s`) |
-| **`media.eme_clearkey`** | End-to-end ISO/IEC 23001-7 `cenc` (AES-128-CTR) fMP4 decryption (`pssh`/`tenc`/`senc`, `encrypted`/`waitingforkey`, GStreamer `appsrc` playback) | `cbcs` pattern encryption and `seig` sample groups |
+| **`css.anchor_positioning`** | Post-layout fragment border-box resolution (`anchor-name`, `position-anchor`, `anchor()`, `anchor-size()`, `position-area`) with zero-cost short-circuit on non-anchored pages | Full layout-time reflow of anchored descendants, `@position-try` overflow fallback flipping, writing-mode `start`/`end`, and `calc(anchor(...) + ...)` |
+| **`gfx2d.svg_smil`** | Timer-driven `<animate>` / `<animateTransform>` / `<set>` with `href`/`xlink:href` target lookup, smooth `#rrggbb`/`rgb()` color interpolation, `fill="freeze"`, and base-value restoration on `fill="remove"` | Non-DOM-mutating animated-value layer (avoiding `MutationObserver` visibility), `<animateMotion>` `<mpath>`, and `syncbase` event triggers |
+| **`media.eme_clearkey`** | End-to-end hardened ISO/IEC 23001-7 `cenc` (AES-128-CTR) fMP4 decryption (`pssh`/`tenc`/`senc`, `encrypted`/`waitingforkey`, bounded `pending_encrypted`, GStreamer `appsrc` playback) | `cbcs` pattern encryption, `seig` sample groups, and routing decryption through `cdm-host` |
 | **`gfx2d.canvas_filter`** | Parse/serialize/invalid-rejection/save-restore + color filters, opacity, and drop-shadow on solid-color `fillRect`/`strokeRect` | `blur()`, `url(#filter)`, and filtering across paths, text, `drawImage`, gradients, and patterns |
 | **`gfx2d.svg_filters`** | Full DOM interfaces (`SVGFilterElement` + filter primitives + `setStdDeviation`) | WebRender paint-pass execution of `filter="url(#f)"` |
 

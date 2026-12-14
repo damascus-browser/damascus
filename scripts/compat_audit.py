@@ -849,10 +849,26 @@ def _build_main_html(ws_url: str) -> bytes:
         return r.height >= 24 && r.height <= 30 ? pass("calc(10px + 1rem)=" + r.height + "px") : fail("got " + r.height);
       }});
 
-    await runProbe("css.anchor_positioning", "css_layout", "P2", "capability",
+    await runProbe("css.anchor_positioning", "css_layout", "P2", "behavioral",
       "CSS-only positioned tooltips & menus (emerging 2025/2026)", () => {{
-        const ok = !!(window.CSS && CSS.supports("anchor-name", "--a") && CSS.supports("position-anchor", "--a"));
-        return ok ? pass("anchor-name + position-anchor supported") : fail("unsupported");
+        const sup = !!(window.CSS && CSS.supports("anchor-name", "--a") && CSS.supports("position-anchor", "--a"));
+        if (!sup) return fail("unsupported");
+        const wrap = document.createElement("div");
+        wrap.style.cssText = "position:relative;width:300px;height:120px;";
+        const anc = document.createElement("div");
+        anc.style.cssText = "position:absolute;left:20px;top:10px;width:80px;height:40px;anchor-name:--audit-a;";
+        const tgt = document.createElement("div");
+        tgt.style.cssText = "position:absolute;position-anchor:--audit-a;left:anchor(right);top:anchor(top);width:50px;height:30px;";
+        wrap.append(anc, tgt);
+        document.body.appendChild(wrap);
+        try {{
+          const ar = anc.getBoundingClientRect();
+          const tr = tgt.getBoundingClientRect();
+          const aligned = ar.width > 0 && Math.abs(tr.left - ar.right) <= 2 && Math.abs(tr.top - ar.top) <= 2;
+          return aligned
+            ? pass("anchor(right)=" + Math.round(tr.left) + "px aligns with anchor.right=" + Math.round(ar.right) + "px")
+            : partial("CSS.supports ok but layout did not position target (target.left=" + Math.round(tr.left) + " vs anchor.right=" + Math.round(ar.right) + ")");
+        }} finally {{ wrap.remove(); }}
       }});
 
     // =========================================================================
@@ -935,15 +951,82 @@ def _build_main_html(ws_url: str) -> bytes:
         return (dur.includes("0.01s") || dur.includes("10ms")) ? pass("transitionDuration=" + dur) : fail("got " + dur);
       }});
 
-    await runProbe("css.view_transitions", "css_modern", "P2", "capability",
-      "SPA / MPA native animated page transitions", () => {{
-        return typeof document.startViewTransition === "function" ? pass("document.startViewTransition present") : fail("missing");
+    await runProbe("css.view_transitions", "css_modern", "P2", "behavioral",
+      "SPA / MPA native animated page transitions", async () => {{
+        if (typeof document.startViewTransition !== "function") return fail("missing");
+        const hasPseudo = !!(window.CSS && CSS.supports("selector(::view-transition-old(root))"));
+        const marker = document.createElement("div");
+        marker.textContent = "before";
+        document.body.appendChild(marker);
+        try {{
+          let cbRan = false;
+          const vt = document.startViewTransition(() => {{
+            cbRan = true;
+            marker.textContent = "after";
+          }});
+          const promisesOk = !!(
+            vt &&
+            vt.updateCallbackDone && typeof vt.updateCallbackDone.then === "function" &&
+            vt.ready && typeof vt.ready.then === "function" &&
+            vt.finished && typeof vt.finished.then === "function"
+          );
+          if (!promisesOk) return fail("ViewTransition missing lifecycle Promises");
+          vt.ready.catch(() => {{}});
+          vt.finished.catch(() => {{}});
+          await Promise.race([
+            vt.updateCallbackDone.catch(() => {{}}),
+            new Promise((r) => setTimeout(r, 300)),
+          ]);
+          try {{ if (typeof vt.skipTransition === "function") vt.skipTransition(); }} catch (_) {{}}
+          const mutated = cbRan && marker.textContent === "after";
+          if (mutated && hasPseudo) return pass("startViewTransition lifecycle + ::view-transition-old(root) ok");
+          if (mutated) return partial("JS lifecycle ok but ::view-transition-old(root) pseudo-element unsupported");
+          return fail("startViewTransition callback did not execute");
+        }} finally {{ marker.remove(); }}
       }});
 
-    await runProbe("css.scroll_driven_animations", "css_modern", "P2", "capability",
-      "Compositor-driven scroll parallax & reading progress bars", () => {{
-        const ok = !!(window.CSS && CSS.supports("animation-timeline", "scroll()"));
-        return ok ? pass("animation-timeline: scroll() supported") : fail("unsupported");
+    await runProbe("css.scroll_driven_animations", "css_modern", "P2", "behavioral",
+      "Compositor-driven scroll parallax & reading progress bars", async () => {{
+        const sup = !!(window.CSS && CSS.supports("animation-timeline", "scroll()"));
+        if (!sup) return fail("unsupported");
+        const st = document.createElement("style");
+        st.textContent =
+          "@keyframes auditScrollFade {{ from {{ opacity: 0; }} to {{ opacity: 1; }} }}" +
+          "#auditScrollTarget {{ width:40px;height:40px;background:#38bdf8;opacity:0;" +
+          "animation: auditScrollFade 1s linear both; animation-timeline: scroll(nearest); }}";
+        const scroller = document.createElement("div");
+        scroller.style.cssText = "position:relative;width:100px;height:100px;overflow-y:scroll;";
+        const spacer = document.createElement("div");
+        spacer.style.cssText = "height:400px;width:100%;";
+        const target = document.createElement("div");
+        target.id = "auditScrollTarget";
+        spacer.appendChild(target);
+        scroller.appendChild(spacer);
+        document.head.appendChild(st);
+        document.body.appendChild(scroller);
+        try {{
+          const waitFrame = () => new Promise((resolve) => {{
+            let done = false;
+            const fin = () => {{ if (!done) {{ done = true; resolve(); }} }};
+            setTimeout(fin, 80);
+            if (typeof requestAnimationFrame === "function") {{
+              requestAnimationFrame(() => requestAnimationFrame(fin));
+            }}
+          }});
+          scroller.scrollTop = 0;
+          await waitFrame();
+          const opStart = parseFloat(getComputedStyle(target).opacity);
+          scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+          await waitFrame();
+          const opEnd = parseFloat(getComputedStyle(target).opacity);
+          if (!Number.isNaN(opStart) && !Number.isNaN(opEnd) && opEnd > opStart + 0.25) {{
+            return pass("scroll-driven opacity " + opStart.toFixed(2) + "->" + opEnd.toFixed(2));
+          }}
+          return partial("CSS.supports ok but scrolling did not advance animation (" + opStart.toFixed(2) + "->" + opEnd.toFixed(2) + ")");
+        }} finally {{
+          scroller.remove();
+          st.remove();
+        }}
       }});
 
     await runProbe("css.starting_style", "css_modern", "P2", "capability",
@@ -1552,12 +1635,64 @@ def _build_main_html(ws_url: str) -> bytes:
           : fail("SVG filter element unsupported");
       }});
 
-    await runProbe("gfx2d.svg_smil", "canvas2d_svg_fonts", "P2", "capability",
-      "Declarative SVG <animate> spinners & vector graphics", () => {{
+    await runProbe("gfx2d.svg_smil", "canvas2d_svg_fonts", "P2", "behavioral",
+      "Declarative SVG <animate> spinners & vector graphics", async () => {{
         const a = document.getElementById("svgAnim");
-        return (typeof window.SVGAnimateElement === "function" && a instanceof SVGAnimateElement)
-          ? pass("SVGAnimateElement ok")
-          : fail("SVG SMIL unsupported");
+        if (typeof window.SVGAnimateElement !== "function" || !(a instanceof SVGAnimateElement)) {{
+          return fail("SVG SMIL unsupported");
+        }}
+        if (typeof a.beginElement !== "function" || typeof a.getSimpleDuration !== "function") {{
+          return partial("SVGAnimateElement present but timing methods missing");
+        }}
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("width", "60");
+        svg.setAttribute("height", "30");
+        const rFreeze = document.createElementNS(ns, "rect");
+        rFreeze.setAttribute("width", "10");
+        rFreeze.setAttribute("height", "10");
+        const aFreeze = document.createElementNS(ns, "animate");
+        aFreeze.setAttribute("attributeName", "width");
+        aFreeze.setAttribute("from", "10");
+        aFreeze.setAttribute("to", "50");
+        aFreeze.setAttribute("dur", "0.04s");
+        aFreeze.setAttribute("fill", "freeze");
+        aFreeze.setAttribute("begin", "indefinite");
+        rFreeze.appendChild(aFreeze);
+
+        const rRemove = document.createElementNS(ns, "rect");
+        rRemove.setAttribute("width", "10");
+        rRemove.setAttribute("height", "10");
+        const aRemove = document.createElementNS(ns, "animate");
+        aRemove.setAttribute("attributeName", "width");
+        aRemove.setAttribute("from", "10");
+        aRemove.setAttribute("to", "50");
+        aRemove.setAttribute("dur", "0.04s");
+        aRemove.setAttribute("fill", "remove");
+        aRemove.setAttribute("begin", "indefinite");
+        rRemove.appendChild(aRemove);
+
+        svg.append(rFreeze, rRemove);
+        document.body.appendChild(svg);
+        try {{
+          const dur = aFreeze.getSimpleDuration();
+          aFreeze.beginElement();
+          aRemove.beginElement();
+          await new Promise((r) => setTimeout(r, 120));
+          const readWidth = (el) => (
+            el.width && el.width.animVal && typeof el.width.animVal.value === "number"
+              ? el.width.animVal.value
+              : parseFloat(el.getAttribute("width") || "0")
+          );
+          const wFreeze = readWidth(rFreeze);
+          const wRemove = readWidth(rRemove);
+          const freezeOk = wFreeze >= 40;
+          const removeOk = Math.abs(wRemove - 10) <= 1;
+          if (dur > 0 && freezeOk && removeOk) {{
+            return pass("SMIL freeze=" + Math.round(wFreeze) + " remove=" + Math.round(wRemove) + " dur=" + dur.toFixed(2) + "s");
+          }}
+          return partial("SMIL dur=" + dur + " freeze=" + Math.round(wFreeze) + " remove=" + Math.round(wRemove));
+        }} finally {{ svg.remove(); }}
       }});
 
     await runProbe("gfx2d.fontface_loading_api", "canvas2d_svg_fonts", "P0", "behavioral",
@@ -1893,9 +2028,47 @@ def _build_main_html(ws_url: str) -> bytes:
         return (vv && typeof vv.width === "number" && vv.width > 0) ? pass("visualViewport=" + Math.round(vv.width) + "x" + Math.round(vv.height)) : fail("visualViewport missing");
       }});
 
-    await runProbe("input.navigation_api", "security_input_a11y", "P2", "capability",
-      "Modern SPA History replacement (`window.navigation`)", () => {{
-        return (window.navigation && typeof window.navigation.navigate === "function") ? pass("window.navigation present") : fail("missing");
+    await runProbe("input.navigation_api", "security_input_a11y", "P2", "behavioral",
+      "Modern SPA History replacement (`window.navigation`)", async () => {{
+        if (!window.navigation || typeof window.navigation.navigate !== "function" || typeof window.navigation.entries !== "function") {{
+          return fail("missing");
+        }}
+        const origUrl = location.pathname + location.search + location.hash;
+        const beforeLen = navigation.entries().length;
+        let eventFired = false;
+        let intercepted = false;
+        const onNav = (e) => {{
+          if (e && e.destination && e.destination.url && e.destination.url.includes("#nav-audit-2")) {{
+            eventFired = true;
+            if (e.canIntercept && typeof e.intercept === "function") {{
+              e.intercept({{ handler: async () => {{ intercepted = true; }} }});
+            }}
+          }}
+        }};
+        navigation.addEventListener("navigate", onNav);
+        try {{
+          history.pushState({{ p: 1 }}, "", "#nav-audit-1");
+          const afterPush = navigation.entries();
+          const pushSynced = afterPush.length > beforeLen && afterPush.some((e) => e && e.url && e.url.includes("#nav-audit-1"));
+          const res = navigation.navigate("#nav-audit-2");
+          if (res && res.committed) res.committed.catch(() => {{}});
+          if (res && res.finished) {{
+            await Promise.race([
+              res.finished.catch(() => {{}}),
+              new Promise((r) => setTimeout(r, 250)),
+            ]);
+          }}
+          if (pushSynced && eventFired && intercepted) {{
+            return pass("pushState synced + navigate/intercept ok");
+          }}
+          if (pushSynced || eventFired) {{
+            return partial("pushSynced=" + pushSynced + " eventFired=" + eventFired + " intercepted=" + intercepted);
+          }}
+          return fail("window.navigation disconnected from history/navigate");
+        }} finally {{
+          navigation.removeEventListener("navigate", onNav);
+          try {{ history.replaceState(null, "", origUrl); }} catch (_) {{}}
+        }}
       }});
 
     await runProbe("a11y.aria_reflection", "security_input_a11y", "P1", "behavioral",

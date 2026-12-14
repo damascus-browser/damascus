@@ -979,7 +979,11 @@ pub fn bind_net_ipc_listener(path: &Path) -> Result<UnixListener> {
         );
     }
     if parent_meta.mode() & 0o077 != 0 {
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        bail!(
+            "net-ipc socket parent '{}' has overly permissive mode {:o} (must be 0700); refusing to chmod existing directory",
+            parent.display(),
+            parent_meta.mode() & 0o777
+        );
     }
 
     match fs::symlink_metadata(path) {
@@ -1524,6 +1528,23 @@ mod tests {
         let file_path = dir.join("not-a-socket");
         fs::write(&file_path, b"x").unwrap();
         assert!(bind_net_ipc_listener(&file_path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_net_ipc_listener_refuses_loose_existing_parent_without_chmod() {
+        let dir = std::env::temp_dir().join(format!("rb-net-ipc-loose-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = dir.join("net.sock");
+        let err = bind_net_ipc_listener(&sock).expect_err("must reject 0755 parent dir");
+        assert!(
+            err.to_string().contains("overly permissive"),
+            "unexpected error: {err}"
+        );
+        // Verify we did NOT mutate the pre-existing directory's permissions!
+        let mode = fs::symlink_metadata(&dir).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o755);
         let _ = fs::remove_dir_all(&dir);
     }
 }

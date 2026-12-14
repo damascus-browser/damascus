@@ -615,3 +615,56 @@ fn pass8b_webgl_lose_context_suppresses_commands_and_restores() {
     let after = res["after"].as_array().expect("after pixel");
     assert_eq!(after[2].as_u64(), Some(255), "restored WebGL should draw blue: {res}");
 }
+
+#[test]
+fn pass8b_cenc_adversarial_malformed_boxes_and_pending_encrypted_quota() {
+    let (clear_init, clear_media) = split_init_and_media(FIXTURE);
+    let enc_init = encrypt_init_segment(&clear_init, &TEST_KID);
+    let enc_media = encrypt_media_segment(&clear_media, &TEST_KEY);
+    let html = page(&enc_init, &enc_media, "");
+    let harness = LiveServoHarness::start(html);
+    let res = harness.eval_js(
+        1,
+        r#"(async () => {
+          const v = document.getElementById("v");
+          const ms = new MediaSource();
+          v.src = URL.createObjectURL(ms);
+          await waitFor(ms, "sourceopen", 5000);
+          const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42C00A"');
+
+          // 1. Append 64-bit box size = u64::MAX (wraparound attack) -> must not hang/crash.
+          const wrapBox = new Uint8Array(48);
+          wrapBox[3] = 1; // size32 == 1 -> 64-bit size follows
+          wrapBox[4] = 0x6d; wrapBox[5] = 0x6f; wrapBox[6] = 0x6f; wrapBox[7] = 0x76; // "moov"
+          for (let i = 8; i < 16; i++) wrapBox[i] = 0xff; // u64::MAX
+          await appendAndWait(sb, wrapBox);
+
+          // 2. Append encrypted init, then repeatedly append encrypted media WITHOUT providing a key
+          //    until the 256-chunk / 32 MiB pending_encrypted cap throws QuotaExceededError.
+          await appendAndWait(sb, b64(INIT_B64));
+          const encChunk = b64(MEDIA_B64);
+          let quotaError = null;
+          let appended = 0;
+          for (let i = 0; i < 270; i++) {
+            try {
+              await appendAndWait(sb, encChunk);
+              appended++;
+            } catch (e) {
+              quotaError = e && e.name ? e.name : String(e);
+              break;
+            }
+          }
+          return { survivedWrap: true, appended, quotaError };
+        })()"#,
+        true,
+    );
+    assert_eq!(res["survivedWrap"], true, "res={res}");
+    assert_eq!(
+        res["quotaError"], "QuotaExceededError",
+        "pending_encrypted must cap at 256 chunks / 32 MiB and throw QuotaExceededError: {res}"
+    );
+    assert!(
+        res["appended"].as_u64().unwrap_or(0) <= 256,
+        "res={res}"
+    );
+}

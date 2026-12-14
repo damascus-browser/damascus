@@ -491,26 +491,21 @@ pub fn parse_jwk_key_set(response_json: &[u8]) -> CdmResult<Vec<([u8; 16], Clear
     Ok(out)
 }
 
-fn increment_cenc_counter(counter: &mut [u8; 16], eight_byte_iv: bool) {
-    if eight_byte_iv {
-        // ISO/IEC 23001-7 §9.2: 8-byte IV uses the low 64 bits as a big-endian block counter.
-        let low = u64::from_be_bytes([
-            counter[8],
-            counter[9],
-            counter[10],
-            counter[11],
-            counter[12],
-            counter[13],
-            counter[14],
-            counter[15],
-        ]);
-        let next = low.wrapping_add(1).to_be_bytes();
-        counter[8..16].copy_from_slice(&next);
-    } else {
-        // 16-byte IV: big-endian 128-bit counter increment (NIST SP 800-38A / ISO 23001-7).
-        let val = u128::from_be_bytes(*counter);
-        *counter = val.wrapping_add(1).to_be_bytes();
-    }
+/// Increments the low 64-bit big-endian block counter in `counter[8..16]` with wraparound,
+/// leaving the upper 64-bit nonce in `counter[0..8]` untouched (ISO/IEC 23001-7 §10.1).
+fn increment_cenc_counter(counter: &mut [u8; 16]) {
+    let low = u64::from_be_bytes([
+        counter[8],
+        counter[9],
+        counter[10],
+        counter[11],
+        counter[12],
+        counter[13],
+        counter[14],
+        counter[15],
+    ]);
+    let next = low.wrapping_add(1).to_be_bytes();
+    counter[8..16].copy_from_slice(&next);
 }
 
 /// Decrypts (or encrypts, since CTR is symmetric) a CENC AES-128-CTR sample with optional subsamples.
@@ -577,7 +572,7 @@ pub fn decrypt_cenc_aes128_ctr(
                 let mut block = aes::Block::from(counter);
                 cipher.encrypt_block(&mut block);
                 keystream.copy_from_slice(&block);
-                increment_cenc_counter(&mut counter, eight_byte_iv);
+                increment_cenc_counter(&mut counter);
                 block_offset = 0;
             }
             dst.push(byte ^ keystream[block_offset]);
@@ -810,5 +805,47 @@ mod tests {
             parse_jwk_key_set(br#"{"keys":[{"kty":"oct","kid":"AQID","k":"EREREREREREREREREREREQ"}]}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cenc_16byte_iv_wraps_low_64bit_counter_without_carrying_into_upper_nonce() {
+        // ISO/IEC 23001-7 §10.1: low 64-bit counter wraps 0xFFFF_FFFF_FFFF_FFFF -> 0x0000_0000_0000_0000
+        // while preserving upper 64-bit nonce bytes [0..8] identically.
+        let mut counter = [
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x23, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff,
+        ];
+        increment_cenc_counter(&mut counter);
+        assert_eq!(
+            counter,
+            [
+                0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+        );
+
+        // Verify end-to-end 2-block CTR decryption across the 64-bit counter wrap boundary
+        // produces the exact keystream of block0(nonce || FFFF..FF) || block1(nonce || 0000..00).
+        let key = ClearKeyMaterial::new([0x42u8; 16]);
+        let iv_at_max = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff,
+        ];
+        let zeros = [0u8; 32];
+        let keystream = decrypt_cenc_aes128_ctr(&key, &iv_at_max, &zeros, &[]).expect("keystream");
+
+        let cipher = Aes128::new_from_slice(key.as_bytes()).unwrap();
+        let mut expected_b0 = aes::Block::from(iv_at_max);
+        cipher.encrypt_block(&mut expected_b0);
+        let mut wrapped_ctr = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let mut expected_b1 = aes::Block::from(wrapped_ctr);
+        cipher.encrypt_block(&mut expected_b1);
+        wrapped_ctr.zeroize();
+
+        assert_eq!(&keystream[0..16], expected_b0.as_slice());
+        assert_eq!(&keystream[16..32], expected_b1.as_slice());
     }
 }

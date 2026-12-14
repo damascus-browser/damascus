@@ -1,6 +1,7 @@
 //! End-to-end integration tests for `cdm-host` (ClearKey CENC AES-128-CTR, JWK validation,
-//! Widevine `CDM_10/11` fail-closed loader, `0600` Unix-socket IPC daemon, and live zero-network
-//! sandbox enforcement).
+//! Widevine `CDM_10/11` fail-closed loader, hardened `0700`/`0600` Unix-socket IPC daemon with
+//! peer-UID check, malformed-frame survival, per-client session isolation, authenticated shutdown,
+//! honest `network_isolated` telemetry, and live zero-network sandbox enforcement).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
@@ -12,6 +13,8 @@ use cdm_host::{
 };
 use std::path::PathBuf;
 use std::process::Command;
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
 
 /// NIST SP 800-38A Appendix F.5.1 AES-128-CTR known-answer test vector.
 const NIST_KEY: [u8; 16] = [
@@ -33,6 +36,17 @@ const NIST_CIPHERTEXT: [u8; 64] = [
     0x1e, 0x03, 0x1d, 0xda, 0x2f, 0xbe, 0x03, 0xd1, 0x79, 0x21, 0x70, 0xa0, 0xf3, 0x00, 0x9c, 0xee,
 ];
 
+fn make_private_socket_path(tmp: &tempfile::TempDir, name: &str) -> PathBuf {
+    let dir = tmp.path().join("sockdir");
+    std::fs::create_dir(&dir).expect("create sockdir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir.join(name)
+}
+
 #[test]
 fn clearkey_end_to_end_cenc_aes128_ctr_decryption_nist_kat() {
     let mut cdm = ClearKeyCdm::new();
@@ -47,13 +61,11 @@ fn clearkey_end_to_end_cenc_aes128_ctr_decryption_nist_kat() {
         .expect("create cenc ClearKey session");
     assert_eq!(created.key_ids, vec![kid]);
 
-    // Verify generated W3C ClearKey JSON license request payload.
     let req_json: serde_json::Value =
         serde_json::from_slice(&created.license_request_json).expect("valid license JSON");
     assert_eq!(req_json["type"], "temporary");
     assert_eq!(req_json["kids"][0], encode_b64url(&kid));
 
-    // Before license update, key is StatusPending and decryption fails with KeyNotFound.
     assert_eq!(
         cdm.key_statuses(&created.session_id).unwrap(),
         vec![(kid, KeyStatus::StatusPending)]
@@ -63,7 +75,6 @@ fn clearkey_end_to_end_cenc_aes128_ctr_decryption_nist_kat() {
         Err(CdmError::KeyNotFound { .. })
     ));
 
-    // Supply W3C JWK key-set response carrying the NIST AES-128 key.
     let jwk = serde_json::json!({
         "keys": [{
             "kty": "oct",
@@ -77,13 +88,11 @@ fn clearkey_end_to_end_cenc_aes128_ctr_decryption_nist_kat() {
         .expect("update session with JWK");
     assert_eq!(statuses, vec![(kid, KeyStatus::Usable)]);
 
-    // Decrypt NIST SP 800-38A F.5.1 AES-128-CTR ciphertext -> exact plaintext.
     let plaintext = cdm
         .decrypt_sample(&created.session_id, &kid, &NIST_IV_16, &NIST_CIPHERTEXT, &[])
         .expect("decrypt NIST AES-128-CTR vector");
     assert_eq!(plaintext.as_slice(), &NIST_PLAINTEXT);
 
-    // Close session: key table is immediately wiped and subsequent decrypt fails closed.
     cdm.close_session(&created.session_id).expect("close");
     assert_eq!(
         cdm.key_statuses(&created.session_id).unwrap(),
@@ -100,17 +109,14 @@ fn clearkey_rejects_malformed_jwk_initdata_iv_and_subsamples() {
     let mut cdm = ClearKeyCdm::new();
     let kid = [0x42u8; 16];
 
-    // Malformed initData for all 3 formats.
     assert!(parse_init_data(InitDataType::Cenc, b"not-a-pssh").is_err());
     assert!(parse_init_data(InitDataType::KeyIds, br#"{"kids":[]}"#).is_err());
     assert!(parse_init_data(InitDataType::Webm, &[0u8; 15]).is_err());
 
-    // Valid webm initData succeeds.
     let session = cdm
         .create_session(SessionType::Temporary, InitDataType::Webm, &kid)
         .expect("webm session");
 
-    // Malformed JWK payloads must be rejected cleanly without corrupting session state.
     for bad_jwk in [
         b"".as_slice(),
         b"{not json",
@@ -129,7 +135,6 @@ fn clearkey_rejects_malformed_jwk_initdata_iv_and_subsamples() {
         );
     }
 
-    // Load valid key then test invalid IV length and mismatched subsample lengths.
     let good_jwk = serde_json::json!({
         "keys": [{
             "kty": "oct",
@@ -161,7 +166,6 @@ fn widevine_loader_fails_closed_when_missing_or_unsafe() {
     let err = probe_installed_widevine(&absent).expect_err("absent Widevine must fail closed");
     assert!(matches!(err, CdmError::ModuleNotInstalled { .. }));
 
-    // Relative paths and wrong basenames fail path validation before dlopen.
     assert!(matches!(
         validate_module_path(&PathBuf::from("relative/libwidevinecdm.dylib"), true),
         Err(CdmError::UnsafeModulePath { .. })
@@ -171,17 +175,17 @@ fn widevine_loader_fails_closed_when_missing_or_unsafe() {
         Err(CdmError::UnsafeModulePath { .. })
     ));
 
-    // Service reports Widevine uninstalled and rejects Widevine CreateSession with MODULE_NOT_INSTALLED.
     let mut svc = CdmService::new(absent, false);
     let (caps, shutdown) = svc.handle_request(CdmRequest::QueryCapabilities);
     assert!(!shutdown);
     match caps {
         CdmResponse::Capabilities {
             key_systems,
+            sandbox_enforced,
             network_isolated,
-            ..
         } => {
-            assert!(network_isolated);
+            assert!(!sandbox_enforced);
+            assert!(!network_isolated);
             let ck = key_systems
                 .iter()
                 .find(|k| k.key_system == CLEARKEY_KEY_SYSTEM)
@@ -209,7 +213,6 @@ fn widevine_loader_fails_closed_when_missing_or_unsafe() {
         other => panic!("expected MODULE_NOT_INSTALLED, got {other:?}"),
     }
 
-    // Corrupt non-dylib file in a private 0700 dir must fail dlopen cleanly.
     let tmp = tempfile::tempdir().expect("tempdir");
     #[cfg(unix)]
     {
@@ -226,13 +229,69 @@ fn widevine_loader_fails_closed_when_missing_or_unsafe() {
     }
 }
 
+#[test]
+fn capabilities_network_isolated_tracks_actual_sandbox_state() {
+    let mut unsandboxed = CdmService::new(vec![], false);
+    let (resp_off, _) = unsandboxed.handle_request(CdmRequest::QueryCapabilities);
+    assert!(matches!(
+        resp_off,
+        CdmResponse::Capabilities {
+            sandbox_enforced: false,
+            network_isolated: false,
+            ..
+        }
+    ));
+
+    let mut sandboxed = CdmService::new(vec![], true);
+    let (resp_on, _) = sandboxed.handle_request(CdmRequest::QueryCapabilities);
+    assert!(matches!(
+        resp_on,
+        CdmResponse::Capabilities {
+            sandbox_enforced: true,
+            network_isolated: true,
+            ..
+        }
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ipc_rejects_loose_parent_dir_without_mutating_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loose_dir = tmp.path().join("loose");
+    std::fs::create_dir(&loose_dir).unwrap();
+    std::fs::set_permissions(&loose_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sock_path = loose_dir.join("cdm-host.sock");
+    let err = CdmIpcServer::bind(&sock_path, CdmService::new(vec![], false))
+        .err()
+        .expect("bind in 0755 dir must fail closed");
+    assert!(matches!(err, CdmError::Ipc(_)));
+
+    // Verify bind did NOT mutate the pre-existing directory's permissions!
+    let mode_after = std::fs::metadata(&loose_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_after, 0o755, "bind must never chmod pre-existing dirs");
+
+    // Also verify bind refuses to unlink a non-socket regular file in a 0700 dir.
+    let private_sock = make_private_socket_path(&tmp, "regular-file");
+    std::fs::write(&private_sock, b"do-not-delete").unwrap();
+    let err = CdmIpcServer::bind(&private_sock, CdmService::new(vec![], false))
+        .err()
+        .expect("bind must refuse to unlink a non-socket file");
+    assert!(matches!(err, CdmError::Ipc(_)));
+    assert!(private_sock.exists(), "regular file must remain intact");
+}
+
 #[tokio::test]
 async fn ipc_daemon_0600_socket_full_clearkey_roundtrip() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let sock_path = tmp.path().join("cdm-host.sock");
+    let sock_path = make_private_socket_path(&tmp, "cdm-host.sock");
 
     let svc = CdmService::new(vec![], false);
     let server = CdmIpcServer::bind(&sock_path, svc).expect("bind CdmIpcServer");
+    let token = server.shutdown_token().to_owned();
 
     #[cfg(unix)]
     {
@@ -247,12 +306,13 @@ async fn ipc_daemon_0600_socket_full_clearkey_roundtrip() {
         .await
         .expect("connect CdmIpcClient");
 
-    // 1. QueryCapabilities
+    // 1. QueryCapabilities (unsandboxed in-process test -> network_isolated == false)
     let caps = client.query_capabilities().await.expect("query caps");
     assert!(matches!(
         caps,
         CdmResponse::Capabilities {
-            network_isolated: true,
+            sandbox_enforced: false,
+            network_isolated: false,
             ..
         }
     ));
@@ -328,14 +388,14 @@ async fn ipc_daemon_0600_socket_full_clearkey_roundtrip() {
         other => panic!("expected SampleDecrypted, got {other:?}"),
     }
 
-    // 5. CloseSession + Shutdown
+    // 5. CloseSession + Authenticated Shutdown
     let closed = client
         .call(&CdmRequest::CloseSession { session_id })
         .await
         .expect("close session");
     assert!(matches!(closed, CdmResponse::SessionClosed { .. }));
 
-    let ack = client.shutdown().await.expect("shutdown");
+    let ack = client.shutdown_with_token(&token).await.expect("shutdown");
     assert!(matches!(ack, CdmResponse::ShutdownAck));
 
     server_task
@@ -343,6 +403,97 @@ async fn ipc_daemon_0600_socket_full_clearkey_roundtrip() {
         .expect("server join")
         .expect("server exited cleanly");
     assert!(!sock_path.exists(), "socket file should be removed on Drop");
+}
+
+#[tokio::test]
+async fn ipc_survives_malformed_frames_isolates_sessions_and_gates_shutdown() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock_path = make_private_socket_path(&tmp, "cdm-hardened.sock");
+
+    let server = CdmIpcServer::bind(&sock_path, CdmService::new(vec![], false)).expect("bind");
+    let token = server.shutdown_token().to_owned();
+    let server_task = tokio::spawn(async move { server.run_until_shutdown().await });
+
+    // 1. Rogue client sends invalid frame magic; daemon must close ONLY that client and stay up.
+    {
+        let mut rogue = UnixStream::connect(&sock_path).await.expect("connect rogue");
+        rogue.write_all(b"NOPE\x00\x00\x00\x04junk").await.unwrap();
+        rogue.flush().await.unwrap();
+    }
+
+    // 2. Client A connects and creates a ClearKey session, staying connected.
+    let mut client_a = CdmIpcClient::connect(&sock_path).await.expect("connect A");
+    let kid = [0x77u8; 16];
+    let created_a = client_a
+        .call(&CdmRequest::CreateSession {
+            key_system: CLEARKEY_KEY_SYSTEM.to_owned(),
+            session_type: SessionType::Temporary,
+            init_data_type: InitDataType::Webm,
+            init_data_b64: B64_STD.encode(kid),
+        })
+        .await
+        .expect("client A create session");
+    let session_a = match created_a {
+        CdmResponse::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    // 3. Client B connects CONCURRENTLY while Client A is still open.
+    let mut client_b = CdmIpcClient::connect(&sock_path).await.expect("connect B");
+
+    // Client B must NOT be able to touch Client A's session (per-client isolation).
+    let hijack = client_b
+        .call(&CdmRequest::CloseSession {
+            session_id: session_a.clone(),
+        })
+        .await
+        .expect("client B close attempt");
+    match hijack {
+        CdmResponse::Error { code, .. } => assert_eq!(code, "SESSION_NOT_FOUND"),
+        other => panic!("expected SESSION_NOT_FOUND for cross-client access, got {other:?}"),
+    }
+
+    // Client B cannot shut down the daemon without the parent-only control token.
+    let unauth_none = client_b
+        .call(&CdmRequest::Shutdown {
+            control_token: None,
+        })
+        .await
+        .expect("unauth shutdown");
+    assert!(matches!(
+        unauth_none,
+        CdmResponse::Error { ref code, .. } if code == "UNAUTHORIZED"
+    ));
+
+    let unauth_wrong = client_b
+        .shutdown_with_token("wrong-token")
+        .await
+        .expect("wrong-token shutdown");
+    assert!(matches!(
+        unauth_wrong,
+        CdmResponse::Error { ref code, .. } if code == "UNAUTHORIZED"
+    ));
+
+    // Client A's session is still alive and unaffected.
+    let close_a = client_a
+        .call(&CdmRequest::CloseSession {
+            session_id: session_a,
+        })
+        .await
+        .expect("client A close own session");
+    assert!(matches!(close_a, CdmResponse::SessionClosed { .. }));
+
+    // 4. Parent shuts down cleanly with the valid control token.
+    let ack = client_a
+        .shutdown_with_token(&token)
+        .await
+        .expect("authorized shutdown");
+    assert!(matches!(ack, CdmResponse::ShutdownAck));
+
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit ok");
 }
 
 #[test]
@@ -366,7 +517,11 @@ fn cdm_host_binary_probe_and_sandbox_self_test() {
     let bin = env!("CARGO_BIN_EXE_cdm-host");
 
     let probe = Command::new(bin)
-        .args(["--probe-capabilities", "--widevine-path", "/nonexistent/libwidevinecdm.dylib"])
+        .args([
+            "--probe-capabilities",
+            "--widevine-path",
+            "/nonexistent/libwidevinecdm.dylib",
+        ])
         .output()
         .expect("run cdm-host --probe-capabilities");
     assert!(
@@ -377,7 +532,9 @@ fn cdm_host_binary_probe_and_sandbox_self_test() {
     let parsed: serde_json::Value =
         serde_json::from_slice(&probe.stdout).expect("valid JSON probe output");
     assert_eq!(parsed["status"], "capabilities");
-    assert_eq!(parsed["network_isolated"], true);
+    // `--probe-capabilities` runs unsandboxed, so `network_isolated` MUST honestly be `false`.
+    assert_eq!(parsed["sandbox_enforced"], false);
+    assert_eq!(parsed["network_isolated"], false);
 
     #[cfg(target_os = "macos")]
     {
@@ -396,5 +553,6 @@ fn cdm_host_binary_probe_and_sandbox_self_test() {
         assert_eq!(audit["passwd_blocked"], true);
         assert_eq!(audit["ssh_blocked"], true);
         assert_eq!(audit["direct_network_blocked"], true);
+        assert_eq!(audit["zero_network_all_blocked"], true);
     }
 }

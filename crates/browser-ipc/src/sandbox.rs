@@ -99,6 +99,136 @@ impl ZeroNetworkAudit {
     }
 }
 
+/// Classic BPF instruction (`struct sock_filter`) for Linux `seccomp(SECCOMP_SET_MODE_FILTER)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeccompBpfInsn {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+/// Linux `AUDIT_ARCH_X86_64` constant (`EM_X86_64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`).
+pub const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+/// Linux `AUDIT_ARCH_AARCH64` constant (`EM_AARCH64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`).
+pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+/// x86_64 x32 ABI syscall bit (`__X32_SYSCALL_BIT`).
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+/// Builds a strict seccomp-bpf filter for Linux `zero_network_sockets` confinement:
+/// 1. Verifies `seccomp_data.arch == expected_arch` (rejects i386 `int 0x80` / foreign ABIs).
+/// 2. When `reject_x32_bit` is `true`, rejects x32 ABI syscalls (`nr & X32_SYSCALL_BIT != 0`).
+/// 3. Intercepts `SYS_socket` and enforces a strict `AF_UNIX` allowlist (checking both 32-bit
+///    halves of `args[0]` endian-safely, denying `AF_INET`, `AF_INET6`, `AF_NETLINK`, `AF_VSOCK`,
+///    `AF_ALG`, etc. with `EACCES`).
+#[must_use]
+pub fn build_zero_network_seccomp_bpf(
+    expected_arch: u32,
+    reject_x32_bit: bool,
+    sys_socket: u32,
+    af_unix: u32,
+    eacces: u32,
+    little_endian: bool,
+) -> Vec<SeccompBpfInsn> {
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_JSET: u16 = 0x40;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    const OFFSET_NR: u32 = 0;
+    const OFFSET_ARCH: u32 = 4;
+    let (arg0_lo_offset, arg0_hi_offset) = if little_endian { (16, 20) } else { (20, 16) };
+    let deny_eacces = SECCOMP_RET_ERRNO | (eacces & 0x0000_ffff);
+    let x32_mask = if reject_x32_bit { X32_SYSCALL_BIT } else { 0 };
+
+    vec![
+        // 0: load seccomp_data.arch
+        SeccompBpfInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFFSET_ARCH,
+        },
+        // 1: if arch == expected_arch -> 2; else -> 9 (DENY)
+        SeccompBpfInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 7,
+            k: expected_arch,
+        },
+        // 2: load seccomp_data.nr
+        SeccompBpfInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFFSET_NR,
+        },
+        // 3: if (nr & x32_mask) != 0 -> 9 (DENY); else -> 4
+        SeccompBpfInsn {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 5,
+            jf: 0,
+            k: x32_mask,
+        },
+        // 4: if nr == SYS_socket -> 5; else -> 10 (ALLOW)
+        SeccompBpfInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 5,
+            k: sys_socket,
+        },
+        // 5: load upper 32 bits of args[0] (socket domain)
+        SeccompBpfInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: arg0_hi_offset,
+        },
+        // 6: if upper32 == 0 -> 7; else -> 9 (DENY)
+        SeccompBpfInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 2,
+            k: 0,
+        },
+        // 7: load lower 32 bits of args[0] (socket domain)
+        SeccompBpfInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: arg0_lo_offset,
+        },
+        // 8: if domain == AF_UNIX -> 10 (ALLOW); else -> 9 (DENY)
+        SeccompBpfInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 1,
+            jf: 0,
+            k: af_unix,
+        },
+        // 9: DENY with EACCES
+        SeccompBpfInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: deny_eacces,
+        },
+        // 10: ALLOW
+        SeccompBpfInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ]
+}
+
 fn validate_sandbox_options(config: &SandboxConfig, options: &SandboxOptions) -> Result<()> {
     if options.zero_network_sockets {
         if config.proxy_port.is_some() {
@@ -1022,100 +1152,57 @@ mod imp {
         Ok(())
     }
 
-    /// Installs a minimal seccomp-bpf filter denying `socket(AF_INET | AF_INET6, ..)` with `EACCES`
-    /// while leaving `AF_UNIX` (for `net_ipc`) and all other syscalls permitted.
+    /// Installs a thread-synchronized (`SECCOMP_FILTER_FLAG_TSYNC`) seccomp-bpf filter that
+    /// verifies `seccomp_data.arch`, rejects x32 syscalls on x86_64, and enforces a strict
+    /// `AF_UNIX` allowlist on `SYS_socket` (denying `AF_INET`, `AF_INET6`, `AF_NETLINK`,
+    /// `AF_VSOCK`, `AF_ALG`, etc. with `EACCES`).
     fn install_zero_network_seccomp_filter() -> Result<()> {
-        #[repr(C)]
-        struct SockFilter {
-            code: u16,
-            jt: u8,
-            jf: u8,
-            k: u32,
-        }
         #[repr(C)]
         struct SockFprog {
             len: u16,
-            filter: *const SockFilter,
+            filter: *const super::SeccompBpfInsn,
         }
 
-        const BPF_LD: u16 = 0x00;
-        const BPF_W: u16 = 0x00;
-        const BPF_ABS: u16 = 0x20;
-        const BPF_JMP: u16 = 0x05;
-        const BPF_JEQ: u16 = 0x10;
-        const BPF_K: u16 = 0x00;
-        const BPF_RET: u16 = 0x06;
+        const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
+        const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1 << 0;
 
-        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-        const OFFSET_NR: u32 = 0;
-        const OFFSET_ARG0: u32 = 16;
+        #[cfg(target_arch = "x86_64")]
+        let (expected_arch, reject_x32) = (super::AUDIT_ARCH_X86_64, true);
+        #[cfg(target_arch = "aarch64")]
+        let (expected_arch, reject_x32) = (super::AUDIT_ARCH_AARCH64, false);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        bail!("zero_network_sockets seccomp-bpf arch constant unsupported on this Linux target");
 
-        let sys_socket = libc::SYS_socket as u32;
-        let af_inet = libc::AF_INET as u32;
-        let af_inet6 = libc::AF_INET6 as u32;
-        let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
-
-        let filter = [
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: OFFSET_NR,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 0,
-                jf: 4,
-                k: sys_socket,
-            },
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: OFFSET_ARG0,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 1,
-                jf: 0,
-                k: af_inet,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 0,
-                jf: 1,
-                k: af_inet6,
-            },
-            SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: deny_eacces,
-            },
-            SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ALLOW,
-            },
-        ];
+        let filter = super::build_zero_network_seccomp_bpf(
+            expected_arch,
+            reject_x32,
+            libc::SYS_socket as u32,
+            libc::AF_UNIX as u32,
+            libc::EACCES as u32,
+            cfg!(target_endian = "little"),
+        );
 
         let prog = SockFprog {
             len: filter.len() as u16,
             filter: filter.as_ptr(),
         };
-        // SAFETY: `PR_SET_NO_NEW_PRIVS` was already set; `prog` points to a valid static-layout BPF array.
+        // SAFETY: `PR_SET_NO_NEW_PRIVS` was already set; `prog` points to a valid `SeccompBpfInsn` slice.
         let rc = unsafe {
-            libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER,
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_TSYNC,
                 &prog as *const SockFprog,
             )
         };
         if rc != 0 {
+            if rc > 0 {
+                bail!(
+                    "seccomp(SECCOMP_SET_MODE_FILTER | TSYNC) failed to synchronize thread tid={rc}"
+                );
+            }
             let err = std::io::Error::last_os_error();
-            bail!("prctl(PR_SET_SECCOMP, zero_network_sockets) failed: {err}");
+            bail!("seccomp(SECCOMP_SET_MODE_FILTER | TSYNC) failed: {err}");
         }
         Ok(())
     }
@@ -1262,10 +1349,6 @@ mod imp {
 
         ENFORCED_LANDLOCK_ABI.store(abi, Ordering::SeqCst);
         Ok(())
-    }
-
-    pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
-        apply_renderer_sandbox_with_options(config, SandboxOptions::default())
     }
 
     pub(super) fn apply_renderer_sandbox(config: &SandboxConfig) -> Result<()> {
@@ -1690,6 +1773,97 @@ mod tests {
             validate_sandbox_options(&SandboxConfig::default(), &SandboxOptions::zero_network())
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn seccomp_bpf_enforces_arch_x32_and_strict_af_unix_allowlist() {
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const EACCES: u32 = 13;
+        const DENY_EACCES: u32 = 0x0005_0000 | EACCES;
+        const SYS_SOCKET_X64: u32 = 41;
+        const AF_UNIX: u64 = 1;
+        const AF_INET: u64 = 2;
+        const AF_INET6: u64 = 10;
+        const AF_NETLINK: u64 = 16;
+        const AF_VSOCK: u64 = 40;
+
+        fn eval_bpf(prog: &[SeccompBpfInsn], data: &[u8]) -> u32 {
+            let mut pc = 0usize;
+            let mut acc = 0u32;
+            loop {
+                let insn = prog[pc];
+                match insn.code {
+                    0x20 => {
+                        let off = insn.k as usize;
+                        acc = u32::from_ne_bytes(data[off..off + 4].try_into().unwrap());
+                        pc += 1;
+                    }
+                    0x15 => {
+                        pc += 1 + usize::from(if acc == insn.k { insn.jt } else { insn.jf });
+                    }
+                    0x45 => {
+                        pc += 1 + usize::from(if (acc & insn.k) != 0 { insn.jt } else { insn.jf });
+                    }
+                    0x06 => return insn.k,
+                    other => panic!("unexpected BPF opcode {other:#x}"),
+                }
+            }
+        }
+
+        fn make_seccomp_data(nr: u32, arch: u32, arg0: u64) -> [u8; 64] {
+            let mut buf = [0u8; 64];
+            buf[0..4].copy_from_slice(&nr.to_ne_bytes());
+            buf[4..8].copy_from_slice(&arch.to_ne_bytes());
+            buf[16..24].copy_from_slice(&arg0.to_ne_bytes());
+            buf
+        }
+
+        let prog = build_zero_network_seccomp_bpf(
+            AUDIT_ARCH_X86_64,
+            true,
+            SYS_SOCKET_X64,
+            AF_UNIX as u32,
+            EACCES,
+            cfg!(target_endian = "little"),
+        );
+
+        // Wrong architecture (e.g. i386 int 0x80) -> DENY.
+        assert_eq!(
+            eval_bpf(&prog, &make_seccomp_data(102, 0x4000_0003, AF_UNIX)),
+            DENY_EACCES
+        );
+        // x32 syscall bit set -> DENY.
+        assert_eq!(
+            eval_bpf(
+                &prog,
+                &make_seccomp_data(SYS_SOCKET_X64 | X32_SYSCALL_BIT, AUDIT_ARCH_X86_64, AF_UNIX)
+            ),
+            DENY_EACCES
+        );
+        // Non-socket syscall -> ALLOW.
+        assert_eq!(
+            eval_bpf(&prog, &make_seccomp_data(0, AUDIT_ARCH_X86_64, 0)),
+            SECCOMP_RET_ALLOW
+        );
+        // socket(AF_UNIX) -> ALLOW.
+        assert_eq!(
+            eval_bpf(
+                &prog,
+                &make_seccomp_data(SYS_SOCKET_X64, AUDIT_ARCH_X86_64, AF_UNIX)
+            ),
+            SECCOMP_RET_ALLOW
+        );
+        // socket(AF_INET / AF_INET6 / AF_NETLINK / AF_VSOCK / high-bits spoofed AF_UNIX) -> DENY.
+        for blocked_domain in [AF_INET, AF_INET6, AF_NETLINK, AF_VSOCK, (1u64 << 32) | AF_UNIX] {
+            assert_eq!(
+                eval_bpf(
+                    &prog,
+                    &make_seccomp_data(SYS_SOCKET_X64, AUDIT_ARCH_X86_64, blocked_domain)
+                ),
+                DENY_EACCES,
+                "expected socket domain {blocked_domain:#x} to be denied"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

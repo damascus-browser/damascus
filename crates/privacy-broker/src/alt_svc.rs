@@ -1,5 +1,5 @@
-//! RFC 7838 `Alt-Svc` header parser, container-partitioned HTTP/3 endpoint cache,
-//! and DNS `HTTPS`/`SVCB` (RFC 9460) ALPN `h3` discovery.
+//! RFC 7838 `Alt-Svc` header parser, `(ContainerId, top_level_site)`-partitioned HTTP/3
+//! endpoint cache, and DNS `HTTPS`/`SVCB` (RFC 9460) ALPN `h3` discovery.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -18,8 +18,8 @@ pub const DEFAULT_ALT_SVC_MAX_AGE: Duration = Duration::from_secs(86_400);
 pub const MAX_ALT_SVC_TTL: Duration = Duration::from_secs(7 * 86_400);
 /// Default temporary cooldown after an HTTP/3 QUIC handshake or transport failure.
 pub const DEFAULT_H3_FAILURE_COOLDOWN: Duration = Duration::from_secs(120);
-/// Hard cap on tracked `(container, origin)` entries to bound memory usage.
-const MAX_ALT_SVC_ENTRIES: usize = 4_096;
+/// Hard cap on tracked `(container, top_level_site, origin)` entries to bound memory usage.
+pub const MAX_ALT_SVC_ENTRIES: usize = 4_096;
 
 /// A single parsed alternative service endpoint from `Alt-Svc` or DNS `HTTPS`/`SVCB`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,44 +197,112 @@ fn split_unquoted(input: &str, delim: char) -> impl Iterator<Item = &str> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AltSvcKey {
     container_id: ContainerId,
+    top_level_site: String,
     scheme: String,
     host: String,
     port: u16,
 }
 
 #[derive(Debug, Clone)]
-struct CachedAltSvc {
-    endpoints: Vec<AltSvcEndpoint>,
+struct CachedEndpoint {
+    endpoint: AltSvcEndpoint,
     expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct CachedAltSvc {
+    endpoints: Vec<CachedEndpoint>,
     h3_cooldown_until: Option<Instant>,
 }
 
-/// Container-partitioned `Alt-Svc` + DNS `HTTPS`/`SVCB` cache with H3 failure cooldowns.
+impl CachedAltSvc {
+    fn max_expiry(&self) -> Option<Instant> {
+        let ep_max = self.endpoints.iter().map(|e| e.expires_at).max();
+        match (ep_max, self.h3_cooldown_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn is_completely_expired(&self, now: Instant) -> bool {
+        self.max_expiry().is_none_or(|t| t <= now)
+    }
+}
+
+/// Container- and top-level-site-partitioned `Alt-Svc` + DNS `HTTPS`/`SVCB` cache with per-endpoint
+/// TTL tracking and HTTP/3 failure cooldowns.
 ///
-/// Entries are strictly keyed by `(ContainerId, scheme, host, port)` so alternative-service
-/// advertisements can never be used as a cross-container tracking oracle.
-#[derive(Debug, Default)]
+/// Entries are strictly keyed by `(ContainerId, top_level_site, scheme, host, port)` so
+/// alternative-service advertisements can never be used as a cross-container or cross-site
+/// tracking oracle. Plaintext `http://` `Alt-Svc` headers are ignored.
+#[derive(Debug)]
 pub struct AltSvcCache {
     entries: Mutex<HashMap<AltSvcKey, CachedAltSvc>>,
+    max_entries: usize,
+}
+
+impl Default for AltSvcCache {
+    fn default() -> Self {
+        Self::with_capacity(MAX_ALT_SVC_ENTRIES)
+    }
 }
 
 impl AltSvcCache {
-    /// Creates an empty container-partitioned `Alt-Svc` cache.
+    /// Creates an empty partitioned `Alt-Svc` cache with the default entry cap (`4096`).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Parses and records an `Alt-Svc` response header for `(container_id, origin)`.
+    /// Creates an empty partitioned `Alt-Svc` cache with an explicit entry cap.
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Returns the number of tracked keys currently stored in the cache.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns `true` when the cache contains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Parses and records an `Alt-Svc` response header for `(container_id, top_level_site, origin)`.
+    ///
+    /// Plaintext `http://` responses are ignored. `Alt-Svc: clear` or `ma=0` evicts existing
+    /// cached endpoints immediately.
     pub fn record_header(
         &self,
         container_id: &ContainerId,
+        top_level_site: &str,
         origin_scheme: &str,
         origin_host: &str,
         origin_port: u16,
         header_value: &str,
     ) {
-        let key = make_key(container_id, origin_scheme, origin_host, origin_port);
+        if !origin_scheme.eq_ignore_ascii_case("https") {
+            return;
+        }
+        let key = make_key(
+            container_id,
+            top_level_site,
+            origin_scheme,
+            origin_host,
+            origin_port,
+        );
         if key.host.is_empty() {
             return;
         }
@@ -260,6 +328,7 @@ impl AltSvcCache {
     pub fn record_https_svcb(
         &self,
         container_id: &ContainerId,
+        top_level_site: &str,
         origin_host: &str,
         origin_port: u16,
         endpoints: Vec<AltSvcEndpoint>,
@@ -267,39 +336,68 @@ impl AltSvcCache {
         if endpoints.is_empty() {
             return;
         }
-        let key = make_key(container_id, "https", origin_host, origin_port);
+        let key = make_key(
+            container_id,
+            top_level_site,
+            "https",
+            origin_host,
+            origin_port,
+        );
         if key.host.is_empty() {
             return;
         }
         self.insert_endpoints(key, endpoints);
     }
 
-    fn insert_endpoints(&self, key: AltSvcKey, endpoints: Vec<AltSvcEndpoint>) {
-        let now = Instant::now();
-        let max_ttl = endpoints
-            .iter()
-            .map(|e| e.max_age)
-            .max()
-            .unwrap_or(DEFAULT_ALT_SVC_MAX_AGE)
-            .min(MAX_ALT_SVC_TTL);
-        if max_ttl.is_zero() {
+    fn enforce_capacity_locked(
+        &self,
+        guard: &mut HashMap<AltSvcKey, CachedAltSvc>,
+        now: Instant,
+    ) {
+        if guard.len() < self.max_entries {
             return;
         }
+        guard.retain(|_, v| !v.is_completely_expired(now));
+        while guard.len() >= self.max_entries {
+            let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.max_expiry())
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest_key);
+        }
+    }
+
+    fn insert_endpoints(&self, key: AltSvcKey, endpoints: Vec<AltSvcEndpoint>) {
+        let now = Instant::now();
+        let live_endpoints: Vec<CachedEndpoint> = endpoints
+            .into_iter()
+            .filter(|ep| !ep.max_age.is_zero())
+            .map(|ep| {
+                let ttl = ep.max_age.min(MAX_ALT_SVC_TTL);
+                CachedEndpoint {
+                    endpoint: ep,
+                    expires_at: now + ttl,
+                }
+            })
+            .collect();
 
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_ALT_SVC_ENTRIES {
-            guard.retain(|_, v| v.expires_at > now);
-            if guard.len() >= MAX_ALT_SVC_ENTRIES
-                && let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, v)| v.expires_at)
-                    .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
+
+        // `ma=0` on all endpoints evicts any existing endpoints for this key immediately.
+        if live_endpoints.is_empty() {
+            if let Some(existing) = guard.get_mut(&key) {
+                existing.endpoints.clear();
+                if existing.is_completely_expired(now) {
+                    guard.remove(&key);
+                }
             }
+            return;
         }
 
         let existing_cooldown = guard
@@ -307,37 +405,51 @@ impl AltSvcCache {
             .and_then(|entry| entry.h3_cooldown_until)
             .filter(|&until| until > now);
 
+        if !guard.contains_key(&key) {
+            self.enforce_capacity_locked(&mut guard, now);
+        }
+
         guard.insert(
             key,
             CachedAltSvc {
-                endpoints,
-                expires_at: now + max_ttl,
+                endpoints: live_endpoints,
                 h3_cooldown_until: existing_cooldown,
             },
         );
     }
 
-    /// Looks up a fresh HTTP/3 `(target_host, target_port)` for `(container_id, origin)`.
+    /// Looks up a fresh HTTP/3 `(target_host, target_port)` for `(container_id, top_level_site, origin)`.
     ///
-    /// Returns `None` if no `h3` advertisement is cached, if it has expired, or if the origin
-    /// is currently in an HTTP/3 failure cooldown window.
+    /// Returns `None` if no non-expired `h3` advertisement is cached or if the origin is currently
+    /// in an HTTP/3 failure cooldown window.
     #[must_use]
     pub fn lookup_h3_endpoint(
         &self,
         container_id: &ContainerId,
+        top_level_site: &str,
         origin_scheme: &str,
         origin_host: &str,
         origin_port: u16,
     ) -> Option<(String, u16)> {
-        let key = make_key(container_id, origin_scheme, origin_host, origin_port);
+        if !origin_scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        let key = make_key(
+            container_id,
+            top_level_site,
+            origin_scheme,
+            origin_host,
+            origin_port,
+        );
         let now = Instant::now();
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let entry = guard.get(&key)?;
-        if entry.expires_at <= now {
+        let entry = guard.get_mut(&key)?;
+        entry.endpoints.retain(|ep| ep.expires_at > now);
+        if entry.is_completely_expired(now) {
             guard.remove(&key);
             return None;
         }
@@ -345,28 +457,46 @@ impl AltSvcCache {
             return None;
         }
 
-        entry.endpoints.iter().find(|ep| ep.is_h3()).map(|ep| {
-            let target_host = ep.host.clone().unwrap_or_else(|| key.host.clone());
-            (target_host, ep.port)
-        })
+        entry
+            .endpoints
+            .iter()
+            .find(|ep| ep.endpoint.is_h3())
+            .map(|ep| {
+                let target_host = ep
+                    .endpoint
+                    .host
+                    .clone()
+                    .unwrap_or_else(|| key.host.clone());
+                (target_host, ep.endpoint.port)
+            })
     }
 
-    /// Marks HTTP/3 as temporarily failed for `(container_id, origin)` so subsequent requests
-    /// skip QUIC and go straight to HTTP/2 / HTTP/1.1 until `cooldown` elapses.
+    /// Marks HTTP/3 as temporarily failed for `(container_id, top_level_site, origin)` so
+    /// subsequent requests skip QUIC and go straight to HTTP/2 / HTTP/1.1 until `cooldown` elapses.
     pub fn mark_h3_failed(
         &self,
         container_id: &ContainerId,
+        top_level_site: &str,
         origin_scheme: &str,
         origin_host: &str,
         origin_port: u16,
         cooldown: Duration,
     ) {
-        let key = make_key(container_id, origin_scheme, origin_host, origin_port);
+        if !origin_scheme.eq_ignore_ascii_case("https") || cooldown.is_zero() {
+            return;
+        }
+        let key = make_key(
+            container_id,
+            top_level_site,
+            origin_scheme,
+            origin_host,
+            origin_port,
+        );
         if key.host.is_empty() {
             return;
         }
         let now = Instant::now();
-        let until = now + cooldown;
+        let until = now + cooldown.min(MAX_ALT_SVC_TTL);
         let mut guard = self
             .entries
             .lock()
@@ -375,27 +505,35 @@ impl AltSvcCache {
         if let Some(entry) = guard.get_mut(&key) {
             entry.h3_cooldown_until = Some(until);
         } else {
+            self.enforce_capacity_locked(&mut guard, now);
             guard.insert(
                 key,
                 CachedAltSvc {
                     endpoints: Vec::new(),
-                    expires_at: until,
                     h3_cooldown_until: Some(until),
                 },
             );
         }
     }
 
-    /// Returns `true` if `(container_id, origin)` is currently in an HTTP/3 failure cooldown.
+    /// Returns `true` if `(container_id, top_level_site, origin)` is currently in an HTTP/3
+    /// failure cooldown.
     #[must_use]
     pub fn is_h3_in_cooldown(
         &self,
         container_id: &ContainerId,
+        top_level_site: &str,
         origin_scheme: &str,
         origin_host: &str,
         origin_port: u16,
     ) -> bool {
-        let key = make_key(container_id, origin_scheme, origin_host, origin_port);
+        let key = make_key(
+            container_id,
+            top_level_site,
+            origin_scheme,
+            origin_host,
+            origin_port,
+        );
         let now = Instant::now();
         let guard = self
             .entries
@@ -419,14 +557,23 @@ impl AltSvcCache {
 
 fn make_key(
     container_id: &ContainerId,
+    top_level_site: &str,
     origin_scheme: &str,
     origin_host: &str,
     origin_port: u16,
 ) -> AltSvcKey {
+    let norm_host = normalize_host(origin_host);
+    let norm_site = normalize_host(top_level_site);
+    let effective_site = if norm_site.is_empty() {
+        norm_host.clone()
+    } else {
+        norm_site
+    };
     AltSvcKey {
         container_id: container_id.clone(),
+        top_level_site: effective_site,
         scheme: origin_scheme.to_ascii_lowercase(),
-        host: normalize_host(origin_host),
+        host: norm_host,
         port: origin_port,
     }
 }
@@ -558,39 +705,105 @@ mod tests {
     }
 
     #[test]
-    fn alt_svc_cache_is_partitioned_by_container_and_respects_cooldown() {
+    fn alt_svc_cache_is_partitioned_by_container_and_site_and_respects_ma0_and_plaintext() {
         let cache = AltSvcCache::new();
         let c1 = ContainerId::default_container();
         let c2 = ContainerId::ephemeral();
 
-        cache.record_header(&c1, "https", "example.com", 443, r#"h3=":8443"; ma=300"#);
-
+        // Plaintext http:// Alt-Svc MUST be ignored.
+        cache.record_header(&c1, "site-a.test", "http", "cdn.test", 80, r#"h3=":443"; ma=300"#);
         assert_eq!(
-            cache.lookup_h3_endpoint(&c1, "https", "example.com", 443),
-            Some(("example.com".to_owned(), 8443))
+            cache.lookup_h3_endpoint(&c1, "site-a.test", "http", "cdn.test", 80),
+            None
         );
-        // Strictly isolated from other containers!
+        assert!(cache.is_empty());
+
+        // HTTPS Alt-Svc is partitioned by BOTH container AND top-level site.
+        cache.record_header(&c1, "site-a.test", "https", "cdn.test", 443, r#"h3=":8443"; ma=300"#);
         assert_eq!(
-            cache.lookup_h3_endpoint(&c2, "https", "example.com", 443),
+            cache.lookup_h3_endpoint(&c1, "site-a.test", "https", "cdn.test", 443),
+            Some(("cdn.test".to_owned(), 8443))
+        );
+        assert_eq!(
+            cache.lookup_h3_endpoint(&c1, "site-b.test", "https", "cdn.test", 443),
+            None
+        );
+        assert_eq!(
+            cache.lookup_h3_endpoint(&c2, "site-a.test", "https", "cdn.test", 443),
             None
         );
 
-        // Cooldown suppresses H3 lookup immediately.
+        // `ma=0` evicts the existing entry immediately.
+        cache.record_header(&c1, "site-a.test", "https", "cdn.test", 443, r#"h3=":8443"; ma=0"#);
+        assert_eq!(
+            cache.lookup_h3_endpoint(&c1, "site-a.test", "https", "cdn.test", 443),
+            None
+        );
+
+        // Cooldown suppresses H3 lookup immediately and `clear` removes it.
+        cache.record_header(&c1, "site-a.test", "https", "cdn.test", 443, r#"h3=":8443"; ma=300"#);
         cache.mark_h3_failed(
             &c1,
+            "site-a.test",
             "https",
-            "example.com",
+            "cdn.test",
             443,
             Duration::from_secs(60),
         );
-        assert!(cache.is_h3_in_cooldown(&c1, "https", "example.com", 443));
+        assert!(cache.is_h3_in_cooldown(&c1, "site-a.test", "https", "cdn.test", 443));
         assert_eq!(
-            cache.lookup_h3_endpoint(&c1, "https", "example.com", 443),
+            cache.lookup_h3_endpoint(&c1, "site-a.test", "https", "cdn.test", 443),
+            None
+        );
+        cache.record_header(&c1, "site-a.test", "https", "cdn.test", 443, "clear");
+        assert!(!cache.is_h3_in_cooldown(&c1, "site-a.test", "https", "cdn.test", 443));
+    }
+
+    #[test]
+    fn alt_svc_per_endpoint_expiry_and_mark_h3_failed_cap() {
+        let cache = AltSvcCache::with_capacity(4);
+        let c1 = ContainerId::default_container();
+
+        // Short-lived `h3` paired with long-lived `h2`: `h3` must expire on its own `ma`.
+        cache.record_https_svcb(
+            &c1,
+            "example.test",
+            "example.test",
+            443,
+            vec![
+                AltSvcEndpoint {
+                    protocol: "h3".to_owned(),
+                    host: None,
+                    port: 443,
+                    max_age: Duration::from_millis(20),
+                    persist: false,
+                },
+                AltSvcEndpoint {
+                    protocol: "h2".to_owned(),
+                    host: None,
+                    port: 443,
+                    max_age: Duration::from_secs(3600),
+                    persist: false,
+                },
+            ],
+        );
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(
+            cache.lookup_h3_endpoint(&c1, "example.test", "https", "example.test", 443),
             None
         );
 
-        // `clear` removes the entry.
-        cache.record_header(&c1, "https", "example.com", 443, "clear");
-        assert!(!cache.is_h3_in_cooldown(&c1, "https", "example.com", 443));
+        // `mark_h3_failed` must obey `max_entries`.
+        for i in 0..10u16 {
+            cache.mark_h3_failed(
+                &c1,
+                "site.test",
+                "https",
+                &format!("host-{i}.test"),
+                443,
+                Duration::from_secs(60),
+            );
+        }
+        assert!(cache.len() <= 4, "cache exceeded cap: {}", cache.len());
     }
 }

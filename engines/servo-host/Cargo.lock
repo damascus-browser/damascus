@@ -7164,6 +7164,7 @@ dependencies = [
  "euclid",
  "gleam",
  "glow",
+ "gstreamer",
  "http",
  "image",
  "ipc-channel",

@@ -154,7 +154,6 @@ use crate::dom::document::animation_manager::AnimationManager;
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::document::iframe_collection::IFrameCollection;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
-use crate::dom::bindings::codegen::UnionTypes::ViewTransitionUpdateCallbackOrStartViewTransitionOptions;
 use crate::dom::document::viewtransition::ViewTransition;
 use crate::dom::document::websocket::WebSocket;
 use crate::dom::document_embedder_controls::DocumentEmbedderControls;
@@ -6168,28 +6167,6 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
         // Step 6. Return document.
         Ok(document)
-    }
-
-    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition>
-    fn StartViewTransition(
-        &self,
-        cx: &mut CurrentRealm,
-        callback_options: ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
-    ) -> DomRoot<ViewTransition> {
-        if let Some(prev) = self.active_view_transition.get() {
-            prev.skip_transition(&mut *cx);
-        }
-        let (update_cb, types) = match callback_options {
-            ViewTransitionUpdateCallbackOrStartViewTransitionOptions::ViewTransitionUpdateCallback(cb) => {
-                (Some(cb.to_traced()), None)
-            },
-            ViewTransitionUpdateCallbackOrStartViewTransitionOptions::StartViewTransitionOptions(opts) => {
-                (opts.update.clone(), opts.types.clone())
-            },
-        };
-        let vt = ViewTransition::new(cx, self, update_cb, types);
-        self.active_view_transition.set(Some(&vt));
-        vt
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-document-stylesheets>

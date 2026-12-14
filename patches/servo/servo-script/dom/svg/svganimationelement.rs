@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
+use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::ElementBinding::ElementMethods;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::codegen::GenericBindings::SVGAnimationElementBinding::SVGAnimationElementMethods;
@@ -47,6 +48,54 @@ fn parse_smil_clock(raw: &str) -> Option<f64> {
     s.parse::<f64>().ok()
 }
 
+fn parse_rgb_color(raw: &str) -> Option<(f64, f64, f64)> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "red" => return Some((255.0, 0.0, 0.0)),
+        "green" => return Some((0.0, 128.0, 0.0)),
+        "lime" => return Some((0.0, 255.0, 0.0)),
+        "blue" => return Some((0.0, 0.0, 255.0)),
+        "white" => return Some((255.0, 255.0, 255.0)),
+        "black" => return Some((0.0, 0.0, 0.0)),
+        "yellow" => return Some((255.0, 255.0, 0.0)),
+        "cyan" => return Some((0.0, 255.0, 255.0)),
+        "magenta" => return Some((255.0, 0.0, 255.0)),
+        _ => {},
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f64;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f64;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f64;
+            return Some((r, g, b));
+        }
+        if hex.len() == 3 {
+            let d = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|v| (v * 17) as f64);
+            return Some((d(0)?, d(1)?, d(2)?));
+        }
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|x| x.strip_suffix(')')) {
+        let nums: Vec<f64> = inner
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.parse::<f64>().ok())
+            .collect();
+        if nums.len() == 3 {
+            return Some((nums[0], nums[1], nums[2]));
+        }
+    }
+    None
+}
+
+fn interpolate_color(a: &str, b: &str, t: f64) -> Option<String> {
+    let (r1, g1, b1) = parse_rgb_color(a)?;
+    let (r2, g2, b2) = parse_rgb_color(b)?;
+    let r = (r1 + (r2 - r1) * t).round().clamp(0.0, 255.0) as u8;
+    let g = (g1 + (g2 - g1) * t).round().clamp(0.0, 255.0) as u8;
+    let bl = (b1 + (b2 - b1) * t).round().clamp(0.0, 255.0) as u8;
+    Some(format!("rgb({r}, {g}, {bl})"))
+}
+
 fn interpolate_number_list(a: &str, b: &str, t: f64) -> Option<String> {
     let parse_nums = |s: &str| -> Option<Vec<f64>> {
         let mut out = Vec::new();
@@ -77,6 +126,20 @@ fn interpolate_number_list(a: &str, b: &str, t: f64) -> Option<String> {
     Some(parts.join(" "))
 }
 
+fn interpolate_smil_value(a: &str, b: &str, t: f64) -> String {
+    if let Some(s) = interpolate_number_list(a, b, t) {
+        return s;
+    }
+    if let Some(c) = interpolate_color(a, b, t) {
+        return c;
+    }
+    if t >= 0.5 {
+        b.to_string()
+    } else {
+        a.to_string()
+    }
+}
+
 #[dom_struct]
 pub(crate) struct SVGAnimationElement {
     svgelement: SVGElement,
@@ -87,6 +150,10 @@ pub(crate) struct SVGAnimationElement {
     start_time_sec: Cell<f64>,
     active: Cell<bool>,
     generation: Cell<u64>,
+    /// Snapshot of the target's base attribute (`Some(Some(val))` if present, `Some(None)` if
+    /// absent) captured once before the first animated frame so `from` never reads an already-
+    /// mutated value and `fill="remove"` restores the original base value cleanly (Fable P1-12).
+    base_snapshot: DomRefCell<Option<(String, Option<String>)>>,
 }
 
 impl SVGAnimationElement {
@@ -107,6 +174,7 @@ impl SVGAnimationElement {
             start_time_sec: Cell::new(0.0),
             active: Cell::new(false),
             generation: Cell::new(0),
+            base_snapshot: DomRefCell::new(None),
         }
     }
 
@@ -116,7 +184,29 @@ impl SVGAnimationElement {
             .map(|a| a.to_string())
     }
 
-    fn resolve_target(&self) -> Option<DomRoot<SVGElement>> {
+    fn target_attr_name(&self) -> Option<String> {
+        let local = self.upcast::<Element>().local_name();
+        match self.attr_str("attributeName") {
+            Some(n) if !n.is_empty() => Some(n),
+            _ if *local == local_name!("animateTransform") => Some("transform".to_string()),
+            _ => None,
+        }
+    }
+
+    fn resolve_target(&self, cx: &JSContext) -> Option<DomRoot<SVGElement>> {
+        let href = self
+            .attr_str("href")
+            .or_else(|| self.attr_str("xlink:href"));
+        if let Some(href) = href {
+            if let Some(id) = href.trim().strip_prefix('#') {
+                let doc = self.upcast::<Node>().owner_doc();
+                if let Some(el) = doc.get_element_by_id(cx.no_gc(), &stylo_atoms::Atom::from(id)) {
+                    if let Some(svg_el) = el.downcast::<SVGElement>() {
+                        return Some(DomRoot::from_ref(svg_el));
+                    }
+                }
+            }
+        }
         let parent = self.upcast::<Node>().GetParentElement()?;
         parent.downcast::<SVGElement>().map(DomRoot::from_ref)
     }
@@ -127,7 +217,50 @@ impl SVGAnimationElement {
             .filter(|&d| d > 0.0)
     }
 
+    fn is_freeze(&self) -> bool {
+        self.attr_str("fill")
+            .as_deref()
+            .is_some_and(|f| f.trim().eq_ignore_ascii_case("freeze"))
+    }
+
+    fn ensure_base_snapshot(&self, target_el: &Element, attr_name: &str) {
+        let mut snap = self.base_snapshot.borrow_mut();
+        if snap.is_none() {
+            let orig = target_el
+                .GetAttribute(DOMString::from(attr_name))
+                .map(|a| a.to_string());
+            *snap = Some((attr_name.to_owned(), orig));
+        }
+    }
+
+    fn restore_base_if_not_frozen(&self, cx: &mut JSContext) {
+        if self.is_freeze() {
+            return;
+        }
+        let Some((attr_name, orig)) = self.base_snapshot.borrow_mut().take() else {
+            return;
+        };
+        let Some(target) = self.resolve_target(cx) else {
+            return;
+        };
+        let target_el = target.upcast::<Element>();
+        match orig {
+            Some(val) => {
+                target_el.set_attribute(cx, &LocalName::from(attr_name), AttrValue::String(val));
+            },
+            None => {
+                target_el.RemoveAttribute(cx, DOMString::from(attr_name));
+            },
+        }
+    }
+
     fn start_animation(&self, cx: &mut JSContext, offset_sec: f64) {
+        // Restore any previous un-frozen run before re-snapshotting base value.
+        self.restore_base_if_not_frozen(cx);
+        if let (Some(target), Some(attr_name)) = (self.resolve_target(cx), self.target_attr_name()) {
+            self.ensure_base_snapshot(target.upcast::<Element>(), &attr_name);
+        }
+
         let gen_id = self.generation.get().wrapping_add(1);
         self.generation.set(gen_id);
         let now = Instant::now();
@@ -144,13 +277,19 @@ impl SVGAnimationElement {
         self.schedule_tick(gen_id, if delay > 0.0 { delay } else { 0.016 });
     }
 
+    fn finish_animation(&self, cx: &mut JSContext) {
+        self.active.set(false);
+        if self.is_freeze() {
+            self.apply_sample(cx, 1.0);
+        } else {
+            self.restore_base_if_not_frozen(cx);
+        }
+    }
+
     fn stop_animation(&self, cx: &mut JSContext, offset_sec: f64) {
         if offset_sec <= 0.0 {
             self.generation.set(self.generation.get().wrapping_add(1));
-            self.active.set(false);
-            if self.attr_str("fill").as_deref() == Some("freeze") {
-                self.apply_sample(cx, 1.0);
-            }
+            self.finish_animation(cx);
         } else {
             let gen_id = self.generation.get();
             let trusted = Trusted::new(self);
@@ -196,8 +335,7 @@ impl SVGAnimationElement {
         let elapsed = (now - start).as_secs_f64();
         let dur = self.simple_duration_sec().unwrap_or(0.0);
         if dur <= 0.0 {
-            self.apply_sample(cx, 1.0);
-            self.active.set(false);
+            self.finish_animation(cx);
             return;
         }
 
@@ -216,8 +354,7 @@ impl SVGAnimationElement {
         };
 
         if elapsed >= total_dur {
-            self.apply_sample(cx, 1.0);
-            self.active.set(false);
+            self.finish_animation(cx);
             return;
         }
 
@@ -227,29 +364,23 @@ impl SVGAnimationElement {
     }
 
     fn apply_sample(&self, cx: &mut JSContext, progress: f64) {
-        let Some(target) = self.resolve_target() else {
+        let Some(target) = self.resolve_target(cx) else {
             return;
         };
         let target_el = target.upcast::<Element>();
         let local = self.upcast::<Element>().local_name();
 
+        let Some(attr_name) = self.target_attr_name() else {
+            return;
+        };
+        self.ensure_base_snapshot(target_el, &attr_name);
+
         if *local == local_name!("set") {
-            if let (Some(attr), Some(to)) = (self.attr_str("attributeName"), self.attr_str("to")) {
-                target_el.set_attribute(cx, &LocalName::from(attr), AttrValue::String(to));
+            if let Some(to) = self.attr_str("to") {
+                target_el.set_attribute(cx, &LocalName::from(attr_name), AttrValue::String(to));
             }
             return;
         }
-
-        let attr_name = match self.attr_str("attributeName") {
-            Some(n) if !n.is_empty() => n,
-            _ => {
-                if *local == local_name!("animateTransform") {
-                    "transform".to_string()
-                } else {
-                    return;
-                }
-            },
-        };
 
         let val_str = if let Some(values_raw) = self.attr_str("values") {
             let segs: Vec<&str> = values_raw
@@ -265,26 +396,19 @@ impl SVGAnimationElement {
                 let scaled = progress * (segs.len() - 1) as f64;
                 let idx = (scaled.floor() as usize).min(segs.len() - 2);
                 let frac = scaled - idx as f64;
-                interpolate_number_list(segs[idx], segs[idx + 1], frac)
-                    .unwrap_or_else(|| {
-                        if frac < 0.5 {
-                            segs[idx].to_string()
-                        } else {
-                            segs[idx + 1].to_string()
-                        }
-                    })
+                interpolate_smil_value(segs[idx], segs[idx + 1], frac)
             }
         } else if let Some(to) = self.attr_str("to") {
             let from = self
                 .attr_str("from")
                 .or_else(|| {
-                    target_el
-                        .GetAttribute(DOMString::from(attr_name.as_str()))
-                        .map(|a| a.to_string())
+                    self.base_snapshot
+                        .borrow()
+                        .as_ref()
+                        .and_then(|(_, orig)| orig.clone())
                 })
                 .unwrap_or_else(|| "0".to_string());
-            interpolate_number_list(&from, &to, progress)
-                .unwrap_or_else(|| if progress >= 0.5 { to } else { from })
+            interpolate_smil_value(&from, &to, progress)
         } else {
             return;
         };
@@ -301,8 +425,8 @@ impl SVGAnimationElement {
 }
 
 impl SVGAnimationElementMethods<crate::DomTypeHolder> for SVGAnimationElement {
-    fn GetTargetElement(&self) -> Option<DomRoot<SVGElement>> {
-        self.resolve_target()
+    fn GetTargetElement(&self, cx: &mut JSContext) -> Option<DomRoot<SVGElement>> {
+        self.resolve_target(cx)
     }
 
     fn GetStartTime(&self) -> Fallible<Finite<f32>> {
