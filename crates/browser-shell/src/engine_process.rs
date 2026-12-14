@@ -74,7 +74,11 @@ pub struct PrivacyRuntime {
     pub broker: Arc<RwLock<PrivacyBroker>>,
     pub proxy: PrivacyBrokerProxy,
     pub proxy_addr: SocketAddr,
-    net_ipc_handle: Option<NetIpcServerHandle>,
+    /// One `net_ipc` server per container, each bound broker-side to that container, so the
+    /// engine process of a container cannot claim another container's identity.
+    container_net_ipc: std::sync::Mutex<HashMap<ContainerId, NetIpcServerHandle>>,
+    /// The proxy runtime, on which the per-container `net_ipc` servers run.
+    net_ipc_runtime: Option<tokio::runtime::Handle>,
     net_ipc_dir: Option<tempfile::TempDir>,
     proxy_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     proxy_thread: Option<JoinHandle<()>>,
@@ -140,16 +144,14 @@ impl PrivacyRuntime {
                 None
             }
         };
-        let net_ipc_socket_target = net_ipc_dir
-            .as_ref()
-            .map(|dir| dir.path().join("net-ipc.sock"));
-
-        type ProxyInitResult =
-            Result<(PrivacyBrokerProxy, SocketAddr, Option<NetIpcServerHandle>)>;
+        type ProxyInitResult = Result<(
+            PrivacyBrokerProxy,
+            SocketAddr,
+            tokio::runtime::Handle,
+        )>;
         let (addr_tx, addr_rx) = mpsc::channel::<ProxyInitResult>();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let broker_for_proxy = Arc::clone(&broker);
-        let broker_for_net_ipc = Arc::clone(&broker);
 
         let proxy_thread = thread::Builder::new()
             .name("privacy-broker-proxy".into())
@@ -169,31 +171,11 @@ impl PrivacyRuntime {
                 rt.block_on(async move {
                     match PrivacyBrokerProxy::start_handle(broker_for_proxy).await {
                         Ok((proxy, addr, inner_shutdown)) => {
-                            let net_ipc_handle = net_ipc_socket_target.and_then(|sock_path| {
-                                match PrivacyBroker::start_net_ipc_server(
-                                    Arc::clone(&broker_for_net_ipc),
-                                    sock_path.clone(),
-                                    tokio::runtime::Handle::current(),
-                                    net_ipc_server_config(),
-                                ) {
-                                    Ok(handle) => {
-                                        info!(
-                                            socket = %handle.socket_path().display(),
-                                            "PrivacyBroker unified net_ipc server started"
-                                        );
-                                        Some(handle)
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            ?err,
-                                            socket = %sock_path.display(),
-                                            "failed to start PrivacyBroker net_ipc server; falling back to HTTP proxy"
-                                        );
-                                        None
-                                    }
-                                }
-                            });
-                            let _ = addr_tx.send(Ok((proxy, addr, net_ipc_handle)));
+                            let _ = addr_tx.send(Ok((
+                                proxy,
+                                addr,
+                                tokio::runtime::Handle::current(),
+                            )));
                             let _ = (&mut stop_rx).await;
                             let _ = inner_shutdown.send(());
                         }
@@ -205,7 +187,7 @@ impl PrivacyRuntime {
             })
             .context("failed to spawn privacy-broker-proxy thread")?;
 
-        let (proxy, proxy_addr, net_ipc_handle) = addr_rx
+        let (proxy, proxy_addr, net_ipc_runtime) = addr_rx
             .recv()
             .context("privacy-broker-proxy thread exited before binding")??;
 
@@ -215,19 +197,46 @@ impl PrivacyRuntime {
             broker,
             proxy,
             proxy_addr,
-            net_ipc_handle,
+            container_net_ipc: std::sync::Mutex::new(HashMap::new()),
+            net_ipc_runtime: Some(net_ipc_runtime),
             net_ipc_dir,
             proxy_shutdown_tx: Some(stop_tx),
             proxy_thread: Some(proxy_thread),
         })
     }
 
-    /// Returns the active `0600` Unix-socket path for the unified `net_ipc` server, if started.
-    #[must_use]
-    pub fn net_ipc_socket_path(&self) -> Option<&Path> {
-        self.net_ipc_handle
+    /// Starts (or returns the existing) `net_ipc` server dedicated to `container_id` and returns
+    /// its `0600` socket path. The server is bound to the container: whatever container an
+    /// engine connected to this socket names in `FetchStart` or `WtOpen`, the broker uses
+    /// `container_id`. There is no unbound socket: every engine process gets its container's.
+    pub fn bind_container_net_ipc_socket(&self, container_id: &ContainerId) -> Result<PathBuf> {
+        let mut servers = self
+            .container_net_ipc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(handle) = servers.get(container_id) {
+            return Ok(handle.socket_path().to_path_buf());
+        }
+        let dir = self
+            .net_ipc_dir
             .as_ref()
-            .map(NetIpcServerHandle::socket_path)
+            .context("no runtime directory for net_ipc sockets")?;
+        let runtime = self
+            .net_ipc_runtime
+            .clone()
+            .context("the net_ipc runtime is gone")?;
+        // The container id is not used in the file name: it is not a safe path component.
+        let socket_path = dir.path().join(format!("net-ipc-c{}.sock", servers.len()));
+        let mut config = net_ipc_server_config();
+        config.bound_container_id = Some(container_id.clone());
+        let handle = PrivacyBroker::start_net_ipc_server(
+            Arc::clone(&self.broker),
+            socket_path.clone(),
+            runtime,
+            config,
+        )?;
+        servers.insert(container_id.clone(), handle);
+        Ok(socket_path)
     }
 
     /// Binds (or returns the existing) isolated loopback proxy address dedicated to `container_id`.
@@ -240,7 +249,11 @@ impl PrivacyRuntime {
 impl Drop for PrivacyRuntime {
     fn drop(&mut self) {
         // Shut down the net_ipc accept loop and unlink the socket while the proxy Tokio runtime is alive.
-        drop(self.net_ipc_handle.take());
+        self.container_net_ipc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.net_ipc_runtime = None;
         if let Ok(guard) = self.broker.read() {
             let _ = guard.flush_dns_cache();
         }
@@ -1190,6 +1203,22 @@ impl EngineSupervisor {
             };
             self.container_proxy_ports
                 .insert(container_id.clone(), container_proxy_addr.port());
+            // Fail closed: without a socket bound to this container the engine gets none (it
+            // then uses the per-container proxy port, and WebTransport stays disabled).
+            let container_net_ipc_socket = match self
+                .privacy
+                .bind_container_net_ipc_socket(&container_id)
+            {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        container = container_id.as_str(),
+                        "failed to start the container-bound net_ipc server"
+                    );
+                    None
+                }
+            };
             let proc = EngineProcess::spawn_with_audio_mute(
                 EngineSpawnConfig {
                     selection: self.selection,
@@ -1201,10 +1230,7 @@ impl EngineSupervisor {
                     profile_dir: self.profile_dir.clone(),
                     privacy_broker: Some(Arc::clone(&self.privacy.broker)),
                     privacy_proxy_addr: Some(container_proxy_addr),
-                    net_ipc_socket_path: self
-                        .privacy
-                        .net_ipc_socket_path()
-                        .map(Path::to_path_buf),
+                    net_ipc_socket_path: container_net_ipc_socket,
                     wake_tx: Some(self.wake_tx.clone()),
                 },
                 self.mute_audio,
@@ -1781,9 +1807,8 @@ mod tests {
     fn privacy_runtime_starts_net_ipc_0600_socket_and_propagates_to_servo_cmd() {
         let rt = PrivacyRuntime::start_default().expect("PrivacyRuntime should start");
         let sock_path = rt
-            .net_ipc_socket_path()
-            .expect("PrivacyRuntime must start net_ipc Unix socket")
-            .to_path_buf();
+            .bind_container_net_ipc_socket(&ContainerId::default_container())
+            .expect("PrivacyRuntime must start a container-bound net_ipc Unix socket");
         assert!(sock_path.exists(), "net_ipc socket file must exist");
 
         #[cfg(unix)]
@@ -1824,7 +1849,20 @@ mod tests {
         assert!(test_renderer_cmd.get_args().next().is_none());
         assert!(test_renderer_cmd.get_envs().next().is_none());
 
+        // Each container gets its own socket, reused on a second request.
+        let work = ContainerId::new("work");
+        let work_sock = rt.bind_container_net_ipc_socket(&work).expect("bound socket");
+        let other_sock = rt
+            .bind_container_net_ipc_socket(&ContainerId::new("../other"))
+            .expect("bound socket");
+        assert_ne!(work_sock, sock_path);
+        assert_ne!(work_sock, other_sock);
+        assert_eq!(other_sock.parent(), sock_path.parent());
+        assert_eq!(rt.bind_container_net_ipc_socket(&work).unwrap(), work_sock);
+        assert!(work_sock.exists() && other_sock.exists());
+
         drop(rt);
+        assert!(!work_sock.exists() && !other_sock.exists());
         assert!(
             !sock_path.exists(),
             "net_ipc socket must be cleaned up on PrivacyRuntime drop"
