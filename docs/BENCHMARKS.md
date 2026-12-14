@@ -67,6 +67,23 @@ Executed strictly muted on macOS 27.2.1 (`26B131`, Apple Silicon arm64) with 1 w
 
 ---
 
+### Pass 8C-2A check (2026-12-14, 3 muted runs)
+
+Adding WebTransport, AudioWorklet, WebCodecs and MediaRecorder (fork rev `fa93f487ff`) was measured on the release build of the integration commit. The comparison column is the fork-migration result below, measured the day before on a quieter machine; a same-day run of the previous build under load gave Speedometer 33,803 and geomean 18.95, so day-to-day machine load moves these numbers by roughly 10%.
+
+| Metric | Fork migration (2026-12-13) | Pass 8C-2A (2026-12-14) |
+| :--- | :--- | :--- |
+| WL Geomean (5-suite, ms) | 20.02 ± 0.18 | 17.79 ± 1.56 |
+| WL5 / Warm Load (ms) | 13.07 ± 0.97 | 12.69 ± 2.65 |
+| WL1 / WL2 / WL3 / WL4 (ms) | 35.20 / 48.40 / 10.90 / 13.40 | 23.60 / 45.00 / 7.60 / 13.30 |
+| Speedometer 3.1 (local) | 37,151.7 ± 2,741.9 | 37,735.8 ± 593.1 |
+| MotionMark (local) | 29,103.6 | 29,076.5 |
+| Cold Load (ms) | 45.0 ± 0.5 | 46.7 ± 1.5 |
+| Startup (ms) | 1,874.6 ± 36.4 | 1,846.3 ± 27.0 |
+| RSS idle / 1 tab / 10 tabs / 25 tabs (MiB) | — | 188.0 / 209.4 / 389.8 / 499.8 |
+
+No regression is visible from the four features. The WL1 and WL3 improvements are not explained by any change in this pass and should be read as run-to-run variation until reproduced.
+
 ### Fork-migration A/B (2026-12-13, same session, 3 muted runs each)
 
 Rebasing the Servo/Stylo patches onto `servo/main` (pinned `damascus-main` fork revs) was checked against a same-session release build of the previous commit (`ab3c5f6`, Servo v0.9.0 + `patches/servo/`):
