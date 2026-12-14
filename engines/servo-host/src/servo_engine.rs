@@ -2497,6 +2497,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.dom_webrtc_transceiver_enabled = true;
     preferences.dom_canvas_capture_enabled = true;
     preferences.dom_mediarecorder_enabled = true;
+    preferences.dom_webcodecs_enabled = true;
     preferences.dom_worklet_enabled = true;
     preferences.dom_audioworklet_enabled = true;
     preferences.dom_notification_enabled = true;
