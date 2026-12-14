@@ -1644,7 +1644,26 @@ fn pass8c2_webcodecs_live_codecs_are_capped_per_global() {
         const flushOfFirst = await settled(encoders[0].flush());
         for (const encoder of encoders) if (encoder.state !== "closed") encoder.close();
         const again = await encodeFrames("vp8", 3);
-        return { states, errors, flushOfRefused, flushOfFirst, again: { chunks: again.chunks.length, errors: again.errors } };
+        // A codec that is reset over and over lets go of one implementation after the
+        // other, without waiting for them to end.
+        const resetErrors = [];
+        const resetting = new VideoEncoder({ output: () => {}, error: (e) => resetErrors.push(e.name) });
+        const started = performance.now();
+        for (let i = 0; i < 60; i++) {
+            resetting.configure({ codec: "vp8", width: 320, height: 240 });
+            const frame = makeFrame(i, 320, 240);
+            resetting.encode(frame);
+            frame.close();
+            resetting.reset();
+        }
+        const resetMilliseconds = performance.now() - started;
+        resetting.configure({ codec: "vp8", width: 64, height: 48 });
+        const last = makeFrame(0);
+        resetting.encode(last);
+        last.close();
+        const flushAfterResets = await settled(resetting.flush());
+        resetting.close();
+        return { states, errors, flushOfRefused, flushOfFirst, again: { chunks: again.chunks.length, errors: again.errors }, resetErrors, resetMilliseconds, flushAfterResets };
         "#,
     );
     let states = res["states"].as_array().unwrap();
@@ -1666,6 +1685,9 @@ fn pass8c2_webcodecs_live_codecs_are_capped_per_global() {
     assert_eq!(res["flushOfFirst"], "resolved", "{res}");
     assert_eq!(res["again"]["chunks"], 3, "{res}");
     assert_eq!(res["again"]["errors"], serde_json::json!([]), "{res}");
+    assert_eq!(res["resetErrors"], serde_json::json!([]), "{res}");
+    assert_eq!(res["flushAfterResets"], "resolved", "{res}");
+    eprintln!("60 resets with work in progress took {} ms", res["resetMilliseconds"]);
     assert_engine_alive(&harness, 2);
 }
 
@@ -2066,6 +2088,26 @@ fn pass8c2_webcodecs_oversized_frames_in_bitstreams_are_refused() {
         // An IDR slice: first_mb_in_slice 0, slice_type 7 (I), pic_parameter_set_id 0, ...
         const slice = bits().ue(0).ue(7).ue(0).u(4, 0).ue(0).u(4, 0).u(1, 0).u(1, 0).ue(0).u(32, 0x5a5a5a5a | 0).nal(0x65);
         result.h264 = await decodeAll({ codec: "avc1.42001f" }, [{ type: "key", timestamp: 0, data: new Uint8Array([...sps, ...pps, ...slice]) }]);
+
+        // VP9 frames other than key frames can have a size of their own as well. Each of
+        // these follows a real key frame of 64x48 pixels.
+        const vp9Stream = await encodeFrames("vp09.00.10.08", 2, { latencyMode: "realtime" });
+        const vp9Config = vp9Stream.config;
+        const realKey = asInput(vp9Stream.chunks[0]);
+        const padded = (bytes) => { const data = new Uint8Array(32); data.set(bytes); return data; };
+        result.vp9Control = await decodeAll(vp9Config, vp9Stream.chunks.map(asInput));
+        // An inter frame that refers to no frame for its size, and says 65536x65536.
+        result.vp9Inter = await decodeAll(vp9Config, [realKey, { type: "delta", timestamp: 1, data: padded([0x86, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0x80]) }]);
+        // An intra-only frame of 65536x65536 pixels, which is not shown.
+        result.vp9IntraOnly = await decodeAll(vp9Config, [realKey, { type: "delta", timestamp: 1, data: padded([0x84, 0x89, 0x30, 0x68, 0x40, 0x1f, 0xff, 0xff, 0xff, 0xe0]) }]);
+        // A superframe of the real key frame and a key frame of 65536x65536 pixels that is
+        // not shown, with the index of their sizes at the end.
+        const hiddenKey = padded([0x80, 0x49, 0x83, 0x42, 0x2f, 0xff, 0xff, 0xff, 0xf0]);
+        const size = (length) => [length & 0xff, length >> 8];
+        const index = [0xc9, ...size(realKey.data.length), ...size(hiddenKey.length), 0xc9];
+        result.vp9Superframe = await decodeAll(vp9Config, [{ type: "key", timestamp: 0, data: new Uint8Array([...realKey.data, ...hiddenKey, ...index]) }]);
+        // An index that does not match the chunk.
+        result.vp9BadIndex = await decodeAll(vp9Config, [{ type: "key", timestamp: 0, data: new Uint8Array([...realKey.data, 0xc9, 0xff, 0xff, 0xff, 0xff, 0xc9]) }]);
         return result;
         "#,
     );
@@ -2087,6 +2129,23 @@ fn pass8c2_webcodecs_oversized_frames_in_bitstreams_are_refused() {
         );
         assert_eq!(outcome["flush"], "EncodingError", "{codec}: {res}");
         assert_eq!(outcome["state"], "closed", "{codec}: {res}");
+    }
+    assert_eq!(res["vp9Control"]["errors"], serde_json::json!([]), "{res}");
+    assert_eq!(res["vp9Control"]["timestamps"], serde_json::json!([1000, 34333]), "{res}");
+    // The sizes are refused by the look at the headers, before the decoder sees the frames.
+    for (case, message) in [
+        ("vp9Inter", "The size of a VP9 frame is not supported"),
+        ("vp9IntraOnly", "The size of a VP9 frame is not supported"),
+        ("vp9Superframe", "The size of a VP9 frame is not supported"),
+        ("vp9BadIndex", "The index of a VP9 superframe is not valid"),
+    ] {
+        let outcome = &res[case];
+        assert_eq!(outcome["errors"], serde_json::json!(["EncodingError"]), "{case}: {res}");
+        assert_eq!(outcome["messages"], serde_json::json!([message]), "{case}: {res}");
+        assert_eq!(outcome["flush"], "EncodingError", "{case}: {res}");
+        assert_eq!(outcome["state"], "closed", "{case}: {res}");
+        // The frame of the real key frame, at most.
+        assert!(outcome["timestamps"].as_array().unwrap().len() <= 1, "{case}: {res}");
     }
     assert_engine_alive(&harness, 2);
 }
