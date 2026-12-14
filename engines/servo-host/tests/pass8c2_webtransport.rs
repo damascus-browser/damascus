@@ -44,6 +44,9 @@ enum ServerSaw {
     /// The client reset a bidirectional stream the server was reading, with this WebTransport
     /// stream error code (decoded from the HTTP/3 error code on the wire).
     ClientReset(Option<u32>),
+    /// The client reset a stream that the server had stopped reading after `hold` (see
+    /// `serve_bidi`), with this code, when the server had read this many bytes of it.
+    ClientResetWhileHeld { code: Option<u32>, bytes_read: u64 },
     /// A session request arrived with this `Origin` header.
     SessionOrigin(Option<String>),
     /// The client closed the session.
@@ -364,6 +367,7 @@ async fn serve_session(
 /// - `reset-me`: reset the sending half with code 7;
 /// - `close-session`: close the whole session with code 42 and reason `bye`;
 /// - `blast:<n>`: open a unidirectional stream and write `n` bytes (`blast_byte`) to it as
+/// - `hold`: stop reading the stream for four seconds, then report how it ended;
 ///   fast as flow control allows, counting them in `ServerProgress::blast_bytes_written`;
 /// - `many:<n>`: open `n` unidirectional streams one after the other, write `s<index>` to
 ///   each and finish it, counting them in `ServerProgress::many_streams_opened`.
@@ -377,6 +381,36 @@ async fn serve_bidi(
     progress: Arc<ServerProgress>,
 ) {
     let mut data = Vec::new();
+    let mut first = [0u8; 4096];
+    match recv.read(&mut first).await {
+        Ok(Some(n)) => data.extend_from_slice(&first[..n]),
+        Ok(None) => {}
+        Err(wtransport::error::StreamReadError::Reset(code)) => {
+            let _ = saw.send(ServerSaw::ClientReset(http3_code_to_webtransport(code)));
+            return;
+        }
+        Err(_) => return,
+    }
+    if data == b"hold" {
+        // Stop reading, so that flow control blocks the client, and see how the stream ends.
+        // A reset discards what was not read; had the client's reset waited behind its
+        // blocked data, all of that data would be read here first.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let mut bytes_read = data.len() as u64;
+        let code = loop {
+            match recv.read(&mut first).await {
+                Ok(Some(n)) => bytes_read += n as u64,
+                Ok(None) => return,
+                Err(wtransport::error::StreamReadError::Reset(code)) => break code,
+                Err(_) => return,
+            }
+        };
+        let _ = saw.send(ServerSaw::ClientResetWhileHeld {
+            code: http3_code_to_webtransport(code),
+            bytes_read,
+        });
+        return;
+    }
     match read_to_end(&mut recv, &mut data).await {
         Ok(()) => {}
         Err(wtransport::error::StreamReadError::Reset(code)) => {
@@ -658,7 +692,9 @@ fn webtransport_stream_aborts_and_server_close_surface_as_webtransport_errors() 
         const closer = await wt.createBidirectionalStream();
         const closerWriter = closer.writable.getWriter();
         await closerWriter.write(enc.encode("close-session"));
-        await closerWriter.close();
+        // The server closes the session as soon as it has the FIN, which can be before the
+        // close of the stream is reported done: that close may be rejected with the session.
+        closerWriter.close().catch(() => {});
         const info = await wt.closed;
         out.closeInfo = { closeCode: info.closeCode, reason: info.reason };
         out.openStreamAfterClose = describe(await open.readable.getReader().read().then(() => null, (e) => e));
@@ -930,6 +966,204 @@ fn webtransport_unaccepted_incoming_streams_are_held_back_and_all_arrive() {
 }
 
 #[test]
+fn webtransport_write_to_a_stream_the_peer_does_not_read_stays_pending_and_abort_resets_it() {
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        r#"
+        const wt = connect();
+        await wt.ready;
+        const out = {};
+        const after = (ms, value) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
+
+        const held = await wt.createBidirectionalStream();
+        const writer = held.writable.getWriter();
+        await writer.write(enc.encode("hold"));
+
+        // The server does not read: once the flow control windows are full a write stays
+        // pending. That pending promise is the stream's backpressure.
+        const chunk = new Uint8Array(1024 * 1024);
+        let pending = null;
+        out.completedWrites = 0;
+        for (let i = 0; i < 32; i++) {
+          const write = writer.write(chunk).then(() => "written", (e) => e);
+          if (await Promise.race([write, after(1500, "pending")]) === "pending") {
+            pending = write;
+            break;
+          }
+          out.completedWrites++;
+        }
+        out.blocked = pending !== null;
+
+        // The blocked stream holds up nothing else of the session: a datagram and another
+        // stream both make the round trip.
+        const datagramWriter = wt.datagrams.createWritable().getWriter();
+        const datagramReader = wt.datagrams.readable.getReader();
+        await datagramWriter.write(enc.encode("ping"));
+        out.datagram = dec.decode((await Promise.race([datagramReader.read(), after(5000, {})])).value);
+        const other = await wt.createBidirectionalStream();
+        const otherWriter = other.writable.getWriter();
+        await otherWriter.write(enc.encode("meanwhile"));
+        await otherWriter.close();
+        out.otherStream = await Promise.race([readAll(other.readable), after(5000, "stuck")]);
+
+        // abort() does not wait for the blocked write: it rejects it and resets the stream.
+        const reason = new WebTransportError("give up", { streamErrorCode: 11 });
+        out.abort = await Promise.race([
+          writer.abort(reason).then(() => "resolved", (e) => "rejected: " + e),
+          after(3000, "stuck"),
+        ]);
+        const outcome = await Promise.race([pending, after(3000, "stuck")]);
+        out.pendingWriteRejectedWithReason = outcome === reason;
+        wt.close();
+        return out;
+        "#,
+    );
+    assert_eq!(res["threw"], serde_json::Value::Null, "{res}");
+    assert_eq!(res["blocked"], true, "{res}");
+    assert_eq!(res["datagram"], "echo:ping", "{res}");
+    assert_eq!(res["otherStream"], "bi-echo:meanwhile", "{res}");
+    assert_eq!(res["abort"], "resolved", "{res}");
+    assert_eq!(res["pendingWriteRejectedWithReason"], true, "{res}");
+
+    // The server gets the reset with the page's code while it still is not reading, having
+    // read nothing but the first write.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let left = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .expect("the server never saw the stream reset");
+        if let ServerSaw::ClientResetWhileHeld { code, bytes_read } = fixture
+            .saw
+            .recv_timeout(left)
+            .expect("the server never saw the stream reset")
+        {
+            assert_eq!(code, Some(11));
+            assert!(
+                bytes_read < 1024 * 1024,
+                "the reset waited behind {bytes_read} bytes of blocked data"
+            );
+            break;
+        }
+    }
+}
+
+#[test]
+fn webtransport_empty_write_completes_and_does_not_hold_up_the_stream() {
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        r#"
+        const wt = connect();
+        await wt.ready;
+        const out = {};
+        const after = (ms, value) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
+        const settle = (promise) => Promise.race([promise.then(() => "resolved", (e) => "rejected: " + e), after(3000, "stuck")]);
+
+        const stream = await wt.createBidirectionalStream();
+        const writer = stream.writable.getWriter();
+        out.empty = await settle(writer.write(new Uint8Array(0)));
+        out.data = await settle(writer.write(enc.encode("after-empty")));
+        out.emptyAgain = await settle(writer.write(new ArrayBuffer(0)));
+        out.close = await settle(writer.close());
+        out.echo = await Promise.race([readAll(stream.readable), after(3000, "stuck")]);
+        wt.close();
+        return out;
+        "#,
+    );
+    assert_eq!(res["threw"], serde_json::Value::Null, "{res}");
+    assert_eq!(res["empty"], "resolved", "{res}");
+    assert_eq!(res["data"], "resolved", "{res}");
+    assert_eq!(res["emptyAgain"], "resolved", "{res}");
+    assert_eq!(res["close"], "resolved", "{res}");
+    // The server received exactly the data, and the FIN.
+    assert_eq!(res["echo"], "bi-echo:after-empty", "{res}");
+}
+
+#[test]
+fn webtransport_outgoing_datagram_queue_limit_and_max_age_are_applied() {
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        r#"
+        const wt = connect();
+        await wt.ready;
+        const out = {};
+        const datagrams = wt.datagrams;
+        const reader = datagrams.readable.getReader();
+        const writer = datagrams.createWritable().getWriter();
+        const after = (ms, value) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
+        const received = [];
+        const pump = (async () => {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) return;
+            received.push(dec.decode(value));
+          }
+        })().catch(() => {});
+
+        // Every write of a burst completes, in order, with a queue of one datagram: a write
+        // that finds the queue full waits for room instead of growing the queue.
+        datagrams.outgoingMaxBufferedDatagrams = 1;
+        const burst = [];
+        for (let i = 0; i < 20; i++) burst.push(writer.write(enc.encode("b" + i)));
+        out.burst = await Promise.race([Promise.all(burst).then(() => "written"), after(5000, "stuck")]);
+        await after(500);
+        out.burstEchoes = received.filter((d) => d.startsWith("echo:b")).length;
+        out.burstInOrder = received.join() === received.slice().sort((a, b) =>
+          Number(a.slice(6)) - Number(b.slice(6))).join();
+
+        // Two writables share the queue. With the queue full, the write of each waits, and
+        // both complete: neither takes the place of the other.
+        const second = datagrams.createWritable().getWriter();
+        const shared = [];
+        for (let i = 0; i < 6; i++) {
+          shared.push(writer.write(enc.encode("w1-" + i)));
+          shared.push(second.write(enc.encode("w2-" + i)));
+        }
+        out.twoWriters = await Promise.race([Promise.all(shared).then(() => "written"), after(5000, "stuck")]);
+        await after(500);
+        out.firstWriterEchoes = received.filter((d) => d.startsWith("echo:w1-")).length;
+        out.secondWriterEchoes = received.filter((d) => d.startsWith("echo:w2-")).length;
+
+        // Datagrams that waited in the queue longer than outgoingMaxAge are dropped, not
+        // sent. The script thread is kept busy past that age while they wait.
+        datagrams.outgoingMaxBufferedDatagrams = 64;
+        datagrams.outgoingMaxAge = 50;
+        // Each write completes as soon as its datagram is queued, and the first goes to the
+        // transport at once. No task runs between these awaits, so the others are still
+        // queued when the busy loop starts.
+        for (let i = 0; i < 10; i++) await writer.write(enc.encode("stale" + i));
+        const busyUntil = performance.now() + 300;
+        while (performance.now() < busyUntil) {}
+        out.stale = "written";
+        await after(500);
+        out.staleEchoes = received.filter((d) => d.startsWith("echo:stale")).length;
+
+        // With no age limit they are all sent again.
+        datagrams.outgoingMaxAge = Infinity;
+        for (let i = 0; i < 5; i++) await writer.write(enc.encode("fresh" + i));
+        await after(500);
+        out.freshEchoes = received.filter((d) => d.startsWith("echo:fresh")).length;
+        wt.close();
+        return out;
+        "#,
+    );
+    assert_eq!(res["threw"], serde_json::Value::Null, "{res}");
+    assert_eq!(res["burst"], "written", "{res}");
+    assert_eq!(res["burstEchoes"], 20, "{res}");
+    assert_eq!(res["burstInOrder"], true, "{res}");
+    assert_eq!(res["twoWriters"], "written", "{res}");
+    assert_eq!(res["firstWriterEchoes"], 6, "{res}");
+    assert_eq!(res["secondWriterEchoes"], 6, "{res}");
+    assert_eq!(res["stale"], "written", "{res}");
+    // The first of them went to the transport at once; those behind it aged in the queue.
+    let stale = res["staleEchoes"].as_u64().expect("a count");
+    assert!(stale <= 2, "{stale} datagrams older than outgoingMaxAge were sent: {res}");
+    assert_eq!(res["freshEchoes"], 5, "{res}");
+}
+
+#[test]
 fn webtransport_connection_failures_reject_ready_and_closed_without_the_brokers_reason() {
     // A UDP port nothing listens on: the connection attempt times out in the broker.
     let dead_port = {
@@ -1100,23 +1334,54 @@ fn webtransport_compat_audit_probe_passes_verbatim() {
     assert!(probe.contains("new WebTransport("), "unexpected probe: {probe}");
 
     let fixture = Fixture::start(10);
-    let script = format!(
-        r#"(async () => {{
+    let script = |wt_fixture: &str| {
+        format!(
+            r#"(async () => {{
           const pass = (detail) => ({{ status: "PASS", detail }});
           const partial = (detail) => ({{ status: "PARTIAL", detail }});
           const fail = (detail) => ({{ status: "FAIL", detail }});
+          const PROBE_TIMEOUT_MS = 2500;
+          // What the audit page defines from its echo fixture; this test's server echoes
+          // streams and datagrams the same way.
+          const WT_FIXTURE = {wt_fixture};
           const probe = {probe};
           try {{ return await probe(); }} catch (e) {{ return fail("exception: " + e); }}
         }})()"#
+        )
+    };
+    let run = |request_id: u64, wt_fixture: String| {
+        fixture
+            .harness
+            .eval_js(request_id, &script(&wt_fixture), true)
+    };
+
+    // With a live echo server the probe passes, and says it held a session.
+    let res = run(
+        1,
+        format!(
+            r#"{{ url: "https://127.0.0.1:{}/wt", hash: {}, error: "" }}"#,
+            fixture.port, fixture.cert_hash_js
+        ),
     );
-    let started = std::time::Instant::now();
-    let res = fixture.harness.eval_js(1, &script, true);
     assert_eq!(res["status"], "PASS", "probe result: {res}");
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "the probe must not wait on the network (took {:?})",
-        started.elapsed()
+        res["detail"].as_str().is_some_and(|d| d.contains("live session")),
+        "probe result: {res}"
     );
+
+    // Without the fixture the probe fails: it cannot pass on the API surface alone.
+    let res = run(2, r#"{ url: "", hash: [], error: "not built" }"#.to_owned());
+    assert_eq!(res["status"], "FAIL", "probe result: {res}");
+
+    // With a server that is not there it fails too.
+    let res = run(
+        3,
+        format!(
+            r#"{{ url: "https://127.0.0.1:1/wt", hash: {}, error: "" }}"#,
+            fixture.cert_hash_js
+        ),
+    );
+    assert_eq!(res["status"], "FAIL", "probe result: {res}");
 }
 
 #[test]

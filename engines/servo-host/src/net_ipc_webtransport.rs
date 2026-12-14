@@ -10,8 +10,13 @@
 //! `browser_ipc::net_ipc::WT_STREAM_RECEIVE_WINDOW_BYTES` of a stream, and announces at most
 //! `WT_INCOMING_STREAM_WINDOW` peer-initiated streams of a kind, ahead of the credit that
 //! script returns through this backend as the page reads.
+//!
+//! Send flow control is this backend's: the broker acknowledges every `WtStreamData` frame
+//! once its bytes are with QUIC, and the backend keeps at most `WT_STREAM_SEND_WINDOW_BYTES`
+//! of a stream unacknowledged. A write of script is reported done only when all of it is
+//! acknowledged, so the page's write promise stays pending while the peer does not read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -19,7 +24,9 @@ use std::thread;
 
 use anyhow::{Context, Result};
 use browser_core::{ContainerId, TabId};
-use browser_ipc::net_ipc::{NetIpcConnection, NetIpcMessage, WebTransportOpenRequest};
+use browser_ipc::net_ipc::{
+    NetIpcConnection, NetIpcMessage, WT_STREAM_SEND_WINDOW_BYTES, WebTransportOpenRequest,
+};
 use script::{
     WebTransportBackend, WebTransportConnectRequest, WebTransportEventSink,
     WebTransportSendCallback, WebTransportSession, WebTransportSessionEvent,
@@ -67,9 +74,42 @@ struct Outgoing {
     done: Option<WebTransportSendCallback>,
 }
 
+/// A write of script to a stream, on its way to the broker.
+struct PendingWrite {
+    data: Vec<u8>,
+    /// How much of `data` has been put in frames.
+    sent: usize,
+    fin: bool,
+    /// Every frame of the write, the FIN included, has been sent.
+    all_sent: bool,
+    /// Frames of this write the broker has not acknowledged.
+    unacked_frames: usize,
+    done: WebTransportSendCallback,
+}
+
+/// The sending half of a stream: the writes of script not yet acknowledged by the broker.
+/// Only the first write has frames in flight.
+#[derive(Default)]
+struct StreamSend {
+    writes: VecDeque<PendingWrite>,
+    unacked_bytes: usize,
+}
+
+const CONNECTION_CLOSED: &str = "the network process connection is closed";
+
+/// Report `writes` as not sent.
+fn fail_writes(writes: impl IntoIterator<Item = PendingWrite>, reason: &str) {
+    for write in writes {
+        (write.done)(Err(reason.to_owned()));
+    }
+}
+
 struct Shared {
     /// `None` once the connection to the network process is lost.
     writer: Mutex<Option<mpsc::Sender<Outgoing>>>,
+    /// By session id and stream id. Frames of a stream are sent while this is locked, so they
+    /// reach the writer in order.
+    send_streams: Mutex<HashMap<(u64, u64), StreamSend>>,
     sessions: Mutex<HashMap<u64, Arc<WebTransportEventSink>>>,
     next_session_id: AtomicU64,
     webviews: WebViewDirectory,
@@ -86,7 +126,139 @@ impl Shared {
             }
         };
         if let Some(Some(done)) = rejected {
-            done(Err("the network process connection is closed".to_owned()));
+            done(Err(CONNECTION_CLOSED.to_owned()));
+        }
+    }
+
+    /// Send the frames of the first write of `stream` that fit in the send window.
+    fn pump_stream(&self, session_id: u64, stream_id: u64, stream: &mut StreamSend) {
+        let window = WT_STREAM_SEND_WINDOW_BYTES as usize;
+        let Some(write) = stream.writes.front_mut() else {
+            return;
+        };
+        while !write.all_sent {
+            let left = write.data.len() - write.sent;
+            let room = window.saturating_sub(stream.unacked_bytes);
+            let len = left.min(MAX_STREAM_CHUNK_BYTES).min(room);
+            if len == 0 && left > 0 {
+                // The window is full: the next acknowledgement continues the write.
+                return;
+            }
+            let chunk = write.data[write.sent..write.sent + len].to_vec();
+            write.sent += len;
+            write.all_sent = write.sent == write.data.len();
+            write.unacked_frames += 1;
+            stream.unacked_bytes += len;
+            self.send(
+                NetIpcMessage::WtStreamData {
+                    session_id,
+                    stream_id,
+                    data: chunk,
+                    fin: write.fin && write.all_sent,
+                },
+                None,
+            );
+        }
+    }
+
+    /// Queue a write of script on a stream. `done` is called once the broker has acknowledged
+    /// all of it, or with an error when the stream or the session ends first.
+    fn queue_write(
+        &self,
+        session_id: u64,
+        stream_id: u64,
+        data: Vec<u8>,
+        fin: bool,
+        done: WebTransportSendCallback,
+    ) {
+        let connected = self
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !connected {
+            return done(Err(CONNECTION_CLOSED.to_owned()));
+        }
+        // A write of nothing that does not end the stream puts nothing on the wire, so there
+        // is nothing to wait for. (Script runs the writes of a stream one after another, so
+        // completing it here cannot overtake an earlier write.)
+        if data.is_empty() && !fin {
+            return done(Ok(()));
+        }
+        let mut streams = self.send_streams.lock().unwrap_or_else(|e| e.into_inner());
+        let stream = streams.entry((session_id, stream_id)).or_default();
+        stream.writes.push_back(PendingWrite {
+            data,
+            sent: 0,
+            fin,
+            all_sent: false,
+            unacked_frames: 0,
+            done,
+        });
+        if stream.writes.len() == 1 {
+            self.pump_stream(session_id, stream_id, stream);
+        }
+    }
+
+    /// The broker handed one frame of `bytes` bytes of a stream to QUIC.
+    fn stream_data_acked(&self, session_id: u64, stream_id: u64, bytes: u32) {
+        let mut finished = Vec::new();
+        {
+            let mut streams = self.send_streams.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(stream) = streams.get_mut(&(session_id, stream_id)) else {
+                return;
+            };
+            stream.unacked_bytes = stream.unacked_bytes.saturating_sub(bytes as usize);
+            let mut stream_finished = false;
+            if let Some(write) = stream.writes.front_mut() {
+                write.unacked_frames = write.unacked_frames.saturating_sub(1);
+                if write.all_sent && write.unacked_frames == 0 {
+                    stream_finished = write.fin;
+                    finished.extend(stream.writes.pop_front());
+                }
+            }
+            if stream_finished {
+                // Nothing can follow a FIN.
+                if let Some(stream) = streams.remove(&(session_id, stream_id)) {
+                    finished.extend(stream.writes);
+                }
+            } else {
+                self.pump_stream(session_id, stream_id, stream);
+            }
+        }
+        // Run the callbacks without the lock: they may write again.
+        let mut finished = finished.into_iter();
+        if let Some(write) = finished.next() {
+            (write.done)(Ok(()));
+        }
+        fail_writes(finished, "the stream is finished");
+    }
+
+    /// The sending half of a stream ended: its writes will not be sent.
+    fn forget_stream(&self, session_id: u64, stream_id: u64, reason: &str) {
+        let stream = self
+            .send_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(session_id, stream_id));
+        if let Some(stream) = stream {
+            fail_writes(stream.writes, reason);
+        }
+    }
+
+    /// A session ended: the writes of its streams will not be sent.
+    fn forget_session_streams(&self, session_id: u64, reason: &str) {
+        let streams: Vec<StreamSend> = {
+            let mut streams = self.send_streams.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<(u64, u64)> = streams
+                .keys()
+                .filter(|(session, _)| *session == session_id)
+                .copied()
+                .collect();
+            ids.iter().filter_map(|id| streams.remove(id)).collect()
+        };
+        for stream in streams {
+            fail_writes(stream.writes, reason);
         }
     }
 
@@ -117,6 +289,7 @@ impl Shared {
         if let Some(sink) = self.remove_sink(session_id) {
             sink(event);
         }
+        self.forget_session_streams(session_id, "the session ended");
     }
 
     /// Route one frame from the network process to its session.
@@ -169,10 +342,18 @@ impl Shared {
                 session_id,
                 stream_id,
                 code,
-            } => self.emit(
+            } => {
+                self.emit(
+                    session_id,
+                    WebTransportSessionEvent::StreamStopped { stream_id, code },
+                );
+                self.forget_stream(session_id, stream_id, "the peer stopped the stream");
+            }
+            NetIpcMessage::WtStreamDataAck {
                 session_id,
-                WebTransportSessionEvent::StreamStopped { stream_id, code },
-            ),
+                stream_id,
+                bytes,
+            } => self.stream_data_acked(session_id, stream_id, bytes),
             NetIpcMessage::WtClose {
                 session_id,
                 code,
@@ -207,6 +388,16 @@ impl Shared {
                 message: format!("the network process connection was lost: {reason}"),
             });
         }
+        let streams: Vec<StreamSend> = self
+            .send_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, stream)| stream)
+            .collect();
+        for stream in streams {
+            fail_writes(stream.writes, CONNECTION_CLOSED);
+        }
     }
 }
 
@@ -227,6 +418,7 @@ impl NetIpcWebTransportBackend {
         let (tx, rx) = mpsc::channel::<Outgoing>();
         let shared = Arc::new(Shared {
             writer: Mutex::new(Some(tx)),
+            send_streams: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
             webviews,
@@ -250,7 +442,7 @@ impl NetIpcWebTransportBackend {
                 // Whatever is still queued will never be written.
                 for Outgoing { done, .. } in rx.try_iter() {
                     if let Some(done) = done {
-                        done(Err("the network process connection is closed".to_owned()));
+                        done(Err(CONNECTION_CLOSED.to_owned()));
                     }
                 }
             })
@@ -296,7 +488,7 @@ impl WebTransportBackend for NetIpcWebTransportBackend {
             .is_some();
         if !connected {
             events(WebTransportSessionEvent::Failed {
-                message: "the network process connection is closed".to_owned(),
+                message: CONNECTION_CLOSED.to_owned(),
             });
             session.closed.store(true, Ordering::Release);
             return session;
@@ -362,33 +554,8 @@ impl WebTransportSession for NetIpcSession {
         fin: bool,
         done: WebTransportSendCallback,
     ) {
-        let session_id = self.session_id;
-        if data.len() <= MAX_STREAM_CHUNK_BYTES {
-            return self.shared.send(
-                NetIpcMessage::WtStreamData {
-                    session_id,
-                    stream_id,
-                    data,
-                    fin,
-                },
-                Some(done),
-            );
-        }
-        // Only the last slice carries `fin` and reports back.
-        let mut done = Some(done);
-        let mut chunks = data.chunks(MAX_STREAM_CHUNK_BYTES).peekable();
-        while let Some(chunk) = chunks.next() {
-            let last = chunks.peek().is_none();
-            self.shared.send(
-                NetIpcMessage::WtStreamData {
-                    session_id,
-                    stream_id,
-                    data: chunk.to_vec(),
-                    fin: fin && last,
-                },
-                if last { done.take() } else { None },
-            );
-        }
+        self.shared
+            .queue_write(self.session_id, stream_id, data, fin, done);
     }
 
     fn reset_stream(&self, stream_id: u64, code: u32) {
@@ -400,6 +567,8 @@ impl WebTransportSession for NetIpcSession {
             },
             None,
         );
+        self.shared
+            .forget_stream(self.session_id, stream_id, "the stream was reset");
     }
 
     fn stop_sending(&self, stream_id: u64, code: u32) {
@@ -459,6 +628,8 @@ impl WebTransportSession for NetIpcSession {
             },
             None,
         );
+        self.shared
+            .forget_session_streams(self.session_id, "the session was closed");
     }
 }
 
