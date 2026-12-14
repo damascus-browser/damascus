@@ -174,7 +174,7 @@ impl PrivacyRuntime {
                                     Arc::clone(&broker_for_net_ipc),
                                     sock_path.clone(),
                                     tokio::runtime::Handle::current(),
-                                    NetIpcServerConfig::default(),
+                                    net_ipc_server_config(),
                                 ) {
                                     Ok(handle) => {
                                         info!(
@@ -323,6 +323,21 @@ pub struct EngineProcess {
     privacy_thread: Option<JoinHandle<()>>,
     privacy_connected: Arc<AtomicBool>,
     ephemeral_dir: Option<tempfile::TempDir>,
+}
+
+/// Whether `RUST_BROWSER_ALLOW_LOOPBACK_FIXTURES` is set (tests, the compat audit and the
+/// benchmark serve their fixtures from this machine). Parsed as in `main.rs`.
+fn loopback_fixtures_allowed() -> bool {
+    std::env::var("RUST_BROWSER_ALLOW_LOOPBACK_FIXTURES")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// The `net_ipc` server configuration of the shell: the defaults, with the WebTransport
+/// private-network guard turned off only for loopback fixtures.
+fn net_ipc_server_config() -> NetIpcServerConfig {
+    let mut config = NetIpcServerConfig::default();
+    config.webtransport.allow_private_network_fixtures = loopback_fixtures_allowed();
+    config
 }
 
 fn apply_net_ipc_socket_to_command(

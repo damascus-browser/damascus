@@ -323,6 +323,7 @@ impl WebTransportBackend for NetIpcWebTransportBackend {
                 container_id,
                 url: request.url,
                 top_level_url: request.top_level_url,
+                initiator_origin: request.origin,
                 server_certificate_hashes: request.server_certificate_hashes,
             }),
             None,

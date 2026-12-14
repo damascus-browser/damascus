@@ -605,6 +605,7 @@ fn handle_connection(
                     container_id: effective_container,
                     tab_id: req.tab_id,
                     source_url: req.top_level_url,
+                    initiator_origin: req.initiator_origin,
                     server_certificate_hashes: req.server_certificate_hashes,
                     protocols: Vec::new(),
                 };

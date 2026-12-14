@@ -182,6 +182,10 @@ pub struct WebTransportOpenRequest {
     pub container_id: ContainerId,
     pub url: String,
     pub top_level_url: Option<String>,
+    /// The serialized origin of the document or worker that opens the session, `None` when it
+    /// is opaque. The broker's private-network guard uses it, with `top_level_url`, to decide
+    /// which address spaces the session may connect to; a missing origin counts as public.
+    pub initiator_origin: Option<String>,
     /// W3C `serverCertificateHashes` (SHA-256 of the DER certificate) for pinned self-signed servers.
     pub server_certificate_hashes: Vec<[u8; 32]>,
 }
@@ -520,6 +524,7 @@ fn encode_message(msg: &NetIpcMessage) -> Result<EncodedFrame<'_>> {
             e.str(req.container_id.as_str())?;
             e.str(&req.url)?;
             e.opt_str(req.top_level_url.as_deref())?;
+            e.opt_str(req.initiator_origin.as_deref())?;
             e.u8(req.server_certificate_hashes.len() as u8);
             for hash in &req.server_certificate_hashes {
                 e.0.extend_from_slice(hash);
@@ -724,6 +729,7 @@ fn decode_message(kind: u8, body: &[u8], shm_payload: Option<Vec<u8>>) -> Result
             let container_id = ContainerId::new(d.str()?);
             let url = d.str()?;
             let top_level_url = d.opt_str()?;
+            let initiator_origin = d.opt_str()?;
             let count = d.u8()? as usize;
             if count > MAX_CERT_HASHES {
                 bail!("too many serverCertificateHashes ({count})");
@@ -741,6 +747,7 @@ fn decode_message(kind: u8, body: &[u8], shm_payload: Option<Vec<u8>>) -> Result
                 container_id,
                 url,
                 top_level_url,
+                initiator_origin,
                 server_certificate_hashes: hashes,
             })
         }
@@ -1473,6 +1480,7 @@ mod tests {
                 container_id: ContainerId::ephemeral(),
                 url: "https://wt.example.test:4433/echo".to_owned(),
                 top_level_url: None,
+                initiator_origin: Some("https://frame.example.test".to_owned()),
                 server_certificate_hashes: vec![[0xab; 32], [0x01; 32]],
             }),
             NetIpcMessage::WtOpened {

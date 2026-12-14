@@ -1,5 +1,24 @@
 //! Pure-Rust WebTransport over HTTP/3 (`wtransport` + `quinn` + `rustls`/`ring`)
 //! enforced through `PrivacyBroker`'s DNS/CNAME sinkhole, adblock, and cloud-metadata SSRF guard.
+//!
+//! # Private-network guard
+//!
+//! A session is refused when the address it would connect to lies in a more private
+//! [`AddressSpace`] than the page that asked for it (public < private < loopback), as in the
+//! browsers' Private Network Access rule: a public page cannot reach private, link-local,
+//! loopback, unspecified, multicast or broadcast addresses; a page on a private address can
+//! reach private and public ones but not loopback; a loopback page can reach anything.
+//!
+//! - The destination is judged by the IP address the QUIC connection is made to: the literal
+//!   in the URL, or the address this broker resolved and hands to `wtransport`, checked again
+//!   on the established connection. A host name that resolves, or rebinds, to a private
+//!   address is therefore refused like the address itself.
+//! - The initiator is judged by [`WebTransportOpenRequest::initiator_origin`] and
+//!   [`WebTransportOpenRequest::source_url`] (the top-level document), taking the less
+//!   private of the two; a missing or opaque one counts as public.
+//! - [`WebTransportConfig::allow_private_network_fixtures`] turns the guard off. It is `false`
+//!   by default; the shell sets it only from `RUST_BROWSER_ALLOW_LOOPBACK_FIXTURES=1`.
+//! - Cloud-metadata addresses are refused unconditionally, whatever the initiator.
 
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -13,6 +32,7 @@ use url::Url;
 use wtransport::config::{DnsLookupFuture, DnsResolver};
 use wtransport::tls::Sha256Digest;
 
+use crate::address_space::{AddressSpace, address_space_of_ip, address_space_of_origin};
 use crate::policy::normalize_host;
 use crate::proxy::is_blocked_cloud_metadata_ip;
 use crate::sinkhole::SinkholeVerdict;
@@ -25,6 +45,11 @@ pub struct WebTransportConfig {
     pub extra_root_certs: Vec<CertificateDer<'static>>,
     /// Upper bound on establishing a WebTransport QUIC/HTTP/3 session.
     pub connect_timeout: Duration,
+    /// Turns the private-network guard off, for test fixtures served from this machine. The
+    /// broker never reads the environment itself: the embedder sets this, and the shell does
+    /// so only when `RUST_BROWSER_ALLOW_LOOPBACK_FIXTURES=1`. Cloud-metadata addresses stay
+    /// blocked either way.
+    pub allow_private_network_fixtures: bool,
 }
 
 impl Default for WebTransportConfig {
@@ -32,6 +57,7 @@ impl Default for WebTransportConfig {
         Self {
             extra_root_certs: Vec::new(),
             connect_timeout: Duration::from_secs(10),
+            allow_private_network_fixtures: false,
         }
     }
 }
@@ -42,7 +68,12 @@ pub struct WebTransportOpenRequest {
     pub url: String,
     pub container_id: ContainerId,
     pub tab_id: TabId,
+    /// The URL of the top-level document of the page that opens the session.
     pub source_url: Option<String>,
+    /// The serialized origin of the document or worker that opens the session, `None` when it
+    /// is opaque or unknown. Together with `source_url` it decides which address spaces the
+    /// session may connect to (see the module documentation).
+    pub initiator_origin: Option<String>,
     /// Optional W3C `WebTransportOptions.serverCertificateHashes` (SHA-256 leaf cert pinning).
     pub server_certificate_hashes: Vec<[u8; 32]>,
     pub protocols: Vec<String>,
@@ -182,6 +213,54 @@ impl WebTransportSession {
 struct PrivacyBrokerDnsResolver {
     broker: Arc<RwLock<PrivacyBroker>>,
     container_id: ContainerId,
+    guard: DestinationGuard,
+}
+
+/// Decides whether a session may connect to an IP address: never to a cloud-metadata address,
+/// and, unless the guard is off, never to an address space more private than the initiator's.
+#[derive(Clone, Copy, Debug)]
+struct DestinationGuard {
+    initiator: AddressSpace,
+    private_network_guard: bool,
+}
+
+impl DestinationGuard {
+    fn new(req: &WebTransportOpenRequest, config: &WebTransportConfig) -> Self {
+        // Both the frame and its top-level document must be allowed to reach the destination:
+        // take the less private of the two. Unknown counts as public.
+        let initiator = address_space_of_origin(req.initiator_origin.as_deref())
+            .min(address_space_of_origin(req.source_url.as_deref()));
+        Self {
+            initiator,
+            private_network_guard: !config.allow_private_network_fixtures,
+        }
+    }
+
+    /// `Ok` when the session may connect to `ip`, otherwise the reason for the log.
+    fn check(self, ip: IpAddr) -> Result<(), String> {
+        if is_blocked_cloud_metadata_ip(ip) {
+            return Err(format!(
+                "blocked WebTransport connection to cloud metadata IP {ip}"
+            ));
+        }
+        let destination = address_space_of_ip(ip);
+        if self.private_network_guard && !destination.is_reachable_from(self.initiator) {
+            return Err(format!(
+                "blocked WebTransport connection from a {:?} page to {destination:?} address {ip} \
+                 (private-network guard)",
+                self.initiator
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Self::check`] as an I/O error, logged here because the page is told nothing.
+    fn check_io(self, ip: IpAddr) -> std::io::Result<()> {
+        self.check(ip).map_err(|reason| {
+            tracing::warn!(%reason, "WebTransport destination refused");
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason)
+        })
+    }
 }
 
 impl std::fmt::Debug for PrivacyBrokerDnsResolver {
@@ -197,6 +276,7 @@ impl DnsResolver for PrivacyBrokerDnsResolver {
         let broker = Arc::clone(&self.broker);
         let container_id = self.container_id.clone();
         let host_port = host.to_owned();
+        let guard = self.guard;
 
         Box::pin(async move {
             let (raw_host, port) = split_host_port(&host_port).ok_or_else(|| {
@@ -206,14 +286,10 @@ impl DnsResolver for PrivacyBrokerDnsResolver {
                 )
             })?;
 
-            // Literal IP fast-path (still enforces cloud-metadata SSRF block!).
+            // Literal IP fast-path. (`wtransport` does not ask the resolver about IP literals
+            // in a URL; `open_session` checks those itself. This covers any other caller.)
             if let Ok(ip) = raw_host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
-                if is_blocked_cloud_metadata_ip(ip) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("blocked WebTransport connection to cloud metadata IP {ip}"),
-                    ));
-                }
+                guard.check_io(ip)?;
                 return Ok(Some(SocketAddr::new(ip, port)));
             }
 
@@ -250,16 +326,17 @@ impl DnsResolver for PrivacyBrokerDnsResolver {
                 ));
             }
 
+            // The address returned here is the one the connection is made to, so a name that
+            // resolves (or is rebound) to a refused address cannot get past the guard.
             for ip in resolution.ips {
-                if is_blocked_cloud_metadata_ip(ip) {
-                    continue;
+                if guard.check_io(ip).is_ok() {
+                    return Ok(Some(SocketAddr::new(ip, port)));
                 }
-                return Ok(Some(SocketAddr::new(ip, port)));
             }
 
             Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("no permitted non-metadata IP addresses resolved for {normalized}"),
+                format!("no permitted IP addresses resolved for {normalized}"),
             ))
         })
     }
@@ -339,9 +416,24 @@ impl WebTransportBroker {
             PrivacyDecision::Allow { .. } | PrivacyDecision::Substitute { .. } => req.url.clone(),
         };
 
+        let guard = DestinationGuard::new(req, &self.config);
+        // `wtransport` connects straight to an IP literal without asking the resolver, so a
+        // literal destination is checked here, before any packet is sent.
+        let effective = Url::parse(&effective_url)
+            .with_context(|| format!("invalid WebTransport URL '{effective_url}'"))?;
+        let literal_ip = match effective.host() {
+            Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+            _ => None,
+        };
+        if let Some(ip) = literal_ip {
+            guard.check_io(ip)?;
+        }
+
         let dns_resolver = PrivacyBrokerDnsResolver {
             broker: Arc::clone(&self.broker),
             container_id: req.container_id.clone(),
+            guard,
         };
 
         let client_cfg = if !req.server_certificate_hashes.is_empty() {
@@ -375,6 +467,12 @@ impl WebTransportBroker {
         .await
         .map_err(|_| anyhow!("WebTransport connect timed out for {effective_url}"))?
         .with_context(|| format!("WebTransport connect failed for {effective_url}"))?;
+
+        // Belt and braces: the peer the connection really has must pass the same check.
+        if let Err(err) = guard.check_io(connection.remote_address().ip()) {
+            connection.close(0u32.into(), b"");
+            return Err(err.into());
+        }
 
         Ok(WebTransportSession { connection })
     }

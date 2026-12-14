@@ -552,6 +552,8 @@ async fn webtransport_bidi_uni_and_datagram_roundtrip_plus_privacy_block() {
         WebTransportConfig {
             extra_root_certs: vec![cert.cert_der.clone()],
             connect_timeout: Duration::from_secs(5),
+            // These tests reach localhost servers without a page: fixture mode.
+            allow_private_network_fixtures: true,
         },
     );
     let container = ContainerId::default_container();
@@ -563,6 +565,7 @@ async fn webtransport_bidi_uni_and_datagram_roundtrip_plus_privacy_block() {
             container_id: container.clone(),
             tab_id: TabId::new(),
             source_url: None,
+            initiator_origin: None,
             server_certificate_hashes: Vec::new(),
             protocols: Vec::new(),
         })
@@ -612,6 +615,7 @@ async fn webtransport_bidi_uni_and_datagram_roundtrip_plus_privacy_block() {
             container_id: container.clone(),
             tab_id: TabId::new(),
             source_url: Some("https://example.org/".to_owned()),
+            initiator_origin: None,
             server_certificate_hashes: Vec::new(),
             protocols: Vec::new(),
         })
@@ -628,6 +632,7 @@ async fn webtransport_bidi_uni_and_datagram_roundtrip_plus_privacy_block() {
             container_id: container,
             tab_id: TabId::new(),
             source_url: None,
+            initiator_origin: None,
             server_certificate_hashes: Vec::new(),
             protocols: Vec::new(),
         })
@@ -667,6 +672,8 @@ async fn net_ipc_unix_socket_end_to_end_inline_shm_blocked_webtransport_and_zero
             webtransport: WebTransportConfig {
                 extra_root_certs: vec![cert.cert_der.clone()],
                 connect_timeout: Duration::from_secs(5),
+                // These tests reach localhost servers without a page: fixture mode.
+                allow_private_network_fixtures: true,
             },
             prefer_h3: true,
             bound_container_id: None,
@@ -764,6 +771,7 @@ async fn net_ipc_unix_socket_end_to_end_inline_shm_blocked_webtransport_and_zero
             container_id: container,
             url: format!("https://localhost:{wt_port}/wt"),
             top_level_url: None,
+            initiator_origin: None,
             server_certificate_hashes: Vec::new(),
         }))
         .expect("send WtOpen");
@@ -1036,6 +1044,8 @@ async fn fable_hardening_bound_container_fetch_cancel_body_cap_and_html_encoding
             webtransport: WebTransportConfig {
                 extra_root_certs: vec![cert.cert_der.clone()],
                 connect_timeout: Duration::from_secs(5),
+                // These tests reach localhost servers without a page: fixture mode.
+                allow_private_network_fixtures: true,
             },
             prefer_h3: true,
             bound_container_id: Some(bound_container.clone()),
@@ -1129,5 +1139,211 @@ async fn fable_hardening_bound_container_fetch_cancel_body_cap_and_html_encoding
     server.shutdown();
     h3_handle.abort();
     server_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// The private-network guard, with the guard ON (the default): the destination's address space
+/// must not be more private than the initiating page's (public < private < loopback).
+#[tokio::test]
+async fn webtransport_private_network_guard_refuses_more_private_destinations() {
+    let cert = generate_ephemeral_localhost_cert();
+    let (wt_port, _uni_rx, wt_handle) = spawn_webtransport_test_server(&cert).await;
+
+    let guarded = WebTransportBroker::new(
+        build_test_broker(),
+        WebTransportConfig {
+            extra_root_certs: vec![cert.cert_der.clone()],
+            connect_timeout: Duration::from_secs(5),
+            ..WebTransportConfig::default()
+        },
+    );
+    assert!(!WebTransportConfig::default().allow_private_network_fixtures);
+    let fixture_mode = WebTransportBroker::new(
+        build_test_broker(),
+        WebTransportConfig {
+            extra_root_certs: vec![cert.cert_der.clone()],
+            connect_timeout: Duration::from_secs(5),
+            allow_private_network_fixtures: true,
+        },
+    );
+    // Opens a session to `url` for a page with this frame origin and top-level URL, and returns
+    // the whole error chain when it is refused.
+    let open = |broker: WebTransportBroker, url: String, origin: Option<&str>, top: Option<&str>| {
+        let req = WebTransportOpenRequest {
+            url,
+            container_id: ContainerId::default_container(),
+            tab_id: TabId::new(),
+            source_url: top.map(str::to_owned),
+            initiator_origin: origin.map(str::to_owned),
+            server_certificate_hashes: Vec::new(),
+            protocols: Vec::new(),
+        };
+        async move {
+            match broker.open_session(&req).await {
+                Ok(session) => {
+                    session.close(0, b"");
+                    Ok(())
+                }
+                Err(err) => Err(format!("{err:#}")),
+            }
+        }
+    };
+    let by_name = format!("https://localhost:{wt_port}/wt");
+    let by_ipv4 = format!("https://127.0.0.1:{wt_port}/wt");
+    let by_mapped_ipv6 = format!("https://[::ffff:127.0.0.1]:{wt_port}/wt");
+    const PUBLIC: (Option<&str>, Option<&str>) =
+        (Some("https://example.com"), Some("https://example.com/page"));
+    const LOOPBACK: (Option<&str>, Option<&str>) =
+        (Some("http://localhost:3000"), Some("http://localhost:3000/app"));
+
+    // A public page cannot reach a loopback literal...
+    let err = open(guarded.clone(), by_ipv4.clone(), PUBLIC.0, PUBLIC.1)
+        .await
+        .expect_err("public page -> 127.0.0.1 must be refused");
+    assert!(err.contains("private-network guard"), "{err}");
+    // ...nor its IPv4-mapped IPv6 form...
+    let err = open(guarded.clone(), by_mapped_ipv6.clone(), PUBLIC.0, PUBLIC.1)
+        .await
+        .expect_err("public page -> ::ffff:127.0.0.1 must be refused");
+    assert!(err.contains("private-network guard"), "{err}");
+    // ...nor a host name that resolves to a non-public address: the resolved address is what
+    // is judged, not the name.
+    let err = open(guarded.clone(), by_name.clone(), PUBLIC.0, PUBLIC.1)
+        .await
+        .expect_err("public page -> name resolving to loopback must be refused");
+    assert!(err.contains("no permitted IP addresses resolved"), "{err}");
+
+    // An unknown initiator is public. So is an opaque or `file:` one.
+    for (origin, top) in [
+        (None, None),
+        (Some("null"), Some("https://example.com/")),
+        (Some("file://"), Some("file:///tmp/page.html")),
+    ] {
+        open(guarded.clone(), by_name.clone(), origin, top)
+            .await
+            .expect_err("an unknown, opaque or file: initiator is public");
+    }
+    // The less private of frame and top-level document decides.
+    open(guarded.clone(), by_name.clone(), LOOPBACK.0, PUBLIC.1)
+        .await
+        .expect_err("a loopback frame inside a public page is public");
+    open(guarded.clone(), by_name.clone(), PUBLIC.0, LOOPBACK.1)
+        .await
+        .expect_err("a public frame inside a loopback page is public");
+    // A page on a private address can reach private and public addresses, not loopback.
+    let err = open(
+        guarded.clone(),
+        by_ipv4.clone(),
+        Some("http://192.168.1.20:8080"),
+        Some("http://192.168.1.20:8080/"),
+    )
+    .await
+    .expect_err("private page -> loopback must be refused");
+    assert!(err.contains("private-network guard"), "{err}");
+
+    // A loopback page may connect to loopback with the guard on: local development works.
+    open(guarded.clone(), by_name.clone(), LOOPBACK.0, LOOPBACK.1)
+        .await
+        .expect("loopback page -> loopback is allowed without the fixture flag");
+    open(
+        guarded.clone(),
+        by_name.clone(),
+        Some("http://127.0.0.1:8000"),
+        Some("http://[::1]:8000/"),
+    )
+    .await
+    .expect("loopback literals are loopback origins");
+
+    // The fixture flag restores the behaviour without the guard...
+    open(fixture_mode.clone(), by_name.clone(), PUBLIC.0, PUBLIC.1)
+        .await
+        .expect("fixture mode: public page -> loopback is allowed");
+    open(fixture_mode.clone(), by_name.clone(), None, None)
+        .await
+        .expect("fixture mode: unknown initiator -> loopback is allowed");
+    // ...but cloud-metadata addresses stay refused for everyone, before anything is sent.
+    for broker in [&guarded, &fixture_mode] {
+        let err = open(
+            broker.clone(),
+            "https://169.254.169.254/wt".to_owned(),
+            LOOPBACK.0,
+            LOOPBACK.1,
+        )
+        .await
+        .expect_err("cloud metadata must be refused");
+        assert!(err.contains("cloud metadata"), "{err}");
+    }
+
+    wt_handle.abort();
+}
+
+/// The guard as the renderer meets it: over `net_ipc`, with the default server configuration.
+#[tokio::test]
+async fn net_ipc_webtransport_private_network_guard_uses_the_initiator_sent_in_wt_open() {
+    let cert = generate_ephemeral_localhost_cert();
+    let (wt_port, _uni_rx, wt_handle) = spawn_webtransport_test_server(&cert).await;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("damascus-net-ipc-pna-{}-{unique}", std::process::id()));
+    let sock_path = tmp_dir.join("broker-net.sock");
+    let mut server = PrivacyBroker::start_net_ipc_server(
+        build_test_broker(),
+        sock_path.clone(),
+        tokio::runtime::Handle::current(),
+        NetIpcServerConfig {
+            webtransport: WebTransportConfig {
+                extra_root_certs: vec![cert.cert_der.clone()],
+                connect_timeout: Duration::from_secs(5),
+                ..WebTransportConfig::default()
+            },
+            ..NetIpcServerConfig::default()
+        },
+    )
+    .expect("start_net_ipc_server");
+
+    tokio::task::spawn_blocking(move || {
+        let mut conn = NetIpcConnection::connect(&sock_path).expect("connect net_ipc");
+        let mut open = |session_id: u64, origin: Option<&str>, top: Option<&str>| {
+            conn.send(&NetIpcMessage::WtOpen(NetWtOpenRequest {
+                session_id,
+                tab_id: TabId::new(),
+                container_id: ContainerId::default_container(),
+                url: format!("https://localhost:{wt_port}/wt"),
+                top_level_url: top.map(str::to_owned),
+                initiator_origin: origin.map(str::to_owned),
+                server_certificate_hashes: Vec::new(),
+            }))
+            .expect("send WtOpen");
+            loop {
+                match conn.recv().expect("recv").expect("a reply") {
+                    NetIpcMessage::WtOpened { session_id: id, .. } if id == session_id => {
+                        break true;
+                    }
+                    NetIpcMessage::WtError { session_id: id, .. } if id == session_id => {
+                        break false;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        assert!(
+            !open(1, Some("https://example.com"), Some("https://example.com/")),
+            "a public page must not reach a loopback server"
+        );
+        assert!(!open(2, None, None), "an unknown initiator is public");
+        assert!(
+            open(3, Some("http://localhost:8080"), Some("http://localhost:8080/")),
+            "a loopback page may reach a loopback server"
+        );
+    })
+    .await
+    .expect("net_ipc client");
+
+    server.shutdown();
+    wt_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
