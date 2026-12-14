@@ -2454,8 +2454,8 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     let opts = Opts {
         multiprocess: false,
         sandbox: config.sandbox,
-        config_dir: Some(active_container_dir.clone()),
-        temporary_storage: false,
+        storage_directory: Some(active_container_dir.clone()),
+        cache_directory: Some(active_container_dir.clone()),
         ..Default::default()
     };
 
@@ -2511,8 +2511,8 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.dom_indexeddb_enabled = true;
     preferences.dom_offscreen_canvas_enabled = true;
     preferences.dom_crypto_subtle_enabled = true;
-    preferences.dom_cookiestore_enabled = true;
     preferences.layout_css_container_queries_enabled = true;
+    preferences.layout_css_anchor_positioning_enabled = true;
     preferences.layout_css_aspect_ratio_enabled = true;
     preferences.layout_css_backdrop_filter_enabled = true;
     preferences.layout_css_columns_enabled = true;
@@ -2524,7 +2524,8 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.dom_webgpu_enabled = true;
     preferences.dom_webgl2_enabled = true;
     preferences.network_use_webpki_roots = true;
-    preferences.network_http_disk_cache = http_disk_cache_path;
+    // The disk cache lives in `Opts::cache_directory`; an empty path means ephemeral (disabled).
+    preferences.network_http_disk_cache_enabled = !http_disk_cache_path.is_empty();
     preferences.network_http_disk_cache_size = http_disk_cache_size;
 
     // M4/Pass-4 performance & memory tuning
@@ -3631,12 +3632,21 @@ fn handle_control_command(
                                 if existing_cookie.secure() == Some(true) {
                                     removal.push_str("; Secure");
                                 }
-                                if let Ok(parsed_removal) = removal.parse() {
-                                    servo.site_data_manager().set_cookie_for_url(
-                                        parsed_url.clone(),
-                                        parsed_removal,
-                                        None,
-                                    );
+                                // RFC 6265bis §5.7 step 23 only replaces a stored cookie whose
+                                // host-only flag matches, and the embedder API does not expose
+                                // that flag: expire both the host-only and the Domain variant.
+                                let mut removals = vec![removal.clone()];
+                                if let Some(domain) = existing_cookie.domain() {
+                                    removals.push(format!("{removal}; Domain={domain}"));
+                                }
+                                for removal in removals {
+                                    if let Ok(parsed_removal) = removal.parse() {
+                                        servo.site_data_manager().set_cookie_for_url(
+                                            parsed_url.clone(),
+                                            parsed_removal,
+                                            None,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -5996,8 +6006,8 @@ impl ServoBackend {
                 let backend_temp_dir = tempfile::tempdir().ok();
                 let opts = Opts {
                     multiprocess: false,
-                    config_dir: backend_temp_dir.as_ref().map(|d| d.path().to_path_buf()),
-                    temporary_storage: false,
+                    storage_directory: backend_temp_dir.as_ref().map(|d| d.path().to_path_buf()),
+                    cache_directory: backend_temp_dir.as_ref().map(|d| d.path().to_path_buf()),
                     ..Default::default()
                 };
 

@@ -67,6 +67,22 @@ Executed strictly muted on macOS 27.2.1 (`26B131`, Apple Silicon arm64) with 1 w
 
 ---
 
+### Fork-migration A/B (2026-12-13, same session, 3 muted runs each)
+
+Rebasing the Servo/Stylo patches onto `servo/main` (pinned `damascus-main` fork revs) was checked against a same-session release build of the previous commit (`ab3c5f6`, Servo v0.9.0 + `patches/servo/`):
+
+| Metric | Before (`ab3c5f6`) | After (fork revs) |
+| :--- | :--- | :--- |
+| WL Geomean (5-suite, ms) | 19.54 ± 0.39 | 20.02 ± 0.18 |
+| WL5 / Warm Load (ms) | 11.80 ± 1.09 | 13.07 ± 0.97 |
+| WL1 / WL2 / WL3 / WL4 (ms) | 34.20 / 48.40 / 11.00 / 13.90 | 35.20 / 48.40 / 10.90 / 13.40 |
+| Speedometer 3.1 (local) | 36,308.6 ± 283.8 | 37,151.7 ± 2,741.9 |
+| MotionMark (local) | 29,177.4 | 29,103.6 |
+| Cold Load (ms) | 50.6 ± 3.7 | 45.0 ± 0.5 |
+| Startup (ms) | 1,887.4 ± 17.8 | 1,874.6 ± 36.4 |
+
+Two open items predate the migration and reproduce on `ab3c5f6`: **Startup** is ~1.9 s in the benchmark (it was 401.6 ms in the Pass 8B table) because each run uses a fresh `HOME`, so the pre-sandbox `gstreamer::init()` rescans the plugin registry (~0.11 s with a cached registry); and **WL5** sits at 11.8–13.1 ms against the 8.67 ms recorded earlier, which lifts the geomean above the 17.78 ms figure.
+
 ## 3. Pass 7 Generalized Servo Performance Leap (`WL2`, `WL3`, `WL4` & `WL Geomean`)
 
 Pass 7 (`#213`) targeted the two generalized bottlenecks surfaced by Pass 6's anti-overfitting 5-workload suite (`WL2 Table/Feed Append` and `WL3 Non-Geo Style Mutation`) with **4 spec-compliant, non-overfitted upstream Servo improvements** (`patches/servo/servo-layout` + `patches/servo/servo-script`, `MPL-2.0` preserved):

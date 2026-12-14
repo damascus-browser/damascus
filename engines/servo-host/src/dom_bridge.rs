@@ -3,7 +3,7 @@
 //!
 //! Designed as a standalone module wired into `servo_engine.rs` during M5 integration.
 
-use accesskit_consumer::{Node as ConsumerNode, Tree as ConsumerTree, TreeChangeHandler};
+use accesskit_consumer::{NodeRef as ConsumerNode, Tree as ConsumerTree, TreeChangeHandler};
 use browser_core::{
     AxNodeSnapshot, BoundingBox, ConsoleEntry, DomAxSnapshot, ElementAction, ElementRef,
     InterceptAction, NetworkInterceptRule, SetOfMarkLabel, SnapshotDiffOp, TabId,
@@ -14,7 +14,7 @@ use serde_json::Value;
 use servo::JSValue;
 use servo::accesskit::{
     Node as AccessKitNode, NodeId as AccessKitNodeId, Role as AccessKitRole,
-    Tree as AccessKitTree, TreeId, TreeUpdate,
+    TreeId, TreeInfo as AccessKitTree, TreeUpdate,
 };
 use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};

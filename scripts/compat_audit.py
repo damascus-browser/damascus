@@ -3428,10 +3428,10 @@ def render_markdown_report(analysis: Dict[str, Any], raw_by_browser: Dict[str, D
     )
     lines.append("")
 
-    lines.append("### Disciplined Servo Patchset Hygiene (`[patch.crates-io]` / `patches/servo/`)")
+    lines.append("### Disciplined Servo Patchset Hygiene (pinned `damascus-main` revs of the `damascus-browser/servo` + `damascus-browser/stylo` forks)")
     lines.append("")
     lines.append("If we adopt **Strategy B (Upstream-First Servo Patchset)**, enforce four strict guardrails so the patchset never becomes an unmaintainable fork:")
-    lines.append("1. **Workspace Plumbing:** Pin Servo to tagged monthly releases in `engines/servo-host/Cargo.toml` and isolate local fixes via `[patch.crates-io]` (or git branch/submodule under `patches/servo/`) targeting only `components/script`, `components/style`, `components/net`, or embedder glue.")
+    lines.append("1. **Workspace Plumbing:** Pin Servo to an immutable fork revision in `engines/servo-host/Cargo.toml` and isolate local fixes as atomic topic commits on the `damascus-main` branches of the `damascus-browser/servo` and `damascus-browser/stylo` forks (pinned by immutable `rev`, rebased onto `servo/main`), targeting only `components/script`, `components/style`, `components/net`, or embedder glue.")
     lines.append("2. **Patch Budget Rule (Carry Only Buckets 1–2 + Select Bucket 3):** Never carry Bucket 4 multi-quarter epics (WebRTC, Service Workers) as private forks — contribute those upstream directly or wait for Servo releases. Keep the out-of-tree queue `<15` small, atomic commits and open an upstream `servo/servo` PR for every patch so it drops out of our patchset on the next monthly rebase.")
     lines.append("3. **License Compatibility (`MPL-2.0` ↔ `AGPL-3.0-only`):** Servo is licensed under **`MPL-2.0`** (file-level weak copyleft). Under MPL-2.0 Section 3.3, combining MPL-2.0 code into an **`AGPL-3.0-only`** Larger Work is **explicitly permitted and license-clean**, provided modified Servo source files retain their MPL-2.0 notices (which also makes upstreaming PRs to `servo/servo` frictionless!).")
     lines.append("4. **Automated Rebase & Regression Gate:** On every monthly Servo bump, gate the rebase in CI on `python3 scripts/compat_audit.py --browsers rust_browser`, `python3 scripts/wpt_runner.py`, and `python3 scripts/check_licenses.py` so every carried patch has a live behavioral probe proving it still works and automatically detects when upstream lands a native fix.")

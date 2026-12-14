@@ -481,6 +481,7 @@ fn pass8a_webrtc_peerconnection_datachannel_loopback_and_mediadevices() {
                             resolve(m.data);
                         };
                     };
+                    try {
                     const dc = pc1.createDataChannel("audit");
                     dc.onopen = () => { trace.push("pc1_dc_open"); dc.send("rtc-ok"); };
                     const offer = await pc1.createOffer();
@@ -504,6 +505,10 @@ fn pass8a_webrtc_peerconnection_datachannel_loopback_and_mediadevices() {
                         await pc1.addIceCandidate(c).catch((err) => trace.push("pc1_addIce_err:" + err));
                     }
                     trace.push("pc1_setRemote_ok");
+                    } catch (err) {
+                        clearTimeout(timer);
+                        resolve("ERROR:" + err + " trace=" + JSON.stringify(trace));
+                    }
                 });
             } finally {
                 pc1.close();
