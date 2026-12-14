@@ -7,7 +7,7 @@
 //! a `Blob` with plausible magic bytes.
 #![cfg(feature = "media-gstreamer")]
 
-mod common;
+use crate::common;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};

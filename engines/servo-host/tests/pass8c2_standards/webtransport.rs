@@ -16,7 +16,7 @@
 //! - constructor validation, and the `net.webtransport` probe of `scripts/compat_audit.py`
 //!   run verbatim.
 
-mod common;
+use crate::common;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};

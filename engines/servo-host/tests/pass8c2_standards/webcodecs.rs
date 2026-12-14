@@ -6,7 +6,7 @@
 //!   round-trips through real GStreamer codecs
 //! - the JS of the `media.webcodecs` probe in `scripts/compat_audit.py`
 
-mod common;
+use crate::common;
 
 use common::LiveServoHarness;
 

@@ -9,26 +9,26 @@ This document attributes all third-party Rust crates across both the root Cargo 
 ## 1. SPDX License Summary
 
 - **Root Workspace (`Cargo.toml`)**: 926 total resolved packages (40 unique SPDX expressions)
-- **Isolated Servo Package (`engines/servo-host/Cargo.toml`)**: 974 total resolved packages (48 unique SPDX expressions)
-- **Deduplicated Third-Party Crate Versions**: 1346 packages
+- **Isolated Servo Package (`engines/servo-host/Cargo.toml`)**: 1040 total resolved packages (49 unique SPDX expressions)
+- **Deduplicated Third-Party Crate Versions**: 1348 packages
 
 | SPDX License Expression | Root Workspace | `servo-host` | Unique Third-Party Crates |
 |---|---:|---:|---:|
-| `MIT OR Apache-2.0` | 382 | 381 | 503 |
-| `MIT` | 176 | 161 | 246 |
-| `Apache-2.0 OR MIT` | 103 | 103 | 141 |
-| `MPL-2.0` | 10 | 98 | 106 |
-| `MIT/Apache-2.0` | 46 | 40 | 61 |
+| `MIT OR Apache-2.0` | 382 | 415 | 503 |
+| `MIT` | 176 | 172 | 247 |
+| `Apache-2.0 OR MIT` | 103 | 106 | 141 |
+| `MPL-2.0` | 10 | 102 | 106 |
+| `MIT/Apache-2.0` | 46 | 47 | 62 |
 | `Unicode-3.0` | 22 | 50 | 59 |
-| `Apache-2.0` | 31 | 21 | 47 |
+| `Apache-2.0` | 31 | 22 | 47 |
 | `Apache-2.0 WITH LLVM-exception` | 29 | 1 | 30 |
-| `BSD-3-Clause` | 12 | 19 | 21 |
+| `BSD-3-Clause` | 12 | 20 | 21 |
 | `Zlib OR Apache-2.0 OR MIT` | 19 | 12 | 19 |
 | `Unlicense OR MIT` | 11 | 15 | 16 |
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 15 | 5 | 15 |
 | `Apache-2.0/MIT` | 7 | 2 | 8 |
-| `MIT OR Apache-2.0 OR Zlib` | 6 | 6 | 7 |
-| `BSD-2-Clause` | 5 | 4 | 5 |
+| `MIT OR Apache-2.0 OR Zlib` | 6 | 7 | 7 |
+| `BSD-2-Clause` | 5 | 5 | 5 |
 | `ISC` | 3 | 4 | 4 |
 | `Unlicense/MIT` | 4 | 3 | 4 |
 | `Zlib` | 3 | 4 | 4 |
@@ -47,10 +47,10 @@ This document attributes all third-party Rust crates across both the root Cargo 
 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | 2 | 2 | 2 |
 | `MIT OR Zlib OR Apache-2.0` | 2 | 2 | 2 |
 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 | 1 | 1 |
-| `(MIT OR Apache-2.0) AND Apache-2.0` | 1 | 0 | 1 |
+| `(MIT OR Apache-2.0) AND Apache-2.0` | 1 | 1 | 1 |
 | `(MIT OR Apache-2.0) AND NCSA` | 1 | 1 | 1 |
 | `0BSD OR MIT OR Apache-2.0` | 1 | 1 | 1 |
-| `AGPL-3.0-only` | 11 | 3 | 1 |
+| `AGPL-3.0-only` | 11 | 5 | 1 |
 | `Apache-2.0 / MIT` | 1 | 1 | 1 |
 | `Apache-2.0 AND ISC` | 1 | 1 | 1 |
 | `Apache-2.0 AND MIT` | 0 | 1 | 1 |
@@ -98,7 +98,7 @@ The following non-Cargo open-source projects, rule catalogs, bundled asset stubs
 
 ## 4. Complete Third-Party Cargo Crate Appendix
 
-All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `engines/servo-host/Cargo.toml`:
+All **1348** third-party Cargo crate versions resolved across `Cargo.toml` and `engines/servo-host/Cargo.toml`:
 
 | Crate | Version | SPDX License | Scope | Authors | Repository / Source |
 |---|---|---|---|---|---|
@@ -108,12 +108,12 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `accesskit_consumer` | `0.39.3` | `MIT OR Apache-2.0` | servo-host | The AccessKit contributors | https://github.com/AccessKit/accesskit |
 | `accesskit_macos` | `0.26.3` | `MIT OR Apache-2.0` | workspace | The AccessKit contributors | https://github.com/AccessKit/accesskit |
 | `accesskit_windows` | `0.34.0` | `MIT OR Apache-2.0` | workspace | The AccessKit contributors | https://github.com/AccessKit/accesskit |
-| `adblock` | `0.13.7` | `MPL-2.0` | workspace | Anton Lazarev <alazarev@brave.com>, Andrius Aucinas | https://github.com/brave/adblock-rust/ |
-| `addr` | `0.15.6` | `MIT/Apache-2.0` | workspace | rushmorem <rushmore@webenchanter.com> | https://github.com/addr-rs/addr |
+| `adblock` | `0.13.7` | `MPL-2.0` | servo-host, workspace | Anton Lazarev <alazarev@brave.com>, Andrius Aucinas | https://github.com/brave/adblock-rust/ |
+| `addr` | `0.15.6` | `MIT/Apache-2.0` | servo-host, workspace | rushmorem <rushmore@webenchanter.com> | https://github.com/addr-rs/addr |
 | `addr2line` | `0.26.1` | `Apache-2.0 OR MIT` | workspace | — | https://github.com/gimli-rs/addr2line |
 | `addr2line` | `0.27.1` | `Apache-2.0 OR MIT` | servo-host, workspace | — | https://github.com/gimli-rs/addr2line |
 | `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | servo-host, workspace | Jonas Schievink <jonasschievink@gmail.com>, oyvindln <oyvindln@users.noreply.github.com> | https://github.com/oyvindln/adler2 |
-| `aead` | `0.5.2` | `MIT OR Apache-2.0` | workspace | RustCrypto Developers | https://github.com/RustCrypto/traits |
+| `aead` | `0.5.2` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/traits |
 | `aead` | `0.6.1` | `MIT OR Apache-2.0` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/traits |
 | `aes` | `0.8.4` | `MIT OR Apache-2.0` | workspace | RustCrypto Developers | https://github.com/RustCrypto/block-ciphers |
 | `aes` | `0.9.2` | `MIT OR Apache-2.0` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/block-ciphers |
@@ -141,16 +141,16 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `arboard` | `3.7.0` | `MIT OR Apache-2.0` | servo-host | — | https://github.com/1Password/arboard |
 | `arg_enum_proc_macro` | `0.3.4` | `MIT` | servo-host, workspace | Luca Barbato <lu_zero@gentoo.org> | https://github.com/lu-zero/arg_enum_proc_macro |
 | `argon2` | `0.6.0` | `MIT OR Apache-2.0` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/password-hashes |
-| `array-const-fn-init` | `0.1.1` | `MIT/Apache-2.0` | workspace | Harald Hoyer <harald@redhat.com> | https://github.com/haraldh/array-const-fn-init |
+| `array-const-fn-init` | `0.1.1` | `MIT/Apache-2.0` | servo-host, workspace | Harald Hoyer <harald@redhat.com> | https://github.com/haraldh/array-const-fn-init |
 | `arrayref` | `0.3.9` | `BSD-2-Clause` | servo-host, workspace | David Roundy <roundyd@physics.oregonstate.edu> | https://github.com/droundy/arrayref |
 | `arraystring` | `0.3.0` | `MIT OR Apache-2.0` | servo-host | Paulo Cabral Sanz <paulosanz@poli.ufrj.br> | https://github.com/paulocsanz/arraystring |
 | `arrayvec` | `0.7.9` | `MIT OR Apache-2.0` | servo-host, workspace | bluss | https://github.com/bluss/arrayvec |
 | `as-slice` | `0.2.1` | `MIT OR Apache-2.0` | servo-host, workspace | Jorge Aparicio <jorge@japaric.io>, Emil Fresk <emil.fresk@gmail.com> | https://github.com/japaric/as-slice |
 | `ash` | `0.38.0+1.3.281` | `MIT OR Apache-2.0` | servo-host, workspace | Maik Klein <maikklein@googlemail.com>, Benjamin Saunders <ben.e.saunders@gmail.com>, Marijn Suijten <marijn@traverseresearch.nl> | https://github.com/ash-rs/ash |
 | `ashpd` | `0.14.3` | `MIT` | workspace | Bilal Elmoussaoui <bil.elmoussaoui@gmail.com> | https://github.com/bilelmoussaoui/ashpd |
-| `asn1-rs` | `0.7.2` | `MIT OR Apache-2.0` | workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/asn1-rs.git |
-| `asn1-rs-derive` | `0.6.0` | `MIT OR Apache-2.0` | workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/asn1-rs.git |
-| `asn1-rs-impl` | `0.2.0` | `MIT/Apache-2.0` | workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/asn1-rs.git |
+| `asn1-rs` | `0.7.2` | `MIT OR Apache-2.0` | servo-host, workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/asn1-rs.git |
+| `asn1-rs-derive` | `0.6.0` | `MIT OR Apache-2.0` | servo-host, workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/asn1-rs.git |
+| `asn1-rs-impl` | `0.2.0` | `MIT/Apache-2.0` | servo-host, workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/asn1-rs.git |
 | `async-broadcast` | `0.7.2` | `MIT OR Apache-2.0` | servo-host | Stjepan Glavina <stjepang@gmail.com>, Yoshua Wuyts <yoshuawuyts@gmail.com>, Zeeshan Ali Khan <zeeshanak@gnome.org> | https://github.com/smol-rs/async-broadcast |
 | `async-channel` | `2.5.0` | `Apache-2.0 OR MIT` | servo-host, workspace | Stjepan Glavina <stjepang@gmail.com> | https://github.com/smol-rs/async-channel |
 | `async-compression` | `0.4.54` | `MIT OR Apache-2.0` | servo-host | Wim Looman <wim@nemo157.com>, Allen Bui <fairingrey@gmail.com> | https://github.com/Nullus157/async-compression |
@@ -187,7 +187,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `bindgen` | `0.72.1` | `BSD-3-Clause` | servo-host | Jyun-Yan You <jyyou.tw@gmail.com>, Emilio Cobos Álvarez <emilio@crisal.io>, Nick Fitzgerald <fitzgen@gmail.com> (+1 more) | https://github.com/rust-lang/rust-bindgen |
 | `bit-set` | `0.11.1` | `Apache-2.0 OR MIT` | servo-host, workspace | Alexis Beingessner <a.beingessner@gmail.com> | https://github.com/contain-rs/bit-vec |
 | `bit-vec` | `0.10.2` | `Apache-2.0 OR MIT` | servo-host, workspace | Alexis Beingessner <a.beingessner@gmail.com> | https://github.com/contain-rs/bit-vec |
-| `bit-vec` | `0.9.1` | `Apache-2.0 OR MIT` | workspace | Alexis Beingessner <a.beingessner@gmail.com> | https://github.com/contain-rs/bit-vec |
+| `bit-vec` | `0.9.1` | `Apache-2.0 OR MIT` | servo-host, workspace | Alexis Beingessner <a.beingessner@gmail.com> | https://github.com/contain-rs/bit-vec |
 | `bit_field` | `0.10.4` | `MIT OR Apache-2.0` | servo-host, workspace | Philipp Oppermann <dev@phil-opp.com> | https://github.com/phil-opp/rust-bit-field |
 | `bitflags` | `1.3.2` | `MIT/Apache-2.0` | servo-host, workspace | The Rust Project Developers | https://github.com/bitflags/bitflags |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | servo-host, workspace | The Rust Project Developers | https://github.com/bitflags/bitflags |
@@ -239,7 +239,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `ciborium` | `0.2.2` | `Apache-2.0` | workspace | Nathaniel McCallum <npmccallum@profian.com> | https://github.com/enarx/ciborium |
 | `ciborium-io` | `0.2.2` | `Apache-2.0` | workspace | Nathaniel McCallum <npmccallum@profian.com> | https://github.com/enarx/ciborium |
 | `ciborium-ll` | `0.2.2` | `Apache-2.0` | workspace | Nathaniel McCallum <npmccallum@profian.com> | https://github.com/enarx/ciborium |
-| `cipher` | `0.4.4` | `MIT OR Apache-2.0` | workspace | RustCrypto Developers | https://github.com/RustCrypto/traits |
+| `cipher` | `0.4.4` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/traits |
 | `cipher` | `0.5.2` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/traits |
 | `clang-sys` | `1.9.1` | `Apache-2.0` | servo-host | Kyle Mayes <kyle@mayeses.com> | https://github.com/KyleMayes/clang-sys |
 | `clap` | `4.6.10` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/clap-rs/clap |
@@ -301,7 +301,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `crc32fast` | `1.5.6` | `MIT OR Apache-2.0` | servo-host, workspace | Sam Rijs <srijs@airpost.net>, Alex Crichton <alex@alexcrichton.com> | https://github.com/srijs/rust-crc32fast |
 | `criterion` | `0.8.2` | `Apache-2.0 OR MIT` | workspace | Jorge Aparicio <japaricious@gmail.com>, Brook Heisler <brookheisler@gmail.com> | https://github.com/criterion-rs/criterion.rs |
 | `criterion-plot` | `0.8.2` | `Apache-2.0 OR MIT` | workspace | Jorge Aparicio <japaricious@gmail.com>, Brook Heisler <brookheisler@gmail.com> | https://github.com/criterion-rs/criterion.rs |
-| `critical-section` | `1.2.0` | `MIT OR Apache-2.0` | workspace | — | https://github.com/rust-embedded/critical-section |
+| `critical-section` | `1.2.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/rust-embedded/critical-section |
 | `crossbeam-channel` | `0.5.17` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-deque` | `0.8.8` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-epoch` | `0.9.21` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/crossbeam-rs/crossbeam |
@@ -314,11 +314,11 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `crypto-common` | `0.2.2` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/traits |
 | `crypto-primes` | `0.7.2` | `Apache-2.0 OR MIT` | servo-host | — | https://github.com/entropyxyz/crypto-primes |
 | `crypto_box` | `0.9.1` | `Apache-2.0 OR MIT` | workspace | RustCrypto Developers | https://github.com/RustCrypto/nacl-compat/tree/master/crypto_box |
-| `crypto_secretbox` | `0.1.1` | `Apache-2.0 OR MIT` | workspace | RustCrypto Developers | https://github.com/RustCrypto/nacl-compat/tree/master/crypto_secretbox |
+| `crypto_secretbox` | `0.1.1` | `Apache-2.0 OR MIT` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/nacl-compat/tree/master/crypto_secretbox |
 | `cshake` | `0.2.1` | `MIT OR Apache-2.0` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/XOFs |
-| `cssparser` | `0.36.0` | `MPL-2.0` | workspace | Simon Sapin <simon.sapin@exyr.org> | https://github.com/servo/rust-cssparser |
+| `cssparser` | `0.36.0` | `MPL-2.0` | servo-host, workspace | Simon Sapin <simon.sapin@exyr.org> | https://github.com/servo/rust-cssparser |
 | `cssparser` | `0.38.0` | `MPL-2.0` | servo-host | Simon Sapin <simon.sapin@exyr.org> | https://github.com/servo/rust-cssparser |
-| `cssparser-macros` | `0.6.1` | `MPL-2.0` | workspace | Simon Sapin <simon.sapin@exyr.org> | https://github.com/servo/rust-cssparser |
+| `cssparser-macros` | `0.6.1` | `MPL-2.0` | servo-host, workspace | Simon Sapin <simon.sapin@exyr.org> | https://github.com/servo/rust-cssparser |
 | `cssparser-macros` | `0.7.1` | `MPL-2.0` | servo-host | Simon Sapin <simon.sapin@exyr.org> | https://github.com/servo/rust-cssparser |
 | `ctor` | `1.0.14` | `Apache-2.0 OR MIT` | workspace | Matt Mastracci <matthew@mastracci.com> | https://github.com/mmastrac/linktime |
 | `ctr` | `0.10.1` | `MIT OR Apache-2.0` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/block-modes |
@@ -337,7 +337,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `dbl` | `0.5.0` | `MIT OR Apache-2.0` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/utils |
 | `der` | `0.7.10` | `Apache-2.0 OR MIT` | workspace | RustCrypto Developers | https://github.com/RustCrypto/formats/tree/master/der |
 | `der` | `0.8.3` | `Apache-2.0 OR MIT` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/formats |
-| `der-parser` | `10.0.0` | `MIT OR Apache-2.0` | workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/der-parser.git |
+| `der-parser` | `10.0.0` | `MIT OR Apache-2.0` | servo-host, workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/der-parser.git |
 | `deranged` | `0.5.9` | `MIT OR Apache-2.0` | servo-host, workspace | Jacob Pratt <jacob@jhpratt.dev> | https://github.com/jhpratt/deranged |
 | `derive_more` | `2.1.1` | `MIT` | servo-host, workspace | Jelte Fennema <github-tech@jeltef.nl> | https://github.com/JelteF/derive_more |
 | `derive_more-impl` | `2.1.1` | `MIT` | servo-host, workspace | Jelte Fennema <github-tech@jeltef.nl> | https://github.com/JelteF/derive_more |
@@ -406,7 +406,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `find-msvc-tools` | `0.1.18` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/rust-lang/cc-rs |
 | `fixed_decimal` | `0.7.3` | `Unicode-3.0` | servo-host | The ICU4X Project Developers | https://github.com/unicode-org/icu4x |
 | `fixedbitset` | `0.5.9` | `MIT OR Apache-2.0` | servo-host, workspace | bluss | https://github.com/petgraph/fixedbitset |
-| `flatbuffers` | `25.12.19` | `Apache-2.0` | workspace | Robert Winslow <hello@rwinslow.com>, FlatBuffers Maintainers | https://github.com/google/flatbuffers |
+| `flatbuffers` | `25.12.19` | `Apache-2.0` | servo-host, workspace | Robert Winslow <hello@rwinslow.com>, FlatBuffers Maintainers | https://github.com/google/flatbuffers |
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` | servo-host, workspace | Alex Crichton <alex@alexcrichton.com>, Josh Triplett <josh@joshtriplett.org> | https://github.com/rust-lang/flate2-rs |
 | `float-cmp` | `0.9.0` | `MIT` | servo-host, workspace | Mike Dilger <mike@mikedilger.com> | https://github.com/mikedilger/float-cmp |
 | `float-ord` | `0.3.2` | `MIT / Apache-2.0` | workspace | Michael Howell <michael@notriddle.com> | https://github.com/notriddle/rust-float-ord |
@@ -506,8 +506,8 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `gstreamer-webrtc-sys` | `0.25.4` | `MIT` | servo-host | Sebastian Dröge <sebastian@centricular.com> | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
 | `guillotiere` | `0.7.0` | `MIT/Apache-2.0` | servo-host | Nicolas Silva <nical@fastmail.com> | https://github.com/nical/guillotiere |
 | `h2` | `0.4.21` | `MIT` | servo-host, workspace | Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com> | https://github.com/hyperium/h2 |
-| `h3` | `0.0.9` | `MIT` | workspace | Sean McArthur <sean@seanmonstar.com>, Jean-Christophe BEGUE <jc.begue@pm.me> | https://github.com/hyperium/h3 |
-| `h3-quinn` | `0.0.12` | `MIT` | workspace | Jean-Christophe BEGUE <jc.begue@pm.me> | https://github.com/hyperium/h3 |
+| `h3` | `0.0.9` | `MIT` | servo-host, workspace | Sean McArthur <sean@seanmonstar.com>, Jean-Christophe BEGUE <jc.begue@pm.me> | https://github.com/hyperium/h3 |
+| `h3-quinn` | `0.0.12` | `MIT` | servo-host, workspace | Jean-Christophe BEGUE <jc.begue@pm.me> | https://github.com/hyperium/h3 |
 | `half` | `1.8.3` | `MIT OR Apache-2.0` | workspace | Kathryn Long <squeeself@gmail.com> | https://github.com/starkat99/half-rs |
 | `half` | `2.7.1` | `MIT OR Apache-2.0` | servo-host, workspace | Kathryn Long <squeeself@gmail.com> | https://github.com/VoidStarKat/half-rs |
 | `harfrust` | `0.12.0` | `MIT` | workspace | — | https://github.com/harfbuzz/harfrust |
@@ -527,15 +527,15 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `heck` | `0.5.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/withoutboats/heck |
 | `hermit-abi` | `0.5.3` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/hermit-os/hermit-rs |
 | `hex` | `0.4.3` | `MIT OR Apache-2.0` | servo-host, workspace | KokaKiwi <kokakiwi@kokakiwi.net> | https://github.com/KokaKiwi/rust-hex |
-| `hickory-net` | `0.26.4` | `MIT OR Apache-2.0` | workspace | The contributors to Hickory DNS | https://github.com/hickory-dns/hickory-dns |
-| `hickory-proto` | `0.26.4` | `MIT OR Apache-2.0` | workspace | The contributors to Hickory DNS | https://github.com/hickory-dns/hickory-dns |
-| `hickory-resolver` | `0.26.4` | `MIT OR Apache-2.0` | workspace | The contributors to Hickory DNS | https://github.com/hickory-dns/hickory-dns |
+| `hickory-net` | `0.26.4` | `MIT OR Apache-2.0` | servo-host, workspace | The contributors to Hickory DNS | https://github.com/hickory-dns/hickory-dns |
+| `hickory-proto` | `0.26.4` | `MIT OR Apache-2.0` | servo-host, workspace | The contributors to Hickory DNS | https://github.com/hickory-dns/hickory-dns |
+| `hickory-resolver` | `0.26.4` | `MIT OR Apache-2.0` | servo-host, workspace | The contributors to Hickory DNS | https://github.com/hickory-dns/hickory-dns |
 | `hkdf` | `0.12.4` | `MIT OR Apache-2.0` | workspace | RustCrypto Developers | https://github.com/RustCrypto/KDFs/ |
 | `hkdf` | `0.13.0` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/KDFs/ |
 | `hmac` | `0.12.1` | `MIT OR Apache-2.0` | workspace | RustCrypto Developers | https://github.com/RustCrypto/MACs |
 | `hmac` | `0.13.0` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/MACs |
 | `html5ever` | `0.40.1` | `MIT OR Apache-2.0` | servo-host | The html5ever Project Developers | https://github.com/servo/html5ever |
-| `httlib-huffman` | `0.3.4` | `MIT` | workspace | Kristijan Sedlak <xpepermint@gmail.com> | https://github.com/xpepermint/httlib-rs |
+| `httlib-huffman` | `0.3.4` | `MIT` | servo-host, workspace | Kristijan Sedlak <xpepermint@gmail.com> | https://github.com/xpepermint/httlib-rs |
 | `http` | `1.6.0` | `MIT OR Apache-2.0` | servo-host, workspace | Alex Crichton <alex@alexcrichton.com>, Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com> | https://github.com/hyperium/http |
 | `http-body` | `1.1.0` | `MIT` | servo-host, workspace | Carl Lerche <me@carllerche.com>, Lucio Franco <luciofranco14@gmail.com>, Sean McArthur <sean@seanmonstar.com> | https://github.com/hyperium/http-body |
 | `http-body-util` | `0.1.5` | `MIT` | servo-host, workspace | Carl Lerche <me@carllerche.com>, Lucio Franco <luciofranco14@gmail.com>, Sean McArthur <sean@seanmonstar.com> | https://github.com/hyperium/http-body |
@@ -601,12 +601,12 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `imsz` | `0.4.1` | `MIT` | servo-host | Paulo Scardine <paulo@scardine.com.br>, Mathias Panzenböck <grosser.meister.morti@gmx.net> | https://github.com/panzi/imsz |
 | `indexmap` | `1.9.3` | `Apache-2.0 OR MIT` | servo-host | — | https://github.com/bluss/indexmap |
 | `indexmap` | `2.15.0` | `Apache-2.0 OR MIT` | servo-host, workspace | — | https://github.com/indexmap-rs/indexmap |
-| `inout` | `0.1.4` | `MIT OR Apache-2.0` | workspace | RustCrypto Developers | https://github.com/RustCrypto/utils |
+| `inout` | `0.1.4` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/utils |
 | `inout` | `0.2.6` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/utils |
 | `interpolate_name` | `0.2.4` | `MIT` | servo-host, workspace | Luca Barbato <lu_zero@gentoo.org> | https://github.com/lu-zero/interpolate_name |
 | `inventory` | `0.3.25` | `MIT OR Apache-2.0` | servo-host, workspace | David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/inventory |
 | `ipc-channel` | `0.23.2` | `MIT OR Apache-2.0` | servo-host, workspace | The Servo Project Developers | https://github.com/servo/ipc-channel |
-| `ipconfig` | `0.3.5` | `MIT OR Apache-2.0` | workspace | — | https://github.com/liranringel/ipconfig |
+| `ipconfig` | `0.3.5` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/liranringel/ipconfig |
 | `ipnet` | `2.12.3` | `MIT OR Apache-2.0` | servo-host, workspace | Kris Price <kris@krisprice.nz> | https://github.com/krisprice/ipnet |
 | `is_terminal_polyfill` | `1.70.2` | `MIT OR Apache-2.0` | servo-host | — | https://github.com/polyfill-rs/is_terminal_polyfill |
 | `itertools` | `0.13.0` | `MIT OR Apache-2.0` | servo-host, workspace | bluss | https://github.com/rust-itertools/itertools |
@@ -661,9 +661,9 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `litrs` | `1.1.0` | `MIT OR Apache-2.0` | servo-host, workspace | Lukas Kalbertodt <lukas.kalbertodt@gmail.com> | https://github.com/LukasKalbertodt/litrs |
 | `lock_api` | `0.4.14` | `MIT OR Apache-2.0` | servo-host, workspace | Amanieu d'Antras <amanieu@gmail.com> | https://github.com/Amanieu/parking_lot |
 | `log` | `0.4.35` | `MIT OR Apache-2.0` | servo-host, workspace | The Rust Project Developers | https://github.com/rust-lang/log |
-| `lol_html` | `3.0.3` | `BSD-3-Clause` | workspace | Ivan Nikulin <inikulin@cloudflare.com, ifaaan@gmail.com> | https://github.com/cloudflare/lol-html |
+| `lol_html` | `3.0.3` | `BSD-3-Clause` | servo-host, workspace | Ivan Nikulin <inikulin@cloudflare.com, ifaaan@gmail.com> | https://github.com/cloudflare/lol-html |
 | `loop9` | `0.1.5` | `MIT` | servo-host, workspace | Kornel <kornel@geekhood.net> | https://gitlab.com/kornelski/loop9.git |
-| `lru-slab` | `0.1.3` | `MIT OR Apache-2.0 OR Zlib` | workspace | Benjamin Saunders <ben.e.saunders@gmail.com> | https://github.com/Ralith/lru-slab |
+| `lru-slab` | `0.1.3` | `MIT OR Apache-2.0 OR Zlib` | servo-host, workspace | Benjamin Saunders <ben.e.saunders@gmail.com> | https://github.com/Ralith/lru-slab |
 | `lyon_geom` | `1.0.20` | `MIT OR Apache-2.0` | workspace | Nicolas Silva <nical@fastmail.com> | https://github.com/nical/lyon |
 | `lyon_path` | `1.0.19` | `MIT OR Apache-2.0` | workspace | Nicolas Silva <nical@fastmail.com> | https://github.com/nical/lyon |
 | `mac-notification-sys` | `0.6.16` | `MIT/Apache-2.0` | workspace | Felix Döring <development@felixdoering.com>, Hendrik Sollich <hendrik@hoodie.de> | https://github.com/h4llow3En/mac-notification-sys |
@@ -692,7 +692,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `ml-dsa` | `0.1.3` | `Apache-2.0 OR MIT` | servo-host, workspace | — | https://github.com/RustCrypto/signatures |
 | `ml-kem` | `0.3.7` | `Apache-2.0 OR MIT` | servo-host | — | https://github.com/RustCrypto/KEMs |
 | `module-lattice` | `0.2.7` | `Apache-2.0 OR MIT` | servo-host, workspace | — | https://github.com/RustCrypto/KEMs |
-| `moka` | `0.12.16` | `(MIT OR Apache-2.0) AND Apache-2.0` | workspace | — | https://github.com/moka-rs/moka |
+| `moka` | `0.12.16` | `(MIT OR Apache-2.0) AND Apache-2.0` | servo-host, workspace | — | https://github.com/moka-rs/moka |
 | `moxcms` | `0.8.2` | `BSD-3-Clause OR Apache-2.0` | servo-host, workspace | Radzivon Bartoshyk | https://github.com/awxkee/moxcms.git |
 | `mozangle` | `0.7.1` | `BSD-3-Clause` | servo-host | The ANGLE Project Authors, The Servo Project Developers | https://github.com/servo/mozangle |
 | `mozjs` | `0.28.0` | `MPL-2.0` | servo-host | The Servo Project Developers | https://github.com/servo/mozjs/ |
@@ -774,7 +774,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `objc2-user-notifications` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | workspace | — | https://github.com/madsmtm/objc2 |
 | `object` | `0.40.0` | `Apache-2.0 OR MIT` | servo-host, workspace | — | https://github.com/gimli-rs/object |
 | `ocb3` | `0.2.0` | `Apache-2.0 OR MIT` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/AEADs |
-| `octets` | `0.3.7` | `BSD-2-Clause` | workspace | Alessandro Ghedini <alessandro@ghedini.me> | https://github.com/cloudflare/quiche |
+| `octets` | `0.3.7` | `BSD-2-Clause` | servo-host, workspace | Alessandro Ghedini <alessandro@ghedini.me> | https://github.com/cloudflare/quiche |
 | `ohos-deviceinfo` | `0.1.0` | `Apache-2.0` | servo-host | — | https://github.com/openharmony-rs/ohos-deviceinfo |
 | `ohos-deviceinfo-sys` | `0.1.8` | `Apache-2.0` | servo-host | — | https://github.com/openharmony-rs/ohos-sys |
 | `ohos-media-sys` | `0.1.2` | `Apache-2.0` | servo-host | — | https://github.com/openharmony-rs/ohos-sys |
@@ -782,12 +782,12 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `ohos-pasteboard-sys` | `0.1.6` | `Apache-2.0` | servo-host | — | https://github.com/openharmony-rs/ohos-sys |
 | `ohos-sys-opaque-types` | `0.1.12` | `Apache-2.0` | servo-host | — | https://github.com/openharmony-rs/ohos-sys |
 | `ohos-window-sys` | `0.1.8` | `Apache-2.0` | servo-host | — | https://github.com/openharmony-rs/ohos-sys |
-| `oid-registry` | `0.8.1` | `MIT OR Apache-2.0` | workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/oid-registry.git |
+| `oid-registry` | `0.8.1` | `MIT OR Apache-2.0` | servo-host, workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/oid-registry.git |
 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | servo-host, workspace | Aleksey Kladov <aleksey.kladov@gmail.com> | https://github.com/matklad/once_cell |
 | `once_cell_polyfill` | `1.70.2` | `MIT OR Apache-2.0` | servo-host | — | https://github.com/polyfill-rs/once_cell_polyfill |
 | `oo7` | `0.7.3` | `MIT` | workspace | Bilal Elmoussaoui, Sophie Herold, Maximiliano Sandoval | https://github.com/linux-credentials/oo7 |
 | `oorandom` | `11.1.5` | `MIT` | workspace | Simon Heath <icefox@dreamquest.io> | https://hg.sr.ht/~icefox/oorandom |
-| `opaque-debug` | `0.3.1` | `MIT OR Apache-2.0` | workspace | RustCrypto Developers | https://github.com/RustCrypto/utils |
+| `opaque-debug` | `0.3.1` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/utils |
 | `openssl-probe` | `0.2.2` | `MIT OR Apache-2.0` | servo-host, workspace | Alex Crichton <alex@alexcrichton.com> | https://github.com/rustls/openssl-probe |
 | `openxr` | `0.21.1` | `MIT OR Apache-2.0` | servo-host | Benjamin Saunders <ben.e.saunders@gmail.com> | https://github.com/Ralith/openxrs |
 | `openxr-sys` | `0.13.1` | `MIT OR Apache-2.0` | servo-host | Benjamin Saunders <ben.e.saunders@gmail.com> | https://github.com/Ralith/openxrs |
@@ -833,8 +833,9 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `pbkdf2` | `0.13.0` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/password-hashes |
 | `peek-poke` | `0.3.0` | `MIT/Apache-2.0` | servo-host | Dan Glastonbury <dan.glastonbury@gmail.com> | https://github.com/servo/webrender |
 | `peek-poke-derive` | `0.3.0` | `MIT OR Apache-2.0` | servo-host | Dan Glastonbury <dan.glastonbury@gmail.com> | https://github.com/servo/webrender |
-| `pem` | `3.0.6` | `MIT` | workspace | Jonathan Creekmore <jonathan@thecreekmores.org> | https://github.com/jcreekmore/pem-rs.git |
+| `pem` | `3.0.6` | `MIT` | servo-host, workspace | Jonathan Creekmore <jonathan@thecreekmores.org> | https://github.com/jcreekmore/pem-rs.git |
 | `pem` | `4.0.0` | `MIT` | workspace | Jonathan Creekmore <jonathan@thecreekmores.org> | https://github.com/jcreekmore/pem-rs.git |
+| `pem` | `4.0.1` | `MIT` | servo-host | Jonathan Creekmore <jonathan@thecreekmores.org> | https://github.com/jcreekmore/pem-rs.git |
 | `pem-rfc7468` | `1.0.0` | `Apache-2.0 OR MIT` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/formats |
 | `peniko` | `0.6.1` | `Apache-2.0 OR MIT` | servo-host | — | https://github.com/linebender/peniko |
 | `percent-encoding` | `2.3.2` | `MIT OR Apache-2.0` | servo-host, workspace | The rust-url developers | https://github.com/servo/rust-url/ |
@@ -843,15 +844,15 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `perf-event2` | `0.7.4` | `MIT OR Apache-2.0` | workspace | Sean Lynch <sean@lynches.ca>, Jim Blandy <jimb@red-bean.com> | https://github.com/Phantomical/perf-event.git |
 | `petgraph` | `0.8.3` | `MIT OR Apache-2.0` | servo-host | bluss, mitchmindtree | https://github.com/petgraph/petgraph |
 | `phc` | `0.6.1` | `Apache-2.0 OR MIT` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/formats |
-| `phf` | `0.13.1` | `MIT` | workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
+| `phf` | `0.13.1` | `MIT` | servo-host, workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
 | `phf` | `0.14.0` | `MIT` | servo-host, workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
-| `phf_codegen` | `0.13.1` | `MIT` | workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
+| `phf_codegen` | `0.13.1` | `MIT` | servo-host, workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
 | `phf_codegen` | `0.14.0` | `MIT` | servo-host | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
-| `phf_generator` | `0.13.1` | `MIT` | workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
+| `phf_generator` | `0.13.1` | `MIT` | servo-host, workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
 | `phf_generator` | `0.14.0` | `MIT` | servo-host, workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
-| `phf_macros` | `0.13.1` | `MIT` | workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
+| `phf_macros` | `0.13.1` | `MIT` | servo-host, workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
 | `phf_macros` | `0.14.0` | `MIT` | servo-host, workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
-| `phf_shared` | `0.13.1` | `MIT` | workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
+| `phf_shared` | `0.13.1` | `MIT` | servo-host, workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
 | `phf_shared` | `0.14.0` | `MIT` | servo-host, workspace | Steven Fackler <sfackler@gmail.com> | https://github.com/rust-phf/rust-phf |
 | `pico-args` | `0.5.0` | `MIT` | servo-host, workspace | Yevhenii Reizner <razrfalcon@gmail.com> | https://github.com/RazrFalcon/pico-args |
 | `pin-project` | `1.2.0` | `Apache-2.0 OR MIT` | servo-host, workspace | — | https://github.com/taiki-e/pin-project |
@@ -870,7 +871,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `polling` | `3.12.0` | `Apache-2.0 OR MIT` | servo-host, workspace | Stjepan Glavina <stjepang@gmail.com>, John Nunley <dev@notgull.net> | https://github.com/smol-rs/polling |
 | `pollster` | `0.2.5` | `Apache-2.0/MIT` | workspace | Joshua Barretto <joshua.s.barretto@gmail.com> | https://github.com/zesterer/pollster |
 | `pollster` | `0.4.0` | `Apache-2.0/MIT` | workspace | Joshua Barretto <joshua.s.barretto@gmail.com> | https://github.com/zesterer/pollster |
-| `poly1305` | `0.8.0` | `Apache-2.0 OR MIT` | workspace | RustCrypto Developers | https://github.com/RustCrypto/universal-hashes |
+| `poly1305` | `0.8.0` | `Apache-2.0 OR MIT` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/universal-hashes |
 | `poly1305` | `0.9.1` | `Apache-2.0 OR MIT` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/universal-hashes |
 | `polycool` | `0.4.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/linebender/kurbo |
 | `polyval` | `0.7.3` | `Apache-2.0 OR MIT` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/universal-hashes |
@@ -882,7 +883,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `powerfmt` | `0.2.1` | `MIT OR Apache-2.0` | servo-host, workspace | Jacob Pratt <jacob@jhpratt.dev> | https://github.com/jhpratt/powerfmt |
 | `ppv-lite86` | `0.2.21` | `MIT OR Apache-2.0` | servo-host, workspace | The CryptoCorrosion Contributors | https://github.com/cryptocorrosion/cryptocorrosion |
 | `precomputed-hash` | `0.1.1` | `MIT` | servo-host, workspace | Emilio Cobos Álvarez <emilio@crisal.io> | https://github.com/emilio/precomputed-hash |
-| `prefix-trie` | `0.10.2` | `MIT OR Apache-2.0` | workspace | — | https://github.com/tiborschneider/prefix-trie |
+| `prefix-trie` | `0.10.2` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/tiborschneider/prefix-trie |
 | `presser` | `0.3.1` | `MIT OR Apache-2.0` | servo-host, workspace | Embark <opensource@embark-studios.com>, Gray Olson <gray@grayolson.com | https://github.com/EmbarkStudios/presser |
 | `prettyplease` | `0.2.37` | `MIT OR Apache-2.0` | servo-host | David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/prettyplease |
 | `primal-check` | `0.3.4` | `MIT OR Apache-2.0` | servo-host | Huon Wilson <dbau.pp@gmail.com> | https://github.com/huonw/primal |
@@ -896,7 +897,8 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `proptest` | `1.12.0` | `MIT OR Apache-2.0` | workspace | Jason Lingle | https://github.com/proptest-rs/proptest |
 | `proptest-macro` | `0.6.0` | `MIT OR Apache-2.0` | workspace | The Proptest Developers | https://github.com/proptest-rs/proptest |
 | `psl` | `2.1.277` | `MIT/Apache-2.0` | workspace | rushmorem <rushmore@webenchanter.com> | https://github.com/addr-rs/psl |
-| `psl-types` | `2.0.11` | `MIT/Apache-2.0` | workspace | rushmorem <rushmore@webenchanter.com> | https://github.com/addr-rs/psl-types |
+| `psl` | `2.1.279` | `MIT/Apache-2.0` | servo-host | rushmorem <rushmore@webenchanter.com> | https://github.com/addr-rs/psl |
+| `psl-types` | `2.0.11` | `MIT/Apache-2.0` | servo-host, workspace | rushmorem <rushmore@webenchanter.com> | https://github.com/addr-rs/psl-types |
 | `public-suffix` | `0.2.0` | `MIT OR Apache-2.0` | workspace | 1Password | https://github.com/1Password/passkey-rs |
 | `pulley-interpreter` | `51.0.1` | `Apache-2.0 WITH LLVM-exception` | workspace | The Pulley Project Developers | https://github.com/bytecodealliance/wasmtime/tree/main/pulley |
 | `pulley-macros` | `51.0.1` | `Apache-2.0 WITH LLVM-exception` | workspace | — | https://github.com/bytecodealliance/wasmtime/tree/main/pulley/macros |
@@ -906,9 +908,9 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `quick-error` | `2.0.1` | `MIT/Apache-2.0` | servo-host, workspace | Paul Colomiets <paul@colomiets.name>, Colin Kiegel <kiegel@gmx.de> | http://github.com/tailhook/quick-error |
 | `quick-xml` | `0.41.0` | `MIT` | servo-host, workspace | — | https://github.com/tafia/quick-xml |
 | `quick_cache` | `0.7.0` | `MIT` | servo-host | Arthur Silva <arthurprs@gmail.com> | https://github.com/arthurprs/quick-cache |
-| `quinn` | `0.11.12` | `MIT OR Apache-2.0` | workspace | — | https://github.com/quinn-rs/quinn |
-| `quinn-proto` | `0.11.19` | `MIT OR Apache-2.0` | workspace | — | https://github.com/quinn-rs/quinn |
-| `quinn-udp` | `0.5.16` | `MIT OR Apache-2.0` | workspace | — | https://github.com/quinn-rs/quinn |
+| `quinn` | `0.11.12` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/quinn-rs/quinn |
+| `quinn-proto` | `0.11.19` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/quinn-rs/quinn |
+| `quinn-udp` | `0.5.16` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/quinn-rs/quinn |
 | `quote` | `1.0.47` | `MIT OR Apache-2.0` | servo-host, workspace | David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/quote |
 | `r-efi` | `5.3.0` | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | servo-host, workspace | — | https://github.com/r-efi/r-efi |
 | `r-efi` | `7.2.0` | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | servo-host, workspace | — | https://github.com/r-efi/r-efi |
@@ -920,7 +922,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `rand_core` | `0.10.1` | `MIT OR Apache-2.0` | servo-host, workspace | The Rand Project Developers | https://github.com/rust-random/rand_core |
 | `rand_core` | `0.6.4` | `MIT OR Apache-2.0` | servo-host, workspace | The Rand Project Developers, The Rust Project Developers | https://github.com/rust-random/rand |
 | `rand_core` | `0.9.5` | `MIT OR Apache-2.0` | servo-host, workspace | The Rand Project Developers, The Rust Project Developers | https://github.com/rust-random/rand |
-| `rand_pcg` | `0.10.3` | `MIT OR Apache-2.0` | workspace | The Rand Project Developers | https://github.com/rust-random/rngs |
+| `rand_pcg` | `0.10.3` | `MIT OR Apache-2.0` | servo-host, workspace | The Rand Project Developers | https://github.com/rust-random/rngs |
 | `rand_xorshift` | `0.5.0` | `MIT OR Apache-2.0` | workspace | The Rand Project Developers, The Rust Project Developers | https://github.com/rust-random/rngs |
 | `range-alloc` | `0.1.5` | `MIT OR Apache-2.0` | servo-host, workspace | the gfx-rs Developers | https://github.com/gfx-rs/range-alloc |
 | `rangemap` | `1.9.0` | `MIT/Apache-2.0` | workspace | Jeff Parsons <jeff@parsons.io> | https://github.com/jeffparsons/rangemap |
@@ -930,7 +932,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `raw-window-metal` | `1.1.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/rust-windowing/raw-window-metal |
 | `rayon` | `1.12.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/rayon-rs/rayon |
 | `rayon-core` | `1.13.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/rayon-rs/rayon |
-| `rcgen` | `0.14.12` | `MIT OR Apache-2.0` | workspace | — | https://github.com/rustls/rcgen |
+| `rcgen` | `0.14.12` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/rustls/rcgen |
 | `read-fonts` | `0.37.0` | `MIT OR Apache-2.0` | workspace | — | https://github.com/googlefonts/fontations |
 | `read-fonts` | `0.41.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/googlefonts/fontations |
 | `read-fonts` | `0.46.0` | `MIT OR Apache-2.0` | servo-host | — | https://github.com/googlefonts/fontations |
@@ -944,7 +946,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `regex-automata` | `0.4.19` | `MIT OR Apache-2.0` | servo-host, workspace | The Rust Project Developers, Andrew Gallant <jamslam@gmail.com> | https://github.com/rust-lang/regex |
 | `regex-syntax` | `0.8.12` | `MIT OR Apache-2.0` | servo-host, workspace | The Rust Project Developers, Andrew Gallant <jamslam@gmail.com> | https://github.com/rust-lang/regex |
 | `renderdoc-sys` | `1.1.0` | `MIT OR Apache-2.0` | workspace | Eyal Kalderon <ebkalderon@gmail.com> | https://github.com/ebkalderon/renderdoc-rs |
-| `resolv-conf` | `0.7.6` | `MIT OR Apache-2.0` | workspace | — | https://github.com/hickory-dns/resolv-conf |
+| `resolv-conf` | `0.7.6` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/hickory-dns/resolv-conf |
 | `resvg` | `0.49.0` | `Apache-2.0 OR MIT` | workspace | — | https://github.com/linebender/resvg |
 | `resvg` | `0.50.0` | `Apache-2.0 OR MIT` | servo-host | — | https://github.com/linebender/resvg |
 | `rfc6979` | `0.4.0` | `Apache-2.0 OR MIT` | workspace | RustCrypto Developers | https://github.com/RustCrypto/signatures/tree/master/rfc6979 |
@@ -964,7 +966,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `rustc-hash` | `2.1.4` | `Apache-2.0 OR MIT` | servo-host, workspace | The Rust Project Developers | https://github.com/rust-lang/rustc-hash |
 | `rustc_version` | `0.4.1` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/djc/rustc-version-rs |
 | `rustfft` | `6.4.1` | `MIT OR Apache-2.0` | servo-host | Allen Welkie <allen.welkie at gmail>, Elliott Mahler <join.together at gmail> | https://github.com/ejmahler/RustFFT |
-| `rusticata-macros` | `4.1.0` | `MIT/Apache-2.0` | workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/rusticata-macros.git |
+| `rusticata-macros` | `4.1.0` | `MIT/Apache-2.0` | servo-host, workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/rusticata-macros.git |
 | `rustix` | `1.1.6` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | servo-host, workspace | Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com> | https://github.com/bytecodealliance/rustix |
 | `rustls` | `0.23.49` | `Apache-2.0 OR ISC OR MIT` | servo-host, workspace | — | https://github.com/rustls/rustls |
 | `rustls-native-certs` | `0.8.5` | `Apache-2.0 OR ISC OR MIT` | servo-host, workspace | — | https://github.com/rustls/rustls-native-certs |
@@ -975,7 +977,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | servo-host, workspace | David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/rustversion |
 | `rusty-fork` | `0.3.1` | `MIT/Apache-2.0` | workspace | Jason Lingle | https://github.com/altsysrq/rusty-fork |
 | `ryu` | `1.0.23` | `Apache-2.0 OR BSL-1.0` | servo-host, workspace | David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/ryu |
-| `salsa20` | `0.10.2` | `MIT OR Apache-2.0` | workspace | RustCrypto Developers | https://github.com/RustCrypto/stream-ciphers |
+| `salsa20` | `0.10.2` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/stream-ciphers |
 | `same-file` | `1.0.6` | `Unlicense/MIT` | servo-host, workspace | Andrew Gallant <jamslam@gmail.com> | https://github.com/BurntSushi/same-file |
 | `schannel` | `0.1.31` | `MIT` | servo-host, workspace | Steven Fackler <sfackler@gmail.com>, Steffen Butzer <steffen.butzer@outlook.com> | https://github.com/steffengy/schannel-rs |
 | `schemars` | `0.9.0` | `MIT` | servo-host | Graham Esau <gesau@hotmail.co.uk> | https://github.com/GREsau/schemars |
@@ -986,12 +988,12 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `sea-query` | `1.0.2` | `MIT OR Apache-2.0` | servo-host | Chris Tsang <chris.2y3@outlook.com>, Billy Chan <ccw.billy.123@gmail.com>, Ivan Krivosheev <py.krivosheev@gmail.com> | https://github.com/SeaQL/sea-query |
 | `sea-query-derive` | `1.0.0` | `MIT OR Apache-2.0` | servo-host | Follpvosten <wolfi@karpador.xyz>, Rene Leveille <rene@nestingsafe.com> | https://github.com/SeaQL/sea-query |
 | `sea-query-rusqlite` | `0.8.0` | `MIT OR Apache-2.0` | servo-host | Ivan Krivosheev <py.krivosheev@gmail.com> | https://github.com/SeaQL/sea-query |
-| `seahash` | `4.1.0` | `MIT` | workspace | ticki <ticki@users.noreply.github.com>, Tom Almeida <tom@tommoa.me> | https://gitlab.redox-os.org/redox-os/seahash |
+| `seahash` | `4.1.0` | `MIT` | servo-host, workspace | ticki <ticki@users.noreply.github.com>, Tom Almeida <tom@tommoa.me> | https://gitlab.redox-os.org/redox-os/seahash |
 | `sec1` | `0.7.3` | `Apache-2.0 OR MIT` | workspace | RustCrypto Developers | https://github.com/RustCrypto/formats/tree/master/sec1 |
 | `sec1` | `0.8.1` | `Apache-2.0 OR MIT` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/formats |
 | `security-framework` | `3.7.0` | `MIT OR Apache-2.0` | servo-host, workspace | Steven Fackler <sfackler@gmail.com>, Kornel <kornel@geekhood.net> | https://github.com/kornelski/rust-security-framework |
 | `security-framework-sys` | `2.17.0` | `MIT OR Apache-2.0` | servo-host, workspace | Steven Fackler <sfackler@gmail.com>, Kornel <kornel@geekhood.net> | https://github.com/kornelski/rust-security-framework |
-| `selectors` | `0.37.0` | `MPL-2.0` | workspace | The Servo Project Developers | https://github.com/servo/stylo |
+| `selectors` | `0.37.0` | `MPL-2.0` | servo-host, workspace | The Servo Project Developers | https://github.com/servo/stylo |
 | `selectors` | `0.44.0` | `MPL-2.0` | servo-host | The Servo Project Developers | https://github.com/servo/stylo |
 | `self_cell` | `1.3.0` | `Apache-2.0 OR GPL-2.0-only` | workspace | Lukas Bergdoll <lukas.bergdoll@gmail.com> | https://github.com/Voultapher/self_cell |
 | `semver` | `1.0.28` | `MIT OR Apache-2.0` | servo-host, workspace | David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/semver |
@@ -1077,7 +1079,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `servo-webxr` | `0.9.0` | `MPL-2.0` | servo-host | The Servo Project Developers | https://github.com/servo/servo |
 | `servo-webxr-api` | `0.9.0` | `MPL-2.0` | servo-host | The Servo Project Developers | https://github.com/servo/servo |
 | `servo-xpath` | `0.9.0` | `MPL-2.0` | servo-host | The Servo Project Developers | https://github.com/servo/servo |
-| `servo_arc` | `0.4.3` | `MIT OR Apache-2.0` | workspace | The Servo Project Developers | https://github.com/servo/stylo |
+| `servo_arc` | `0.4.3` | `MIT OR Apache-2.0` | servo-host, workspace | The Servo Project Developers | https://github.com/servo/stylo |
 | `servo_arc` | `0.7.0` | `MIT OR Apache-2.0` | servo-host | The Servo Project Developers | https://github.com/servo/stylo |
 | `sha1` | `0.10.7` | `MIT OR Apache-2.0` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/hashes |
 | `sha1` | `0.11.0` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/hashes |
@@ -1149,11 +1151,11 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `synstructure` | `0.14.0` | `MIT` | servo-host, workspace | Nika Layzell <nika@thelayzells.com> | https://github.com/mystor/synstructure |
 | `sys-locale` | `0.3.2` | `MIT OR Apache-2.0` | servo-host, workspace | 1Password | https://github.com/1Password/sys-locale |
 | `sysinfo` | `0.31.4` | `MIT` | workspace | Guillaume Gomez <guillaume1.gomez@gmail.com> | https://github.com/GuillaumeGomez/sysinfo |
-| `system-configuration` | `0.8.0` | `MIT OR Apache-2.0` | workspace | Mullvad VPN | https://github.com/mullvad/system-configuration-rs |
-| `system-configuration-sys` | `0.6.0` | `MIT OR Apache-2.0` | workspace | Mullvad VPN | https://github.com/mullvad/system-configuration-rs |
+| `system-configuration` | `0.8.0` | `MIT OR Apache-2.0` | servo-host, workspace | Mullvad VPN | https://github.com/mullvad/system-configuration-rs |
+| `system-configuration-sys` | `0.6.0` | `MIT OR Apache-2.0` | servo-host, workspace | Mullvad VPN | https://github.com/mullvad/system-configuration-rs |
 | `system-deps` | `9.0.1` | `MIT OR Apache-2.0` | servo-host | Guillaume Desmottes <guillaume.desmottes@collabora.com>, Josh Triplett <josh@joshtriplett.org> | https://github.com/gdesmott/system-deps |
 | `taffy` | `0.16.1` | `MIT` | servo-host, workspace | Alice Cecile <alice.i.cecile@gmail.com>, Johnathan Kelley <jkelleyrtp@gmail.com>, Nico Burns <nico@nicoburns.com> | https://github.com/DioxusLabs/taffy |
-| `tagptr` | `0.2.0` | `MIT/Apache-2.0` | workspace | Oliver Giersch | https://github.com/oliver-giersch/tagptr.git |
+| `tagptr` | `0.2.0` | `MIT/Apache-2.0` | servo-host, workspace | Oliver Giersch | https://github.com/oliver-giersch/tagptr.git |
 | `tar` | `0.4.46` | `MIT OR Apache-2.0` | servo-host | Alex Crichton <alex@alexcrichton.com> | https://github.com/composefs/tar-rs |
 | `target-features` | `0.1.6` | `MIT OR Apache-2.0` | servo-host, workspace | Caleb Zulawski <caleb.zulawski@gmail.com> | https://github.com/calebzulawski/target-features |
 | `target-lexicon` | `0.13.5` | `Apache-2.0 WITH LLVM-exception` | servo-host | Dan Gohman <sunfish@mozilla.com> | https://github.com/bytecodealliance/target-lexicon |
@@ -1237,7 +1239,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `unicode-vo` | `0.1.0` | `MIT/Apache-2.0` | servo-host, workspace | Evgeniy Reizner <razrfalcon@gmail.com> | https://github.com/RazrFalcon/unicode-vo |
 | `unicode-width` | `0.2.3` | `MIT OR Apache-2.0` | servo-host, workspace | kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com> | https://github.com/unicode-rs/unicode-width |
 | `unicode_categories` | `0.1.1` | `MIT OR Apache-2.0` | servo-host | Sean Gillespie <sean@swgillespie.me> | https://github.com/swgillespie/unicode-categories |
-| `universal-hash` | `0.5.1` | `MIT OR Apache-2.0` | workspace | RustCrypto Developers | https://github.com/RustCrypto/traits |
+| `universal-hash` | `0.5.1` | `MIT OR Apache-2.0` | servo-host, workspace | RustCrypto Developers | https://github.com/RustCrypto/traits |
 | `universal-hash` | `0.6.1` | `MIT OR Apache-2.0` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/traits |
 | `untrusted` | `0.9.0` | `ISC` | servo-host, workspace | Brian Smith <brian@briansmith.org> | https://github.com/briansmith/untrusted |
 | `url` | `2.5.9` | `MIT OR Apache-2.0` | servo-host, workspace | The rust-url developers | https://github.com/servo/rust-url |
@@ -1302,7 +1304,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `wayland-scanner` | `0.31.11` | `MIT` | servo-host | Elinor Berger <elinor@safaradeg.net> | https://github.com/smithay/wayland-rs |
 | `wayland-sys` | `0.31.11` | `MIT` | servo-host, workspace | Elinor Berger <elinor@safaradeg.net> | https://github.com/smithay/wayland-rs |
 | `web-sys` | `0.3.107` | `MIT OR Apache-2.0` | servo-host, workspace | The wasm-bindgen Developers | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys |
-| `web-time` | `1.1.0` | `MIT OR Apache-2.0` | workspace | — | https://github.com/daxpedda/web-time |
+| `web-time` | `1.1.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/daxpedda/web-time |
 | `web_atoms` | `0.3.0` | `MIT OR Apache-2.0` | servo-host | The html5ever Project Developers | https://github.com/servo/html5ever |
 | `webdriver` | `0.54.0` | `MPL-2.0` | servo-host | Mozilla | https://hg.mozilla.org/mozilla-central/file/tip/testing/webdriver |
 | `webpki-root-certs` | `1.0.12` | `CDLA-Permissive-2.0` | servo-host | — | https://github.com/rustls/webpki-roots |
@@ -1325,7 +1327,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `wgpu-sync` | `31.0.1` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/gfx-rs/wgpu |
 | `wgpu-types` | `31.0.1` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/gfx-rs/wgpu |
 | `which` | `8.0.7` | `MIT` | workspace | Harry Fei <tiziyuanfang@gmail.com>, Jacob Kiesel <jake@bitcrafters.co> | https://github.com/harryfei/which-rs.git |
-| `widestring` | `1.2.1` | `MIT OR Apache-2.0` | workspace | — | https://github.com/VoidStarKat/widestring-rs |
+| `widestring` | `1.2.1` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/VoidStarKat/widestring-rs |
 | `winapi` | `0.3.9` | `MIT/Apache-2.0` | servo-host, workspace | Peter Atashian <retep998@gmail.com> | https://github.com/retep998/winapi-rs |
 | `winapi-i686-pc-windows-gnu` | `0.4.0` | `MIT/Apache-2.0` | servo-host, workspace | Peter Atashian <retep998@gmail.com> | https://github.com/retep998/winapi-rs |
 | `winapi-util` | `0.1.11` | `Unlicense OR MIT` | servo-host, workspace | Andrew Gallant <jamslam@gmail.com> | https://github.com/BurntSushi/winapi-util |
@@ -1350,13 +1352,13 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `windows-link` | `0.2.1` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/microsoft/windows-rs |
 | `windows-numerics` | `0.2.0` | `MIT OR Apache-2.0` | workspace | — | https://github.com/microsoft/windows-rs |
 | `windows-numerics` | `0.3.1` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/microsoft/windows-rs |
-| `windows-registry` | `0.101.0` | `MIT OR Apache-2.0` | workspace | — | https://github.com/microsoft/windows-rs |
+| `windows-registry` | `0.101.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/microsoft/windows-rs |
 | `windows-registry` | `0.6.1` | `MIT OR Apache-2.0` | workspace | — | https://github.com/microsoft/windows-rs |
 | `windows-result` | `0.1.2` | `MIT OR Apache-2.0` | workspace | Microsoft | https://github.com/microsoft/windows-rs |
-| `windows-result` | `0.101.0` | `MIT OR Apache-2.0` | workspace | — | https://github.com/microsoft/windows-rs |
+| `windows-result` | `0.101.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/microsoft/windows-rs |
 | `windows-result` | `0.3.4` | `MIT OR Apache-2.0` | workspace | Microsoft | https://github.com/microsoft/windows-rs |
 | `windows-result` | `0.4.1` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/microsoft/windows-rs |
-| `windows-strings` | `0.101.0` | `MIT OR Apache-2.0` | workspace | — | https://github.com/microsoft/windows-rs |
+| `windows-strings` | `0.101.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/microsoft/windows-rs |
 | `windows-strings` | `0.4.2` | `MIT OR Apache-2.0` | workspace | Microsoft | https://github.com/microsoft/windows-rs |
 | `windows-strings` | `0.5.1` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/microsoft/windows-rs |
 | `windows-sys` | `0.101.0` | `MIT OR Apache-2.0` | servo-host, workspace | — | https://github.com/microsoft/windows-rs |
@@ -1387,8 +1389,8 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `wr_malloc_size_of` | `0.2.2` | `MIT OR Apache-2.0` | servo-host | The Servo Project Developers | https://crates.io/crates/wr_malloc_size_of |
 | `write16` | `1.0.0` | `Apache-2.0 OR MIT` | servo-host | — | https://github.com/hsivonen/write16 |
 | `writeable` | `0.6.4` | `Unicode-3.0` | servo-host, workspace | The ICU4X Project Developers | https://github.com/unicode-org/icu4x |
-| `wtransport` | `0.7.2` | `MIT OR Apache-2.0` | workspace | Biagio Festa | https://github.com/BiagioFesta/wtransport |
-| `wtransport-proto` | `0.7.2` | `MIT OR Apache-2.0` | workspace | Biagio Festa | https://github.com/BiagioFesta/wtransport |
+| `wtransport` | `0.7.2` | `MIT OR Apache-2.0` | servo-host, workspace | Biagio Festa | https://github.com/BiagioFesta/wtransport |
+| `wtransport-proto` | `0.7.2` | `MIT OR Apache-2.0` | servo-host, workspace | Biagio Festa | https://github.com/BiagioFesta/wtransport |
 | `wuff` | `0.2.10` | `MIT` | servo-host | Nico Burns <nico@nicoburns.com> | https://github.com/nicoburns/wuff |
 | `wuff-capi` | `0.2.0` | `MIT` | servo-host | Nico Burns <nico@nicoburns.com> | https://github.com/nicoburns/wuff |
 | `x-wing` | `0.1.1` | `Apache-2.0 OR MIT` | servo-host | — | https://github.com/RustCrypto/KEMs/tree/master/x-wing |
@@ -1398,7 +1400,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `x11rb-protocol` | `0.13.2` | `MIT OR Apache-2.0` | servo-host | Uli Schlachter <psychon@znc.in>, Eduardo Sánchez Muñoz <eduardosm-dev@e64.io>, notgull <jtnunley01@gmail.com> | https://github.com/psychon/x11rb |
 | `x25519-dalek` | `3.0.0` | `BSD-3-Clause` | servo-host | Isis Lovecruft <isis@patternsinthevoid.net>, DebugSteven <debugsteven@gmail.com>, Henry de Valence <hdevalence@hdevalence.ca> | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek |
 | `x448` | `0.14.0-pre.12` | `Apache-2.0 OR MIT` | servo-host | RustCrypto Developers | https://github.com/RustCrypto/elliptic-curves/tree/master/x448 |
-| `x509-parser` | `0.18.1` | `MIT OR Apache-2.0` | workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/x509-parser.git |
+| `x509-parser` | `0.18.1` | `MIT OR Apache-2.0` | servo-host, workspace | Pierre Chifflier <chifflier@wzdftpd.net> | https://github.com/rusticata/x509-parser.git |
 | `xattr` | `1.7.0` | `MIT OR Apache-2.0` | servo-host | Steven Allen <steven@stebalien.com> | https://github.com/Stebalien/xattr |
 | `xcb` | `1.7.1` | `MIT` | workspace | Remi Thebault <remi.thebault@gmail.com> | https://github.com/rust-x-bindings/rust-xcb |
 | `xml` | `1.4.0` | `MIT` | servo-host | Vladimir Matveev <vmatveev@citrine.cc>, Kornel (https://github.com/kornelski) | https://github.com/kornelski/xml-rs |
@@ -1406,7 +1408,7 @@ All **1346** third-party Cargo crate versions resolved across `Cargo.toml` and `
 | `xml5ever` | `0.40.0` | `MIT OR Apache-2.0` | servo-host | The xml5ever project developers | https://github.com/servo/html5ever |
 | `xmlwriter` | `0.1.0` | `MIT` | servo-host, workspace | Evgeniy Reizner <razrfalcon@gmail.com> | https://github.com/RazrFalcon/xmlwriter |
 | `y4m` | `0.8.0` | `MIT` | servo-host, workspace | Kagami Hiiragi <kagami@genshiken.org> | https://github.com/image-rs/y4m.git |
-| `yasna` | `0.6.0` | `MIT OR Apache-2.0` | workspace | Masaki Hara <ackie.h.gmai@gmail.com> | https://github.com/qnighy/yasna.rs |
+| `yasna` | `0.6.0` | `MIT OR Apache-2.0` | servo-host, workspace | Masaki Hara <ackie.h.gmai@gmail.com> | https://github.com/qnighy/yasna.rs |
 | `yazi` | `0.2.2` | `Apache-2.0 OR MIT` | workspace | Chad Brokaw <cbrokaw@gmail.com> | https://github.com/dfrg/yazi |
 | `yeslogic-fontconfig-sys` | `6.0.2` | `MIT` | servo-host, workspace | Austin Bonander <austin.bonander@gmail.com>, The Servo Project Developers, YesLogic Pty. Ltd. <info@yeslogic.com> | https://github.com/yeslogic/fontconfig-rs |
 | `yoke` | `0.8.4` | `Unicode-3.0` | servo-host, workspace | Manish Goregaokar <manishsmail@gmail.com> | https://github.com/unicode-org/icu4x |

@@ -48,7 +48,7 @@ keyboard-types = "0.8.3"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-servo = { git = "https://github.com/damascus-browser/servo", rev = "30ee316dceb9d8dae9b0d5852b961dc7f6a3f614", default-features = false, features = [
+servo = { git = "https://github.com/damascus-browser/servo", rev = "fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0", default-features = false, features = [
     "aws-lc-rs",
     "default_web_features",
     "baked-in-resources",
@@ -57,7 +57,7 @@ servo = { git = "https://github.com/damascus-browser/servo", rev = "30ee316dceb9
     "multiprocess",
     "bundled_freetype",
 ] }
-servo-script = { git = "https://github.com/damascus-browser/servo", rev = "30ee316dceb9d8dae9b0d5852b961dc7f6a3f614", default-features = false }
+servo-script = { git = "https://github.com/damascus-browser/servo", rev = "fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0", default-features = false }
 stylo_static_prefs = { git = "https://github.com/damascus-browser/stylo", rev = "65a6e42acce8568944127988aee1cc9d65aa28bc" }
 surfman = "0.14.0"
 tempfile = "3"

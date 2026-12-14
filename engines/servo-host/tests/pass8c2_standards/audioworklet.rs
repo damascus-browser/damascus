@@ -6,7 +6,7 @@
 //! Every rendering assertion compares the PCM samples that `OfflineAudioContext.startRendering()`
 //! resolves with against the samples the processor wrote for each 128-frame render quantum.
 
-mod common;
+use crate::common;
 
 use common::LiveServoHarness;
 use std::io::{Read, Write};

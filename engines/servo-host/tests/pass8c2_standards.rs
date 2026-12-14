@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Pass 8C-2A standards: end-to-end tests for WebTransport, AudioWorklet, WebCodecs and
+//! MediaRecorder against a live `servo-host` engine.
+//!
+//! Each feature keeps its own module under `tests/pass8c2_standards/`; they share the live-engine
+//! harness in `tests/common`. Run one feature with a module filter, for example
+//! `cargo test --test pass8c2_standards webtransport::`.
+
+mod common;
+
+#[path = "pass8c2_standards/audioworklet.rs"]
+mod audioworklet;
+#[path = "pass8c2_standards/mediarecorder.rs"]
+mod mediarecorder;
+#[path = "pass8c2_standards/webcodecs.rs"]
+mod webcodecs;
+#[path = "pass8c2_standards/webtransport.rs"]
+mod webtransport;
