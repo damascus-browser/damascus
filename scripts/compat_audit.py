@@ -1562,13 +1562,58 @@ def _build_main_html(ws_url: str) -> bytes:
         }}
       }});
 
-    await runProbe("media.webcodecs", "media_audio_drm", "P1", "capability",
-      "Browser video editors, low-latency cloud gaming & streaming", () => {{
-        const vd = typeof window.VideoDecoder === "function";
-        const ve = typeof window.VideoEncoder === "function";
-        const id = typeof window.ImageDecoder === "function";
-        if (vd && ve) return pass("VideoDecoder + VideoEncoder (ImageDecoder=" + id + ")");
-        return (vd || ve || id) ? partial("vd=" + vd + " ve=" + ve + " id=" + id) : fail("WebCodecs missing");
+    await runProbe("media.webcodecs", "media_audio_drm", "P1", "behavioral",
+      "Browser video editors, low-latency cloud gaming & streaming", async () => {{
+        const names = ["VideoFrame", "AudioData", "EncodedVideoChunk", "EncodedAudioChunk", "ImageDecoder",
+          "VideoDecoder", "VideoEncoder", "AudioDecoder", "AudioEncoder"];
+        const missing = names.filter((n) => typeof window[n] !== "function");
+        if (missing.length === names.length) return fail("WebCodecs missing");
+        if (missing.length) return partial("missing: " + missing.join(","));
+
+        // VideoFrame owns a copy of its pixels, reads them back exactly, and is unusable after close().
+        const px = new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 9, 8, 7, 255]);
+        const frame = new VideoFrame(px, {{ format: "RGBA", codedWidth: 2, codedHeight: 2, timestamp: 7 }});
+        const expectedFrame = Array.from(px);
+        px.fill(0);
+        const copied = new Uint8Array(frame.allocationSize());
+        await frame.copyTo(copied);
+        const clone = frame.clone();
+        frame.close();
+        let closedThrows = false;
+        try {{ frame.allocationSize(); }} catch (e) {{ closedThrows = e.name === "InvalidStateError"; }}
+        const cloneAlive = clone.codedWidth === 2 && clone.timestamp === 7;
+        clone.close();
+        const frameOk = copied.length === 16 && expectedFrame.every((v, i) => copied[i] === v) && closedThrows && cloneAlive;
+
+        // ImageDecoder decodes a 2x2 PNG with semi-transparent pixels to exact straight-alpha RGBA.
+        const png = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAF0lEQVR4nGP4z8DwHwgbGIC0A5eIHCMAN8IE+mPC/yEAAAAASUVORK5CYII="), (c) => c.charCodeAt(0));
+        const imageDecoder = new ImageDecoder({{ type: "image/png", data: png }});
+        const image = (await imageDecoder.decode({{ frameIndex: 0 }})).image;
+        const rgba = new Uint8Array(image.allocationSize({{ format: "RGBA" }}));
+        await image.copyTo(rgba, {{ format: "RGBA" }});
+        const expectedImage = [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 10, 20, 30, 1];
+        const imageOk = image instanceof VideoFrame && image.codedWidth === 2 && image.codedHeight === 2 &&
+          imageDecoder.tracks.length === 1 && expectedImage.every((v, i) => rgba[i] === v);
+        image.close();
+        imageDecoder.close();
+
+        // isConfigSupported() answers for the codecs that are really there, and says no to unknown ones.
+        const supported = async (codec, config) => (await codec.isConfigSupported(config)).supported === true;
+        const audio = {{ sampleRate: 48000, numberOfChannels: 2 }};
+        const videoCodecs = [];
+        for (const [name, codec] of [["vp8", "vp8"], ["vp9", "vp09.00.10.08"], ["h264", "avc1.42001f"]]) {{
+          if (await supported(VideoEncoder, {{ codec, width: 64, height: 48 }}) && await supported(VideoDecoder, {{ codec }})) videoCodecs.push(name);
+        }}
+        const opus = await supported(AudioEncoder, {{ codec: "opus", ...audio }}) && await supported(AudioDecoder, {{ codec: "opus", ...audio }});
+        const bogus = await supported(VideoDecoder, {{ codec: "bogus-codec" }}) || await supported(VideoEncoder, {{ codec: "bogus-codec", width: 64, height: 48 }}) ||
+          await supported(AudioDecoder, {{ codec: "bogus-codec", ...audio }}) || await supported(AudioEncoder, {{ codec: "bogus-codec", ...audio }});
+        let invalidRejects = false;
+        try {{ await VideoDecoder.isConfigSupported({{ codec: "" }}); }} catch (e) {{ invalidRejects = e instanceof TypeError; }}
+        const configOk = videoCodecs.length > 0 && opus && !bogus && invalidRejects;
+
+        const detail = "VideoFrame=" + frameOk + " ImageDecoder=" + imageOk + " video=[" + videoCodecs.join(",") + "] opus=" + opus +
+          " bogus=" + bogus + " invalidRejects=" + invalidRejects;
+        return (frameOk && imageOk && configOk) ? pass(detail) : partial(detail);
       }});
 
     await runProbe("media.eme_api_surface", "media_audio_drm", "P0", "capability",
