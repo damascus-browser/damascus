@@ -8,12 +8,18 @@
 //! - stream aborts in both directions and a session close made by the server;
 //! - the W3C `serverCertificateHashes` constraints (unknown digest, validity over 14 days,
 //!   a key that is not ECDSA P-256);
+//! - receive flow control: a stream the page does not read, and streams the page does not
+//!   accept, are held back at the server by QUIC flow control instead of buffering in the
+//!   engine, and arrive intact once the page reads;
+//! - connection failures (nothing listening, a host the broker refuses) reject `ready` and
+//!   `closed` with a `WebTransportError` that does not carry the broker's reason;
 //! - constructor validation, and the `net.webtransport` probe of `scripts/compat_audit.py`
 //!   run verbatim.
 
 mod common;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -21,8 +27,8 @@ use std::time::Duration;
 use browser_core::ResolvedTheme;
 use common::LiveServoHarness;
 use privacy_broker::{
-    NetIpcServerConfig, NetIpcServerHandle, PrivacyBroker, http3_code_to_webtransport,
-    webtransport_code_to_http3,
+    NetIpcServerConfig, NetIpcServerHandle, PrivacyBroker, WebTransportConfig,
+    http3_code_to_webtransport, webtransport_code_to_http3,
 };
 use wtransport::VarInt;
 
@@ -42,9 +48,24 @@ enum ServerSaw {
     SessionClosed { code: u64, reason: String },
 }
 
+/// How far the server got with the `blast:` and `many:` commands (see `serve_bidi`).
+#[derive(Default)]
+struct ServerProgress {
+    /// Bytes of the `blast:` stream that QUIC flow control let the server write so far.
+    blast_bytes_written: AtomicU64,
+    /// Streams of the `many:` command the server could open, write and finish so far.
+    many_streams_opened: AtomicU64,
+}
+
+/// The byte at `offset` of the `blast:` stream.
+fn blast_byte(offset: u64) -> u8 {
+    (offset % 251) as u8
+}
+
 struct Fixture {
     harness: LiveServoHarness,
     port: u16,
+    progress: Arc<ServerProgress>,
     /// The SHA-256 digest of the server certificate, as a JS array literal.
     cert_hash_js: String,
     saw: Receiver<ServerSaw>,
@@ -71,7 +92,13 @@ impl Fixture {
             .build()
             .expect("tokio runtime");
         let (saw_tx, saw) = channel();
-        let (port, cert_hash) = runtime.block_on(spawn_server(validity_days, key_type, saw_tx));
+        let progress = Arc::new(ServerProgress::default());
+        let (port, cert_hash) = runtime.block_on(spawn_server(
+            validity_days,
+            key_type,
+            saw_tx,
+            Arc::clone(&progress),
+        ));
 
         let socket_dir = tempfile::tempdir().expect("socket dir");
         // The net_ipc server refuses a socket directory that others can enter.
@@ -86,7 +113,14 @@ impl Fixture {
             broker,
             socket_path.clone(),
             runtime.handle().clone(),
-            NetIpcServerConfig::default(),
+            NetIpcServerConfig {
+                // Keeps the test of a server that never answers short.
+                webtransport: WebTransportConfig {
+                    connect_timeout: Duration::from_secs(2),
+                    ..WebTransportConfig::default()
+                },
+                ..NetIpcServerConfig::default()
+            },
         )
         .expect("start net_ipc server");
 
@@ -106,6 +140,7 @@ impl Fixture {
         Self {
             harness,
             port,
+            progress,
             cert_hash_js,
             saw,
             _net_ipc: net_ipc,
@@ -139,6 +174,7 @@ impl Fixture {
               const describe = (e) => e && ({{
                 isWebTransportError: e instanceof WebTransportError,
                 name: e.name,
+                message: e.message,
                 source: e.source,
                 code: e.streamErrorCode === undefined ? "n/a" : e.streamErrorCode,
               }});
@@ -179,6 +215,7 @@ async fn spawn_server(
     validity_days: i64,
     key_type: &'static rcgen::SignatureAlgorithm,
     saw: Sender<ServerSaw>,
+    progress: Arc<ServerProgress>,
 ) -> (u16, [u8; 32]) {
     // The key type is always named: the default of `rcgen` depends on its crypto backend
     // (P-384 with aws-lc-rs), and `serverCertificateHashes` requires ECDSA P-256.
@@ -209,6 +246,7 @@ async fn spawn_server(
         loop {
             let incoming = endpoint.accept().await;
             let saw = saw.clone();
+            let progress = Arc::clone(&progress);
             tokio::spawn(async move {
                 let Ok(request) = incoming.await else {
                     return;
@@ -216,14 +254,18 @@ async fn spawn_server(
                 let Ok(connection) = request.accept().await else {
                     return;
                 };
-                serve_session(Arc::new(connection), saw).await;
+                serve_session(Arc::new(connection), saw, progress).await;
             });
         }
     });
     (port, cert_hash)
 }
 
-async fn serve_session(connection: Arc<wtransport::Connection>, saw: Sender<ServerSaw>) {
+async fn serve_session(
+    connection: Arc<wtransport::Connection>,
+    saw: Sender<ServerSaw>,
+    progress: Arc<ServerProgress>,
+) {
     // Datagram echo.
     let datagrams = Arc::clone(&connection);
     tokio::spawn(async move {
@@ -259,7 +301,13 @@ async fn serve_session(connection: Arc<wtransport::Connection>, saw: Sender<Serv
     let bidi_saw = saw.clone();
     tokio::spawn(async move {
         while let Ok((send, recv)) = bidi.accept_bi().await {
-            tokio::spawn(serve_bidi(Arc::clone(&bidi), send, recv, bidi_saw.clone()));
+            tokio::spawn(serve_bidi(
+                Arc::clone(&bidi),
+                send,
+                recv,
+                bidi_saw.clone(),
+                Arc::clone(&progress),
+            ));
         }
     });
 
@@ -311,7 +359,11 @@ async fn serve_session(connection: Arc<wtransport::Connection>, saw: Sender<Serv
 /// Answers one client bidirectional stream. The data up to FIN is echoed with a `bi-echo:`
 /// prefix, unless it is one of the commands:
 /// - `reset-me`: reset the sending half with code 7;
-/// - `close-session`: close the whole session with code 42 and reason `bye`.
+/// - `close-session`: close the whole session with code 42 and reason `bye`;
+/// - `blast:<n>`: open a unidirectional stream and write `n` bytes (`blast_byte`) to it as
+///   fast as flow control allows, counting them in `ServerProgress::blast_bytes_written`;
+/// - `many:<n>`: open `n` unidirectional streams one after the other, write `s<index>` to
+///   each and finish it, counting them in `ServerProgress::many_streams_opened`.
 ///
 /// A stream the client resets instead of finishing is reported with its code.
 async fn serve_bidi(
@@ -319,6 +371,7 @@ async fn serve_bidi(
     mut send: wtransport::SendStream,
     mut recv: wtransport::RecvStream,
     saw: Sender<ServerSaw>,
+    progress: Arc<ServerProgress>,
 ) {
     let mut data = Vec::new();
     match read_to_end(&mut recv, &mut data).await {
@@ -334,6 +387,44 @@ async fn serve_bidi(
             let _ = send.reset(webtransport_code_to_http3(7));
         }
         b"close-session" => connection.close(VarInt::from_u32(42), b"bye"),
+        command if command.starts_with(b"blast:") => {
+            let total: u64 = parse_count(&command[6..]);
+            let _ = send.finish().await;
+            let Ok(opening) = connection.open_uni().await else {
+                return;
+            };
+            let Ok(mut blast) = opening.await else {
+                return;
+            };
+            let mut offset = 0u64;
+            while offset < total {
+                let len = (total - offset).min(16 * 1024);
+                let chunk: Vec<u8> = (offset..offset + len).map(blast_byte).collect();
+                if blast.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                offset += len;
+                progress.blast_bytes_written.store(offset, Ordering::SeqCst);
+            }
+            let _ = blast.finish().await;
+        }
+        command if command.starts_with(b"many:") => {
+            let total: u64 = parse_count(&command[5..]);
+            let _ = send.finish().await;
+            for index in 0..total {
+                let Ok(opening) = connection.open_uni().await else {
+                    return;
+                };
+                let Ok(mut stream) = opening.await else {
+                    return;
+                };
+                if stream.write_all(format!("s{index}").as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = stream.finish().await;
+                progress.many_streams_opened.store(index + 1, Ordering::SeqCst);
+            }
+        }
         _ => {
             let mut reply = b"bi-echo:".to_vec();
             reply.extend_from_slice(&data);
@@ -341,6 +432,13 @@ async fn serve_bidi(
             let _ = send.finish().await;
         }
     }
+}
+
+fn parse_count(digits: &[u8]) -> u64 {
+    std::str::from_utf8(digits)
+        .ok()
+        .and_then(|digits| digits.parse().ok())
+        .expect("a decimal count")
 }
 
 async fn read_to_end(
@@ -655,6 +753,211 @@ fn webtransport_rejects_pinned_certificate_whose_key_is_not_ecdsa_p256() {
     assert_eq!(res["ready"]["isWebTransportError"], true, "{res}");
     assert_eq!(res["ready"]["source"], "session", "{res}");
     assert_eq!(res["closed"]["isWebTransportError"], true, "{res}");
+}
+
+/// Waits for `counter` to stop changing and returns the value it settled at.
+fn settled(counter: &AtomicU64) -> u64 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut last = counter.load(Ordering::SeqCst);
+    loop {
+        std::thread::sleep(Duration::from_millis(750));
+        let now = counter.load(Ordering::SeqCst);
+        if now == last {
+            return now;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server never stopped making progress (at {now})"
+        );
+        last = now;
+    }
+}
+
+#[test]
+fn webtransport_unread_stream_is_held_back_by_flow_control_and_arrives_intact() {
+    const TOTAL: u64 = 16 * 1024 * 1024;
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        &r#"
+        const wt = connect();
+        await wt.ready;
+        const command = await wt.createBidirectionalStream();
+        const writer = command.writable.getWriter();
+        await writer.write(enc.encode("blast:__TOTAL__"));
+        await writer.close();
+        // Take the stream, but do not read it.
+        const stream = (await wt.incomingUnidirectionalStreams.getReader().read()).value;
+        window.blast = { wt, stream };
+        return { isReceiveStream: stream instanceof WebTransportReceiveStream };
+        "#
+        .replace("__TOTAL__", &TOTAL.to_string()),
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+    assert_eq!(res["isReceiveStream"], true, "{res}");
+
+    // Nobody reads: the server must stall, far short of the whole stream. What it could
+    // write is the engine's receive window plus what QUIC buffers on both ends.
+    let stalled_at = settled(&fixture.progress.blast_bytes_written);
+    eprintln!("unread stream: the server stalled after writing {stalled_at} of {TOTAL} bytes");
+    assert!(
+        stalled_at >= u64::from(browser_ipc::net_ipc::WT_STREAM_RECEIVE_WINDOW_BYTES),
+        "the server wrote only {stalled_at} bytes"
+    );
+    assert!(
+        stalled_at <= 4 * 1024 * 1024,
+        "an unread stream was not held back: the server wrote {stalled_at} of {TOTAL} bytes"
+    );
+    // The page still does not read, and nothing moves.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        fixture.progress.blast_bytes_written.load(Ordering::SeqCst),
+        stalled_at
+    );
+
+    // Reading releases the stream, and every byte arrives in order.
+    let res = fixture.eval(
+        2,
+        r#"
+        const reader = window.blast.stream.getReader();
+        let total = 0;
+        let firstBadOffset = -1;
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          for (let i = 0; i < value.length; i++) {
+            if (value[i] !== (total + i) % 251 && firstBadOffset < 0) firstBadOffset = total + i;
+          }
+          total += value.length;
+        }
+        window.blast.wt.close();
+        return { total, firstBadOffset };
+        "#,
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+    assert_eq!(res["total"], TOTAL, "{res}");
+    assert_eq!(res["firstBadOffset"], -1, "{res}");
+    assert_eq!(
+        fixture.progress.blast_bytes_written.load(Ordering::SeqCst),
+        TOTAL
+    );
+}
+
+#[test]
+fn webtransport_unaccepted_incoming_streams_are_held_back_and_all_arrive() {
+    const TOTAL: u64 = 600;
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        &r#"
+        const wt = connect();
+        await wt.ready;
+        const command = await wt.createBidirectionalStream();
+        const writer = command.writable.getWriter();
+        await writer.write(enc.encode("many:__TOTAL__"));
+        await writer.close();
+        // Do not take any stream out of incomingUnidirectionalStreams.
+        window.many = { wt };
+        return { ok: true };
+        "#
+        .replace("__TOTAL__", &TOTAL.to_string()),
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+
+    // Nobody accepts: the engine takes a bounded number of streams, and QUIC's stream limit
+    // stops the server from opening the rest.
+    let stalled_at = settled(&fixture.progress.many_streams_opened);
+    eprintln!("unaccepted streams: the server stalled after opening {stalled_at} of {TOTAL}");
+    assert!(
+        stalled_at >= u64::from(browser_ipc::net_ipc::WT_INCOMING_STREAM_WINDOW),
+        "the server opened only {stalled_at} streams"
+    );
+    assert!(
+        stalled_at <= 300,
+        "unaccepted streams were not held back: the server opened {stalled_at} of {TOTAL}"
+    );
+
+    // Accepting releases them: every stream arrives exactly once with its data. (QUIC does
+    // not order the arrival of different streams.)
+    let res = fixture.eval(
+        2,
+        &r#"
+        const incoming = window.many.wt.incomingUnidirectionalStreams.getReader();
+        let count = 0;
+        const seen = new Set();
+        while (count < __TOTAL__) {
+          const { value, done } = await incoming.read();
+          if (done) break;
+          seen.add(await readAll(value));
+          count++;
+        }
+        let missing = 0;
+        for (let i = 0; i < __TOTAL__; i++) if (!seen.has("s" + i)) missing++;
+        window.many.wt.close();
+        return { count, distinct: seen.size, missing };
+        "#
+        .replace("__TOTAL__", &TOTAL.to_string()),
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+    assert_eq!(res["count"], TOTAL, "{res}");
+    assert_eq!(res["distinct"], TOTAL, "{res}");
+    assert_eq!(res["missing"], 0, "{res}");
+    assert_eq!(
+        fixture.progress.many_streams_opened.load(Ordering::SeqCst),
+        TOTAL
+    );
+}
+
+#[test]
+fn webtransport_connection_failures_reject_ready_and_closed_without_the_brokers_reason() {
+    // A UDP port nothing listens on: the connection attempt times out in the broker.
+    let dead_port = {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        socket.local_addr().expect("address").port()
+    };
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        &r#"
+        const attempt = async (url) => {
+          const wt = new WebTransport(url, {
+            serverCertificateHashes: [{ algorithm: "sha-256", value: HASH }],
+          });
+          const ready = describe(await wt.ready.then(() => null, (e) => e));
+          const closed = describe(await wt.closed.then(() => null, (e) => e));
+          const stream = await wt.createBidirectionalStream().then(() => "resolved", (e) => e.name);
+          return { ready, closed, stream };
+        };
+        const wrong = HASH.slice();
+        wrong[0] ^= 0xff;
+        const wrongDigest = new WebTransport(URL, {
+          serverCertificateHashes: [{ algorithm: "sha-256", value: wrong }],
+        });
+        return {
+          // Nothing answers on this port.
+          nothingListening: await attempt("https://127.0.0.1:__DEAD_PORT__/wt"),
+          // The broker refuses this address (cloud metadata) before sending anything.
+          refusedByBroker: await attempt("https://169.254.169.254/wt"),
+          wrongDigest: describe(await wrongDigest.ready.then(() => null, (e) => e)),
+        };
+        "#
+        .replace("__DEAD_PORT__", &dead_port.to_string()),
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+    const GENERIC: &str = "The WebTransport session could not be established";
+    for case in ["nothingListening", "refusedByBroker"] {
+        for promise in ["ready", "closed"] {
+            let error = &res[case][promise];
+            assert_eq!(error["isWebTransportError"], true, "{case}.{promise}: {res}");
+            assert_eq!(error["name"], "WebTransportError", "{case}.{promise}: {res}");
+            assert_eq!(error["source"], "session", "{case}.{promise}: {res}");
+            assert!(error["code"].is_null(), "{case}.{promise}: {res}");
+            // Nothing of the broker's reason (blocked, metadata, timed out, QUIC, TLS...).
+            assert_eq!(error["message"], GENERIC, "{case}.{promise}: {res}");
+        }
+        assert_eq!(res[case]["stream"], "InvalidStateError", "{case}: {res}");
+    }
+    assert_eq!(res["wrongDigest"]["message"], GENERIC, "{res}");
 }
 
 #[test]

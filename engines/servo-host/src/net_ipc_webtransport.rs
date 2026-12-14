@@ -5,6 +5,11 @@
 //! The Unix socket is connected once, before the renderer sandbox is applied. One thread
 //! reads frames and routes them to their session's event sink; one thread writes, so the
 //! script thread never blocks on the socket.
+//!
+//! Receive flow control is the broker's: it sends at most
+//! `browser_ipc::net_ipc::WT_STREAM_RECEIVE_WINDOW_BYTES` of a stream, and announces at most
+//! `WT_INCOMING_STREAM_WINDOW` peer-initiated streams of a kind, ahead of the credit that
+//! script returns through this backend as the page reads.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,6 +25,7 @@ use script::{
     WebTransportSendCallback, WebTransportSession, WebTransportSessionEvent,
 };
 use servo::WebViewId;
+use tracing::warn;
 
 /// Largest slice of stream data put in one `WtStreamData` frame. Larger writes are split so
 /// that every frame stays inline: a shared-memory handoff would need `shm_open`, which the
@@ -175,7 +181,12 @@ impl Shared {
             NetIpcMessage::WtError {
                 session_id,
                 message,
-            } => self.emit_final(session_id, WebTransportSessionEvent::Failed { message }),
+            } => {
+                // The broker's reason (a privacy block, a TLS or QUIC error) is for this log.
+                // Script tells the page only that the session failed.
+                warn!(session_id, %message, "WebTransport session failed");
+                self.emit_final(session_id, WebTransportSessionEvent::Failed { message });
+            }
             // Fetch frames and handshake frames are not part of WebTransport.
             _ => {}
         }
@@ -396,6 +407,28 @@ impl WebTransportSession for NetIpcSession {
                 session_id: self.session_id,
                 stream_id,
                 code,
+            },
+            None,
+        );
+    }
+
+    fn grant_stream_credit(&self, stream_id: u64, bytes: u32) {
+        self.shared.send(
+            NetIpcMessage::WtStreamCredit {
+                session_id: self.session_id,
+                stream_id,
+                bytes,
+            },
+            None,
+        );
+    }
+
+    fn grant_incoming_stream_credit(&self, bidirectional: bool, count: u32) {
+        self.shared.send(
+            NetIpcMessage::WtIncomingStreamCredit {
+                session_id: self.session_id,
+                bidirectional,
+                count,
             },
             None,
         );
