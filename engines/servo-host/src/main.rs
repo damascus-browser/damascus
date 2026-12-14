@@ -110,6 +110,7 @@ where
     let mut proxy_port = None;
     let mut mute_audio = false;
     let mut sandbox_self_test = false;
+    let mut net_ipc_socket = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -160,6 +161,12 @@ where
             "--sandbox-self-test" => sandbox_self_test = true,
             "--headless" => headless = true,
             "--mute-audio" => mute_audio = true,
+            "--net-ipc-socket" => {
+                let val = iter
+                    .next()
+                    .context("missing value for --net-ipc-socket")?;
+                net_ipc_socket = Some(PathBuf::from(val));
+            }
             other => bail!("unknown servo-host flag: {other}"),
         }
     }
@@ -188,6 +195,7 @@ where
         proxy_port,
         mute_audio,
         sandbox_self_test: false,
+        net_ipc_socket,
     }))
 }
 
@@ -233,7 +241,13 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        ParsedCli::Run(config) => {
+        ParsedCli::Run(mut config) => {
+            // The shell passes the socket both ways; the flag wins over the environment.
+            if config.net_ipc_socket.is_none() {
+                config.net_ipc_socket = env::var_os("DAMASCUS_NET_IPC_SOCKET")
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from);
+            }
             install_panic_crash_hook(config.container_dir.as_deref());
             run_servo_host_daemon(config)
         }
@@ -262,6 +276,8 @@ mod tests {
             "--sandbox".to_owned(),
             "--headless".to_owned(),
             "--mute-audio".to_owned(),
+            "--net-ipc-socket".to_owned(),
+            "/tmp/servo-c/net.sock".to_owned(),
         ])
         .expect("parse full CLI")
         {
@@ -276,6 +292,10 @@ mod tests {
                 assert!(cfg.sandbox);
                 assert!(cfg.headless);
                 assert!(cfg.mute_audio);
+                assert_eq!(
+                    cfg.net_ipc_socket,
+                    Some(PathBuf::from("/tmp/servo-c/net.sock"))
+                );
             }
             ParsedCli::SelfTest(_) => panic!("expected Run config"),
         }

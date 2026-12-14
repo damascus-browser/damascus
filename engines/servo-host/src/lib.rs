@@ -3,6 +3,7 @@
 pub mod devtools_bridge;
 pub mod dom_bridge;
 pub mod form_detector;
+pub mod net_ipc_webtransport;
 pub mod rendering_context;
 pub mod servo_engine;
 

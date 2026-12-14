@@ -1,0 +1,809 @@
+//! Pass 8C-2A `net.webtransport` end-to-end tests.
+//!
+//! Every test drives a real `servo-host` engine whose `WebTransport` DOM objects speak
+//! `browser_ipc::net_ipc` `Wt*` frames to the real `PrivacyBroker` `net_ipc` server, which
+//! opens real QUIC + HTTP/3 WebTransport sessions (`wtransport`) to a real localhost server:
+//! - `wt.ready`, bidirectional stream echo (default and BYOB readers), unidirectional streams
+//!   in both directions, a server-initiated bidirectional stream, datagram echo and `close()`;
+//! - stream aborts in both directions and a session close made by the server;
+//! - the W3C `serverCertificateHashes` constraints (unknown digest, validity over 14 days,
+//!   a key that is not ECDSA P-256);
+//! - constructor validation, and the `net.webtransport` probe of `scripts/compat_audit.py`
+//!   run verbatim.
+
+mod common;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use browser_core::ResolvedTheme;
+use common::LiveServoHarness;
+use privacy_broker::{
+    NetIpcServerConfig, NetIpcServerHandle, PrivacyBroker, http3_code_to_webtransport,
+    webtransport_code_to_http3,
+};
+use wtransport::VarInt;
+
+const PAGE: &str = "<!doctype html><html><body>webtransport</body></html>";
+
+/// What the test server saw, reported back to the test.
+#[derive(Debug, PartialEq, Eq)]
+enum ServerSaw {
+    /// The bytes of a client-initiated unidirectional stream, read to its FIN.
+    Uni(Vec<u8>),
+    /// The client's reply on the bidirectional stream the server opened, read to its FIN.
+    ReplyOnServerStream(Vec<u8>),
+    /// The client reset a bidirectional stream the server was reading, with this WebTransport
+    /// stream error code (decoded from the HTTP/3 error code on the wire).
+    ClientReset(Option<u32>),
+    /// The client closed the session.
+    SessionClosed { code: u64, reason: String },
+}
+
+struct Fixture {
+    harness: LiveServoHarness,
+    port: u16,
+    /// The SHA-256 digest of the server certificate, as a JS array literal.
+    cert_hash_js: String,
+    saw: Receiver<ServerSaw>,
+    // Dropped after the engine: the net_ipc server, its socket directory, then the runtime.
+    _net_ipc: NetIpcServerHandle,
+    _socket_dir: tempfile::TempDir,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Fixture {
+    /// [`Self::start_with_key`] with an ECDSA P-256 key, the only kind of key that
+    /// `serverCertificateHashes` accepts.
+    fn start(validity_days: i64) -> Self {
+        Self::start_with_key(validity_days, &rcgen::PKCS_ECDSA_P256_SHA256)
+    }
+
+    /// A localhost WebTransport server with a certificate for a key of type `key_type` valid
+    /// for `validity_days` days, the real `PrivacyBroker` `net_ipc` server in front of it,
+    /// and an engine connected to that `net_ipc` socket through `--net-ipc-socket`.
+    fn start_with_key(validity_days: i64, key_type: &'static rcgen::SignatureAlgorithm) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (saw_tx, saw) = channel();
+        let (port, cert_hash) = runtime.block_on(spawn_server(validity_days, key_type, saw_tx));
+
+        let socket_dir = tempfile::tempdir().expect("socket dir");
+        // The net_ipc server refuses a socket directory that others can enter.
+        std::fs::set_permissions(
+            socket_dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("chmod socket dir");
+        let socket_path = socket_dir.path().join("net.sock");
+        let broker = Arc::new(RwLock::new(PrivacyBroker::with_default_bundled_lists()));
+        let net_ipc = PrivacyBroker::start_net_ipc_server(
+            broker,
+            socket_path.clone(),
+            runtime.handle().clone(),
+            NetIpcServerConfig::default(),
+        )
+        .expect("start net_ipc server");
+
+        let harness = LiveServoHarness::start_with_args(
+            PAGE,
+            ResolvedTheme::Light,
+            &["--net-ipc-socket", socket_path.to_str().expect("utf-8 socket path")],
+        );
+        let cert_hash_js = format!(
+            "[{}]",
+            cert_hash
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        Self {
+            harness,
+            port,
+            cert_hash_js,
+            saw,
+            _net_ipc: net_ipc,
+            _socket_dir: socket_dir,
+            _runtime: runtime,
+        }
+    }
+
+    /// Evaluate an async JS function body. `URL` and `HASH` name the server and the digest
+    /// of its certificate, and `connect()` opens a session pinned to that certificate.
+    fn eval(&self, request_id: u64, body: &str) -> serde_json::Value {
+        let script = format!(
+            r#"(async () => {{
+              const URL = "https://127.0.0.1:{port}/wt";
+              const HASH = new Uint8Array({hash});
+              const enc = new TextEncoder();
+              const dec = new TextDecoder();
+              const connect = () => new WebTransport(URL, {{
+                serverCertificateHashes: [{{ algorithm: "sha-256", value: HASH }}]
+              }});
+              const readAll = async (readable) => {{
+                const reader = readable.getReader();
+                const bytes = [];
+                for (;;) {{
+                  const {{ value, done }} = await reader.read();
+                  if (done) break;
+                  bytes.push(...value);
+                }}
+                return dec.decode(new Uint8Array(bytes));
+              }};
+              const describe = (e) => e && ({{
+                isWebTransportError: e instanceof WebTransportError,
+                name: e.name,
+                source: e.source,
+                code: e.streamErrorCode === undefined ? "n/a" : e.streamErrorCode,
+              }});
+              try {{
+                {body}
+              }} catch (e) {{
+                return {{ threw: String(e), stack: String(e && e.stack) }};
+              }}
+            }})()"#,
+            port = self.port,
+            hash = self.cert_hash_js,
+        );
+        self.harness.eval_js(request_id, &script, true)
+    }
+
+    fn expect_server_saw(&self, wanted: ServerSaw) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut others = Vec::new();
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            match self.saw.recv_timeout(left) {
+                Ok(saw) if saw == wanted => return,
+                Ok(saw) => others.push(saw),
+                Err(_) => break,
+            }
+        }
+        panic!("the server never saw {wanted:?}; it saw {others:?}");
+    }
+}
+
+/// Spawns the WebTransport server and returns its port and its certificate's SHA-256 digest.
+///
+/// Per session the server: echoes datagrams with an `echo:` prefix; opens one bidirectional
+/// stream, writes `server-hello` and reports the client's reply; answers each client
+/// bidirectional stream (`bi-echo:` + data, or a command, see `serve_bidi`); and answers each
+/// client unidirectional stream with a unidirectional stream of its own (`uni-ack:` + data),
+/// except that it stops a stream starting with `stop-me` with code 9.
+async fn spawn_server(
+    validity_days: i64,
+    key_type: &'static rcgen::SignatureAlgorithm,
+    saw: Sender<ServerSaw>,
+) -> (u16, [u8; 32]) {
+    // The key type is always named: the default of `rcgen` depends on its crypto backend
+    // (P-384 with aws-lc-rs), and `serverCertificateHashes` requires ECDSA P-256.
+    let key = rcgen::KeyPair::generate_for(key_type).expect("generate key");
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .expect("certificate params");
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::hours(1);
+    params.not_after = params.not_before + time::Duration::days(validity_days);
+    let cert = params.self_signed(&key).expect("self-signed certificate");
+
+    let certificate =
+        wtransport::tls::Certificate::from_der(cert.der().to_vec()).expect("wtransport cert");
+    let cert_hash: [u8; 32] = *certificate.hash().as_ref();
+    let identity = wtransport::Identity::new(
+        wtransport::tls::CertificateChain::single(certificate),
+        wtransport::tls::PrivateKey::from_der_pkcs8(key.serialize_der()),
+    );
+    let config = wtransport::ServerConfig::builder()
+        .with_bind_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .with_identity(identity)
+        .build();
+    let endpoint = wtransport::Endpoint::server(config).expect("bind wtransport server");
+    let port = endpoint.local_addr().expect("server address").port();
+
+    tokio::spawn(async move {
+        loop {
+            let incoming = endpoint.accept().await;
+            let saw = saw.clone();
+            tokio::spawn(async move {
+                let Ok(request) = incoming.await else {
+                    return;
+                };
+                let Ok(connection) = request.accept().await else {
+                    return;
+                };
+                serve_session(Arc::new(connection), saw).await;
+            });
+        }
+    });
+    (port, cert_hash)
+}
+
+async fn serve_session(connection: Arc<wtransport::Connection>, saw: Sender<ServerSaw>) {
+    // Datagram echo.
+    let datagrams = Arc::clone(&connection);
+    tokio::spawn(async move {
+        while let Ok(datagram) = datagrams.receive_datagram().await {
+            let mut reply = b"echo:".to_vec();
+            reply.extend_from_slice(&datagram.payload());
+            let _ = datagrams.send_datagram(&reply);
+        }
+    });
+
+    // A server-initiated bidirectional stream.
+    let opener = Arc::clone(&connection);
+    let opener_saw = saw.clone();
+    tokio::spawn(async move {
+        let Ok(opening) = opener.open_bi().await else {
+            return;
+        };
+        let Ok((mut send, mut recv)) = opening.await else {
+            return;
+        };
+        if send.write_all(b"server-hello").await.is_err() {
+            return;
+        }
+        let mut reply = Vec::new();
+        if read_to_end(&mut recv, &mut reply).await.is_ok() {
+            let _ = opener_saw.send(ServerSaw::ReplyOnServerStream(reply));
+        }
+        let _ = send.finish().await;
+    });
+
+    // Client-initiated bidirectional streams.
+    let bidi = Arc::clone(&connection);
+    let bidi_saw = saw.clone();
+    tokio::spawn(async move {
+        while let Ok((send, recv)) = bidi.accept_bi().await {
+            tokio::spawn(serve_bidi(Arc::clone(&bidi), send, recv, bidi_saw.clone()));
+        }
+    });
+
+    // Client-initiated unidirectional streams.
+    let uni = Arc::clone(&connection);
+    let uni_saw = saw.clone();
+    tokio::spawn(async move {
+        while let Ok(mut recv) = uni.accept_uni().await {
+            let uni = Arc::clone(&uni);
+            let saw = uni_saw.clone();
+            tokio::spawn(async move {
+                let mut head = [0u8; 7];
+                if recv.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                if &head == b"stop-me" {
+                    // STOP_SENDING: the client's writable must fail with this code.
+                    return recv.stop(webtransport_code_to_http3(9));
+                }
+                let mut data = head.to_vec();
+                if read_to_end(&mut recv, &mut data).await.is_err() {
+                    return;
+                }
+                let _ = saw.send(ServerSaw::Uni(data.clone()));
+                let Ok(opening) = uni.open_uni().await else {
+                    return;
+                };
+                let Ok(mut send) = opening.await else {
+                    return;
+                };
+                let mut reply = b"uni-ack:".to_vec();
+                reply.extend_from_slice(&data);
+                let _ = send.write_all(&reply).await;
+                let _ = send.finish().await;
+            });
+        }
+    });
+
+    // Report how the session ends when the client ends it.
+    if let wtransport::error::ConnectionError::ApplicationClosed(close) = connection.closed().await
+    {
+        let _ = saw.send(ServerSaw::SessionClosed {
+            code: close.code().into_inner(),
+            reason: String::from_utf8_lossy(close.reason()).into_owned(),
+        });
+    }
+}
+
+/// Answers one client bidirectional stream. The data up to FIN is echoed with a `bi-echo:`
+/// prefix, unless it is one of the commands:
+/// - `reset-me`: reset the sending half with code 7;
+/// - `close-session`: close the whole session with code 42 and reason `bye`.
+///
+/// A stream the client resets instead of finishing is reported with its code.
+async fn serve_bidi(
+    connection: Arc<wtransport::Connection>,
+    mut send: wtransport::SendStream,
+    mut recv: wtransport::RecvStream,
+    saw: Sender<ServerSaw>,
+) {
+    let mut data = Vec::new();
+    match read_to_end(&mut recv, &mut data).await {
+        Ok(()) => {}
+        Err(wtransport::error::StreamReadError::Reset(code)) => {
+            let _ = saw.send(ServerSaw::ClientReset(http3_code_to_webtransport(code)));
+            return;
+        }
+        Err(_) => return,
+    }
+    match data.as_slice() {
+        b"reset-me" => {
+            let _ = send.reset(webtransport_code_to_http3(7));
+        }
+        b"close-session" => connection.close(VarInt::from_u32(42), b"bye"),
+        _ => {
+            let mut reply = b"bi-echo:".to_vec();
+            reply.extend_from_slice(&data);
+            let _ = send.write_all(&reply).await;
+            let _ = send.finish().await;
+        }
+    }
+}
+
+async fn read_to_end(
+    recv: &mut wtransport::RecvStream,
+    out: &mut Vec<u8>,
+) -> Result<(), wtransport::error::StreamReadError> {
+    let mut buf = [0u8; 4096];
+    while let Some(n) = recv.read(&mut buf).await? {
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(())
+}
+
+#[test]
+fn webtransport_ready_streams_incoming_streams_datagrams_and_close_end_to_end() {
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        r#"
+        const wt = connect();
+        const out = { reliabilityBefore: wt.reliability, maxDatagramSizeBefore: wt.datagrams.maxDatagramSize };
+        await wt.ready;
+        out.ready = true;
+        out.reliability = wt.reliability;
+        out.maxDatagramSize = wt.datagrams.maxDatagramSize;
+
+        // Bidirectional stream echo, written in two chunks and read to FIN.
+        const bidi = await wt.createBidirectionalStream();
+        out.bidiTypes = bidi instanceof WebTransportBidirectionalStream
+          && bidi.readable instanceof WebTransportReceiveStream && bidi.readable instanceof ReadableStream
+          && bidi.writable instanceof WebTransportSendStream && bidi.writable instanceof WritableStream;
+        const writer = bidi.writable.getWriter();
+        await writer.write(enc.encode("hello "));
+        await writer.write(enc.encode("quic").buffer);
+        await writer.close();
+        out.bidiEcho = await readAll(bidi.readable);
+
+        // The receive stream is a byte stream: read a second echo with a BYOB reader.
+        const bidi2 = await wt.createBidirectionalStream();
+        const writer2 = bidi2.writable.getWriter();
+        await writer2.write(enc.encode("byob"));
+        await writer2.close();
+        const byob = bidi2.readable.getReader({ mode: "byob" });
+        let byobText = "";
+        for (;;) {
+          const { value, done } = await byob.read(new Uint8Array(5));
+          if (value) byobText += dec.decode(value, { stream: true });
+          if (done) break;
+        }
+        out.byobEcho = byobText;
+
+        // Unidirectional stream to the server; the server answers on one of its own.
+        const uni = await wt.createUnidirectionalStream();
+        out.uniTypes = uni instanceof WebTransportSendStream && uni instanceof WritableStream;
+        const uniWriter = uni.getWriter();
+        await uniWriter.write(enc.encode("one-way"));
+        await uniWriter.close();
+        const incomingUniReader = wt.incomingUnidirectionalStreams.getReader();
+        const incomingUni = await incomingUniReader.read();
+        out.incomingUniTypes = incomingUni.value instanceof WebTransportReceiveStream;
+        out.uniAck = await readAll(incomingUni.value);
+
+        // The bidirectional stream the server opened.
+        const incomingBidi = await wt.incomingBidirectionalStreams.getReader().read();
+        const serverStream = incomingBidi.value;
+        out.incomingBidiTypes = serverStream instanceof WebTransportBidirectionalStream;
+        const serverReader = serverStream.readable.getReader();
+        out.serverHello = dec.decode((await serverReader.read()).value);
+        const serverWriter = serverStream.writable.getWriter();
+        await serverWriter.write(enc.encode("client-reply"));
+        await serverWriter.close();
+        out.serverStreamDone = (await serverReader.read()).done;
+
+        // Datagram echo. Datagrams are unreliable, so resend until an echo arrives.
+        const datagramsWritable = wt.datagrams.createWritable();
+        out.datagramTypes = datagramsWritable instanceof WebTransportDatagramsWritable
+          && datagramsWritable instanceof WritableStream
+          && wt.datagrams.createWritable() !== datagramsWritable;
+        const datagramWriter = datagramsWritable.getWriter();
+        const datagramReader = wt.datagrams.readable.getReader();
+        let echoed = null;
+        const echo = datagramReader.read().then((r) => { echoed = r.value; });
+        for (let i = 0; i < 50 && echoed === null; i++) {
+          await datagramWriter.write(enc.encode("ping"));
+          await Promise.race([echo, new Promise((resolve) => setTimeout(resolve, 100))]);
+        }
+        out.datagramIsBytes = echoed instanceof Uint8Array;
+        out.datagramEcho = echoed && dec.decode(echoed);
+        // A datagram over the maximum size is dropped, not an error.
+        out.oversized = await datagramWriter.write(new Uint8Array(wt.datagrams.maxDatagramSize + 1))
+          .then(() => "resolved", (e) => String(e));
+
+        wt.close({ closeCode: 7, reason: "done" });
+        const info = await wt.closed;
+        out.closeInfo = { closeCode: info.closeCode, reason: info.reason };
+        out.afterClose = await wt.createBidirectionalStream().then(() => "resolved", (e) => e.name);
+        try { wt.datagrams.createWritable(); out.writableAfterClose = "created"; } catch (e) { out.writableAfterClose = e.name; }
+        out.datagramWriteAfterClose = await datagramWriter.write(enc.encode("late")).then(() => "resolved", (e) => e.name);
+        out.incomingClosed = (await incomingUniReader.read().catch((e) => ({ done: String(e) }))).done;
+        return out;
+        "#,
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+    assert_eq!(res["reliabilityBefore"], "pending", "{res}");
+    assert_eq!(res["maxDatagramSizeBefore"], 0, "{res}");
+    assert_eq!(res["ready"], true, "{res}");
+    assert_eq!(res["reliability"], "supports-unreliable", "{res}");
+    assert!(res["maxDatagramSize"].as_u64().unwrap_or(0) >= 1000, "{res}");
+    assert_eq!(res["bidiTypes"], true, "{res}");
+    assert_eq!(res["bidiEcho"], "bi-echo:hello quic", "{res}");
+    assert_eq!(res["byobEcho"], "bi-echo:byob", "{res}");
+    assert_eq!(res["uniTypes"], true, "{res}");
+    assert_eq!(res["incomingUniTypes"], true, "{res}");
+    assert_eq!(res["uniAck"], "uni-ack:one-way", "{res}");
+    assert_eq!(res["incomingBidiTypes"], true, "{res}");
+    assert_eq!(res["serverHello"], "server-hello", "{res}");
+    assert_eq!(res["serverStreamDone"], true, "{res}");
+    assert_eq!(res["datagramTypes"], true, "{res}");
+    assert_eq!(res["writableAfterClose"], "InvalidStateError", "{res}");
+    assert_eq!(res["datagramWriteAfterClose"], "AbortError", "{res}");
+    assert_eq!(res["datagramIsBytes"], true, "{res}");
+    assert_eq!(res["datagramEcho"], "echo:ping", "{res}");
+    assert_eq!(res["oversized"], "resolved", "{res}");
+    assert_eq!(res["closeInfo"]["closeCode"], 7, "{res}");
+    assert_eq!(res["closeInfo"]["reason"], "done", "{res}");
+    assert_eq!(res["afterClose"], "InvalidStateError", "{res}");
+    assert_eq!(res["incomingClosed"], true, "{res}");
+
+    // The server really received what the page sent, and the page's close code and reason.
+    fixture.expect_server_saw(ServerSaw::Uni(b"one-way".to_vec()));
+    fixture.expect_server_saw(ServerSaw::ReplyOnServerStream(b"client-reply".to_vec()));
+    fixture.expect_server_saw(ServerSaw::SessionClosed {
+        code: 7,
+        reason: "done".to_owned(),
+    });
+}
+
+#[test]
+fn webtransport_stream_aborts_and_server_close_surface_as_webtransport_errors() {
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        r#"
+        const wt = connect();
+        await wt.ready;
+        const out = {};
+
+        // The server resets its sending half with code 7.
+        const resetStream = await wt.createBidirectionalStream();
+        const resetWriter = resetStream.writable.getWriter();
+        await resetWriter.write(enc.encode("reset-me"));
+        await resetWriter.close();
+        out.peerReset = describe(await resetStream.readable.getReader().read().then(() => null, (e) => e));
+
+        // The server stops reading with code 9: the writable side fails with that code.
+        const stopped = await wt.createUnidirectionalStream();
+        const stoppedWriter = stopped.getWriter();
+        await stoppedWriter.write(enc.encode("stop-me"));
+        out.peerStop = describe(await stoppedWriter.closed.then(() => null, (e) => e));
+
+        // abort() with a WebTransportError sends RESET_STREAM with its streamErrorCode.
+        const aborted = await wt.createBidirectionalStream();
+        const abortedWriter = aborted.writable.getWriter();
+        await abortedWriter.write(enc.encode("partial"));
+        await abortedWriter.abort(new WebTransportError("give up", { streamErrorCode: 5 }));
+        out.writeAfterAbort = await abortedWriter.write(enc.encode("x")).then(() => "resolved", () => "rejected");
+
+        // cancel() on a receive stream is accepted, and the session stays usable.
+        const cancelled = await wt.createBidirectionalStream();
+        await cancelled.readable.cancel(new WebTransportError("not interested", { streamErrorCode: 6 }));
+        const still = await wt.createBidirectionalStream();
+        const stillWriter = still.writable.getWriter();
+        await stillWriter.write(enc.encode("alive"));
+        await stillWriter.close();
+        out.stillEcho = await readAll(still.readable);
+
+        // datagramsReadableType "bytes": the datagrams are read with a BYOB reader.
+        const byteWt = new WebTransport(URL, {
+          datagramsReadableType: "bytes",
+          serverCertificateHashes: [{ algorithm: "sha-256", value: HASH }],
+        });
+        await byteWt.ready;
+        const byobReader = byteWt.datagrams.readable.getReader({ mode: "byob" });
+        const byteWriter = byteWt.datagrams.createWritable().getWriter();
+        let byobEcho = null;
+        const byobRead = byobReader.read(new Uint8Array(2048)).then((r) => { byobEcho = r.value; });
+        for (let i = 0; i < 50 && byobEcho === null; i++) {
+          await byteWriter.write(enc.encode("bytes"));
+          await Promise.race([byobRead, new Promise((resolve) => setTimeout(resolve, 100))]);
+        }
+        out.byobDatagram = byobEcho && dec.decode(byobEcho);
+        byteWt.close();
+
+        // The server closes the session with code 42 and reason "bye".
+        const open = await wt.createBidirectionalStream();
+        const closer = await wt.createBidirectionalStream();
+        const closerWriter = closer.writable.getWriter();
+        await closerWriter.write(enc.encode("close-session"));
+        await closerWriter.close();
+        const info = await wt.closed;
+        out.closeInfo = { closeCode: info.closeCode, reason: info.reason };
+        out.openStreamAfterClose = describe(await open.readable.getReader().read().then(() => null, (e) => e));
+        out.datagramsClosed = (await wt.datagrams.readable.getReader().read()).done;
+        return out;
+        "#,
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+    assert_eq!(res["peerReset"]["isWebTransportError"], true, "{res}");
+    assert_eq!(res["peerReset"]["source"], "stream", "{res}");
+    assert_eq!(res["peerReset"]["code"], 7, "{res}");
+    assert_eq!(res["peerStop"]["isWebTransportError"], true, "{res}");
+    assert_eq!(res["peerStop"]["source"], "stream", "{res}");
+    assert_eq!(res["peerStop"]["code"], 9, "{res}");
+    assert_eq!(res["writeAfterAbort"], "rejected", "{res}");
+    assert_eq!(res["stillEcho"], "bi-echo:alive", "{res}");
+    assert_eq!(res["byobDatagram"], "echo:bytes", "{res}");
+    assert_eq!(res["closeInfo"]["closeCode"], 42, "{res}");
+    assert_eq!(res["closeInfo"]["reason"], "bye", "{res}");
+    assert_eq!(res["openStreamAfterClose"]["isWebTransportError"], true, "{res}");
+    assert_eq!(res["openStreamAfterClose"]["source"], "session", "{res}");
+    assert_eq!(res["datagramsClosed"], true, "{res}");
+
+    // The page's abort() reached the server as RESET_STREAM with the page's code.
+    fixture.expect_server_saw(ServerSaw::ClientReset(Some(5)));
+}
+
+#[test]
+fn webtransport_server_certificate_hashes_are_enforced() {
+    // A valid pinned certificate (10 days): a wrong digest, a digest of the wrong length and
+    // an unknown algorithm must all fail instead of falling back to the Web PKI, and no
+    // digest at all must fail too, because the certificate is self-signed.
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        r#"
+        const attempt = async (options) => {
+          const wt = new WebTransport(URL, options);
+          const ready = await wt.ready.then(() => "connected", (e) => describe(e));
+          // An established session only ends when it is closed.
+          if (ready === "connected") wt.close();
+          const closed = await wt.closed.then(() => "closed", (e) => describe(e));
+          return { ready, closed };
+        };
+        const wrong = HASH.slice();
+        wrong[0] ^= 0xff;
+        return {
+          pinned: await attempt({ serverCertificateHashes: [{ algorithm: "sha-256", value: HASH }] }),
+          pinnedAmongOthers: await attempt({ serverCertificateHashes: [
+            { algorithm: "sha-256", value: wrong },
+            { algorithm: "SHA-256", value: HASH.buffer },
+          ] }),
+          wrongDigest: await attempt({ serverCertificateHashes: [{ algorithm: "sha-256", value: wrong }] }),
+          shortDigest: await attempt({ serverCertificateHashes: [{ algorithm: "sha-256", value: HASH.slice(0, 16) }] }),
+          unknownAlgorithm: await attempt({ serverCertificateHashes: [{ algorithm: "sha-512", value: HASH }] }),
+          noHashes: await attempt({}),
+        };
+        "#,
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+    for case in ["pinned", "pinnedAmongOthers"] {
+        assert_eq!(res[case]["ready"], "connected", "{case}: {res}");
+        assert_eq!(res[case]["closed"], "closed", "{case}: {res}");
+    }
+    for case in ["wrongDigest", "shortDigest", "unknownAlgorithm", "noHashes"] {
+        for promise in ["ready", "closed"] {
+            assert_eq!(
+                res[case][promise]["isWebTransportError"], true,
+                "{case}.{promise} must reject with a WebTransportError: {res}"
+            );
+            assert_eq!(res[case][promise]["source"], "session", "{case}.{promise}: {res}");
+        }
+    }
+}
+
+#[test]
+fn webtransport_rejects_pinned_certificate_valid_for_more_than_14_days() {
+    // The digest is right, but the certificate is valid for 15 days: the W3C custom
+    // certificate requirements cap the validity period at two weeks.
+    let fixture = Fixture::start(15);
+    let res = fixture.eval(
+        1,
+        r#"
+        const wt = connect();
+        return {
+          ready: await wt.ready.then(() => "connected", (e) => describe(e)),
+          closed: await wt.closed.then(() => "closed", (e) => describe(e)),
+        };
+        "#,
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+    assert_eq!(res["ready"]["isWebTransportError"], true, "{res}");
+    assert_eq!(res["ready"]["source"], "session", "{res}");
+    assert_eq!(res["closed"]["isWebTransportError"], true, "{res}");
+}
+
+#[test]
+fn webtransport_rejects_pinned_certificate_whose_key_is_not_ecdsa_p256() {
+    // The digest is right and the validity is short, but the key is ECDSA P-384: the W3C
+    // custom certificate requirements only allow ECDSA with the secp256r1 (P-256) group.
+    let fixture = Fixture::start_with_key(10, &rcgen::PKCS_ECDSA_P384_SHA384);
+    let res = fixture.eval(
+        1,
+        r#"
+        const wt = connect();
+        return {
+          ready: await wt.ready.then(() => "connected", (e) => describe(e)),
+          closed: await wt.closed.then(() => "closed", (e) => describe(e)),
+        };
+        "#,
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+    assert_eq!(res["ready"]["isWebTransportError"], true, "{res}");
+    assert_eq!(res["ready"]["source"], "session", "{res}");
+    assert_eq!(res["closed"]["isWebTransportError"], true, "{res}");
+}
+
+#[test]
+fn webtransport_constructor_validation_and_error_interface() {
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        r##"
+        const thrown = (fn) => { try { fn(); return "no-throw"; } catch (e) { return e.name; } };
+        const out = {
+          http: thrown(() => new WebTransport("http://127.0.0.1:1/wt")),
+          wss: thrown(() => new WebTransport("wss://127.0.0.1:1/wt")),
+          fragment: thrown(() => new WebTransport(URL + "#frag")),
+          emptyFragment: thrown(() => new WebTransport(URL + "#")),
+          unparsable: thrown(() => new WebTransport("https://")),
+          relative: thrown(() => new WebTransport("/relative")),
+          poolingWithHashes: thrown(() => new WebTransport(URL, {
+            allowPooling: true,
+            serverCertificateHashes: [{ algorithm: "sha-256", value: HASH }],
+          })),
+          noArguments: thrown(() => new WebTransport()),
+        };
+
+        const error = new WebTransportError("boom", { source: "session", streamErrorCode: 12 });
+        const plain = new WebTransportError();
+        out.error = {
+          isDomException: error instanceof DOMException && error instanceof Error,
+          name: error.name, message: error.message, code: error.code,
+          source: error.source, streamErrorCode: error.streamErrorCode,
+          defaultSource: plain.source, defaultCode: plain.streamErrorCode, defaultMessage: plain.message,
+        };
+
+        // Datagram tuning attributes.
+        const wt = connect();
+        const dg = wt.datagrams;
+        out.sameDatagrams = wt.datagrams === dg && dg.readable === dg.readable;
+        out.defaults = [dg.incomingMaxAge, dg.outgoingMaxAge === Infinity,
+          dg.incomingMaxBufferedDatagrams >= 1, dg.outgoingMaxBufferedDatagrams >= 1];
+        dg.incomingMaxAge = 250; dg.outgoingMaxAge = 40; dg.incomingMaxBufferedDatagrams = 0; dg.outgoingMaxBufferedDatagrams = 8;
+        out.tuned = [dg.incomingMaxAge, dg.outgoingMaxAge, dg.incomingMaxBufferedDatagrams, dg.outgoingMaxBufferedDatagrams];
+        dg.incomingMaxAge = 0;
+        out.zeroIncomingAge = dg.incomingMaxAge;
+        out.negativeAge = thrown(() => { dg.incomingMaxAge = -1; });
+        out.zeroOutgoingAge = thrown(() => { dg.outgoingMaxAge = 0; });
+        out.nanOutgoingAge = thrown(() => { dg.outgoingMaxAge = NaN; });
+        out.hashWithoutValue = thrown(() => new WebTransport(URL, { serverCertificateHashes: [{ algorithm: "sha-256" }] }));
+        out.congestionControl = wt.congestionControl;
+        out.readyIsSame = wt.ready === wt.ready && wt.closed === wt.closed && wt.draining instanceof Promise;
+
+        // close() before the session is established fails it.
+        const queued = wt.createUnidirectionalStream().then(() => "resolved", (e) => e.name);
+        wt.close();
+        out.readyAfterClose = describe(await wt.ready.then(() => null, (e) => e));
+        out.closedAfterClose = describe(await wt.closed.then(() => null, (e) => e));
+        out.queuedStream = await queued;
+        // A send stream only takes BufferSource chunks.
+        const live = connect();
+        await live.ready;
+        const stream = await live.createUnidirectionalStream();
+        out.stringChunk = await stream.getWriter().write("text").then(() => "resolved", (e) => e.name);
+        live.close();
+        return out;
+        "##,
+    );
+    assert!(res.get("threw").is_none(), "script threw: {res}");
+    assert_eq!(res["http"], "SyntaxError", "{res}");
+    assert_eq!(res["wss"], "SyntaxError", "{res}");
+    assert_eq!(res["fragment"], "SyntaxError", "{res}");
+    assert_eq!(res["emptyFragment"], "SyntaxError", "{res}");
+    assert_eq!(res["unparsable"], "SyntaxError", "{res}");
+    assert_eq!(res["relative"], "SyntaxError", "a relative URL resolves to http: {res}");
+    assert_eq!(res["poolingWithHashes"], "NotSupportedError", "{res}");
+    assert_eq!(res["noArguments"], "TypeError", "{res}");
+    assert_eq!(res["error"]["isDomException"], true, "{res}");
+    assert_eq!(res["error"]["name"], "WebTransportError", "{res}");
+    assert_eq!(res["error"]["message"], "boom", "{res}");
+    assert_eq!(res["error"]["code"], 0, "{res}");
+    assert_eq!(res["error"]["source"], "session", "{res}");
+    assert_eq!(res["error"]["streamErrorCode"], 12, "{res}");
+    assert_eq!(res["error"]["defaultSource"], "stream", "{res}");
+    assert!(res["error"]["defaultCode"].is_null(), "{res}");
+    assert_eq!(res["error"]["defaultMessage"], "", "{res}");
+    assert_eq!(res["sameDatagrams"], true, "{res}");
+    assert_eq!(res["defaults"], serde_json::json!([null, true, true, true]), "{res}");
+    assert_eq!(res["tuned"], serde_json::json!([250, 40, 1, 8]), "{res}");
+    assert!(res["zeroIncomingAge"].is_null(), "{res}");
+    assert_eq!(res["negativeAge"], "RangeError", "{res}");
+    assert_eq!(res["zeroOutgoingAge"], "RangeError", "{res}");
+    assert_eq!(res["nanOutgoingAge"], "RangeError", "{res}");
+    assert_eq!(res["hashWithoutValue"], "TypeError", "{res}");
+    assert_eq!(res["congestionControl"], "default", "{res}");
+    assert_eq!(res["readyIsSame"], true, "{res}");
+    for promise in ["readyAfterClose", "closedAfterClose"] {
+        assert_eq!(res[promise]["isWebTransportError"], true, "{promise}: {res}");
+        assert_eq!(res[promise]["source"], "session", "{promise}: {res}");
+    }
+    assert_eq!(res["queuedStream"], "InvalidStateError", "{res}");
+    assert_eq!(res["stringChunk"], "TypeError", "{res}");
+}
+
+/// Extracts the body of the `net.webtransport` probe from `scripts/compat_audit.py`, which
+/// holds it inside a Python f-string (so its braces are doubled).
+fn compat_audit_probe() -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/compat_audit.py");
+    let source = std::fs::read_to_string(path).expect("read scripts/compat_audit.py");
+    let start = source
+        .find(r#"await runProbe("net.webtransport", "realtime_networking", "P2", "behavioral","#)
+        .expect("net.webtransport must be a behavioral probe");
+    let rest = &source[start..];
+    let body_start = rest.find("async () => {{").expect("probe function");
+    let body_end = rest.find("\n      }});").expect("end of probe function");
+    let function = format!("{}\n      }}}}", &rest[body_start..body_end]);
+    function.replace("{{", "{").replace("}}", "}")
+}
+
+#[test]
+fn webtransport_compat_audit_probe_passes_verbatim() {
+    let probe = compat_audit_probe();
+    assert!(probe.contains("new WebTransport("), "unexpected probe: {probe}");
+
+    let fixture = Fixture::start(10);
+    let script = format!(
+        r#"(async () => {{
+          const pass = (detail) => ({{ status: "PASS", detail }});
+          const partial = (detail) => ({{ status: "PARTIAL", detail }});
+          const fail = (detail) => ({{ status: "FAIL", detail }});
+          const probe = {probe};
+          try {{ return await probe(); }} catch (e) {{ return fail("exception: " + e); }}
+        }})()"#
+    );
+    let started = std::time::Instant::now();
+    let res = fixture.harness.eval_js(1, &script, true);
+    assert_eq!(res["status"], "PASS", "probe result: {res}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the probe must not wait on the network (took {:?})",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn webtransport_is_not_exposed_without_a_net_ipc_socket() {
+    // Without the network process there is no transport, and the interface is not offered.
+    let harness = LiveServoHarness::start(PAGE);
+    let res = harness.eval_js(
+        1,
+        r#"({ webTransport: typeof WebTransport, error: typeof WebTransportError })"#,
+        false,
+    );
+    assert_eq!(res["webTransport"], "undefined", "{res}");
+    assert_eq!(res["error"], "undefined", "{res}");
+}

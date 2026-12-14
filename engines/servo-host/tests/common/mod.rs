@@ -82,7 +82,7 @@ impl LiveServoHarness {
     }
 
     pub fn start_with_theme(html: &'static str, theme: ResolvedTheme) -> Self {
-        Self::start_with_engine_env(html, theme, &[])
+        Self::start_with_args_and_engine_env(html, theme, &[], &[])
     }
 
     /// Like [`Self::start_with_theme`], with additional environment variables for the engine
@@ -90,6 +90,20 @@ impl LiveServoHarness {
     pub fn start_with_engine_env(
         html: &'static str,
         theme: ResolvedTheme,
+        engine_env: &[(&str, &str)],
+    ) -> Self {
+        Self::start_with_args_and_engine_env(html, theme, &[], engine_env)
+    }
+
+    /// Like [`Self::start_with_theme`], with extra `servo-host` command-line arguments.
+    pub fn start_with_args(html: &'static str, theme: ResolvedTheme, extra_args: &[&str]) -> Self {
+        Self::start_with_args_and_engine_env(html, theme, extra_args, &[])
+    }
+
+    fn start_with_args_and_engine_env(
+        html: &'static str,
+        theme: ResolvedTheme,
+        extra_args: &[&str],
         engine_env: &[(&str, &str)],
     ) -> Self {
         let server = TestHttpServer::start(html);
@@ -104,6 +118,7 @@ impl LiveServoHarness {
             .arg(control_server.server_name())
             .arg("--ephemeral")
             .arg("--mute-audio")
+            .args(extra_args)
             .env("GST_PLUGIN_FEATURE_RANK", "osxaudiosink:NONE,fakesink:MAX")
             .env("GST_AUDIO_SINK", "fakesink")
             .env("RUST_BROWSER_MUTE_AUDIO", "1")

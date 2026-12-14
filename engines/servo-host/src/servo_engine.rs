@@ -4,6 +4,7 @@
 use crate::devtools_bridge::{self, DevtoolsBridgeState, PickDispatch};
 use crate::dom_bridge::{self, DomBridgeState, InternalConsoleMarker};
 use crate::form_detector;
+use crate::net_ipc_webtransport::{NetIpcWebTransportBackend, WebViewDirectory};
 use crate::rendering_context::SurfmanIosurfaceRenderingContext;
 use anyhow::{Context, Result, anyhow};
 use browser_core::{
@@ -83,6 +84,9 @@ pub struct ServoHostConfig {
     pub proxy_port: Option<u16>,
     pub mute_audio: bool,
     pub sandbox_self_test: bool,
+    /// Path of the `PrivacyBroker` `net_ipc` Unix socket (`--net-ipc-socket`, falling back to
+    /// `DAMASCUS_NET_IPC_SOCKET`). WebTransport sessions are carried over it.
+    pub net_ipc_socket: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -339,6 +343,10 @@ struct SharedEngineState {
     privacy_job_tx: RefCell<Option<Sender<PrivacyEvalJob>>>,
     tabs: RefCell<HashMap<TabId, TabWebViewState>>,
     webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
+    /// Tab and container of every `WebView` created so far, shared with the WebTransport
+    /// backend's threads. Entries are small and `WebViewId`s are never reused, so they are
+    /// only dropped at shutdown.
+    webtransport_webviews: WebViewDirectory,
     active_tab_id: Cell<Option<TabId>>,
     needs_present: Cell<bool>,
     default_muted: bool,
@@ -2178,6 +2186,11 @@ impl WebViewDelegate for EngineWebViewDelegate {
             .webview_to_tab
             .borrow_mut()
             .insert(aux_webview.id(), child_tab_id);
+        self.shared.webtransport_webviews.insert(
+            aux_webview.id(),
+            child_tab_id,
+            tab_state.container_id.clone(),
+        );
         self.shared.tabs.borrow_mut().insert(child_tab_id, tab_state);
     }
 
@@ -2593,6 +2606,22 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         }
     }
 
+    // WebTransport: connect to the PrivacyBroker `net_ipc` socket BEFORE the sandbox (which
+    // forbids `connect(2)`) and hand the transport to Servo's script layer. The interface is
+    // only exposed when a transport is really there.
+    let webtransport_webviews = WebViewDirectory::default();
+    if let Some(socket_path) = &config.net_ipc_socket {
+        match NetIpcWebTransportBackend::connect(socket_path, webtransport_webviews.clone()) {
+            Ok(backend) => {
+                script::set_webtransport_backend(Arc::new(backend));
+                preferences.dom_webtransport_enabled = true;
+            }
+            Err(err) => {
+                warn!(?err, socket = %socket_path.display(), "net_ipc connect failed; WebTransport is disabled");
+            }
+        }
+    }
+
     // P0-2: Apply the OS renderer sandbox BEFORE `ServoBuilder::build()` spawns Servo's
     // script, layout, webrender, and net threads so every renderer thread inherits full
     // Landlock + seccomp-bpf (TSYNC) / Seatbelt confinement from birth.
@@ -2632,6 +2661,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
         privacy_job_tx: RefCell::new(privacy_job_tx),
         tabs: RefCell::new(HashMap::new()),
         webview_to_tab: RefCell::new(HashMap::new()),
+        webtransport_webviews,
         active_tab_id: Cell::new(None),
         needs_present: Cell::new(false),
         default_muted: config.mute_audio || env_mute_audio_enabled(),
@@ -2962,6 +2992,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     let _ = shared.privacy_job_tx.borrow_mut().take();
     shared.tabs.borrow_mut().clear();
     shared.webview_to_tab.borrow_mut().clear();
+    shared.webtransport_webviews.clear();
     drop(webview_delegate);
     drop(shared);
     // Drop `wake_rx` BEFORE joining privacy workers so any worker blocked sending into the
@@ -4263,6 +4294,9 @@ fn build_webview_for_tab(
 
     shared.webview_to_tab.borrow_mut().insert(wv_id, tab_id);
     if let Some(tab) = shared.tabs.borrow_mut().get_mut(&tab_id) {
+        shared
+            .webtransport_webviews
+            .insert(wv_id, tab_id, tab.container_id.clone());
         tab.webview = Some(webview);
     }
 }
@@ -6565,6 +6599,7 @@ mod tests {
             proxy_port: None,
             mute_audio: false,
             sandbox_self_test: false,
+            net_ipc_socket: None,
         };
         let (owned_tmp, active_dir, cache_path, cache_size) =
             prepare_container_storage(&cfg).expect("prepare_container_storage");

@@ -585,29 +585,6 @@ impl EngineProcess {
     }
 
     pub(crate) fn spawn_with_audio_mute(cfg: EngineSpawnConfig, mute_audio: bool) -> Result<Self> {
-        let can_retry_without_net_ipc_flag =
-            cfg.selection == EngineSelection::Servo && cfg.net_ipc_socket_path.is_some();
-        match Self::spawn_with_audio_mute_inner(cfg.clone(), mute_audio, true) {
-            Ok(proc) => Ok(proc),
-            Err(err)
-                if can_retry_without_net_ipc_flag
-                    && err.to_string().contains("exited prematurely") =>
-            {
-                warn!(
-                    ?err,
-                    "servo-host exited prematurely with --net-ipc-socket; retrying with DAMASCUS_NET_IPC_SOCKET env only for binary compatibility"
-                );
-                Self::spawn_with_audio_mute_inner(cfg, mute_audio, false)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    fn spawn_with_audio_mute_inner(
-        cfg: EngineSpawnConfig,
-        mute_audio: bool,
-        pass_net_ipc_flag: bool,
-    ) -> Result<Self> {
         let EngineSpawnConfig {
             selection,
             container_id,
@@ -742,13 +719,7 @@ impl EngineProcess {
                 cmd.arg("--privacy-proxy").arg(addr.to_string());
             }
         }
-        if pass_net_ipc_flag {
-            apply_net_ipc_socket_to_command(&mut cmd, selection, net_ipc_socket_path.as_deref());
-        } else if selection == EngineSelection::Servo
-            && let Some(path) = net_ipc_socket_path.as_deref()
-        {
-            cmd.env("DAMASCUS_NET_IPC_SOCKET", path);
-        }
+        apply_net_ipc_socket_to_command(&mut cmd, selection, net_ipc_socket_path.as_deref());
 
         info!(
             binary = %exe_path.display(),

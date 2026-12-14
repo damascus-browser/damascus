@@ -67,6 +67,15 @@ url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 webrender_api = "0.70"
 
+[dev-dependencies]
+# pass8c2_webtransport: a real localhost `wtransport` server behind the real PrivacyBroker
+# `net_ipc` server.
+privacy-broker = { path = "../../crates/privacy-broker" }
+rcgen = "0.14"
+time = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+wtransport = { version = "0.7", default-features = false, features = ["ring"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = "=0.3.2"
 objc2-io-surface = "0.3.2"
