@@ -1606,9 +1606,46 @@ def _build_main_html(ws_url: str) -> bytes:
         return (std || wk) ? pass("std=" + std + " webkit=" + wk) : fail("PiP missing");
       }});
 
-    await runProbe("media.mediarecorder", "media_audio_drm", "P1", "capability",
-      "In-browser screen/voice recording (Loom, Slack clips, Discord)", () => {{
-        return typeof window.MediaRecorder === "function" ? pass("MediaRecorder present") : fail("missing");
+    await runProbe("media.mediarecorder", "media_audio_drm", "P1", "behavioral",
+      "In-browser screen/voice recording (Loom, Slack clips, Discord)", async () => {{
+        if (typeof window.MediaRecorder !== "function" || typeof window.BlobEvent !== "function") return fail("MediaRecorder missing");
+        if (typeof HTMLCanvasElement.prototype.captureStream !== "function") return fail("canvas.captureStream missing");
+        if (MediaRecorder.isTypeSupported("video/x-not-a-container")) return fail("isTypeSupported accepts anything");
+        const type = ["video/webm", "video/webm;codecs=vp8", "video/x-matroska"].find((t) => MediaRecorder.isTypeSupported(t));
+        if (!type) return fail("no recordable video container");
+        const canvas = document.createElement("canvas");
+        canvas.width = 64; canvas.height = 48;
+        const ctx = canvas.getContext("2d");
+        let frame = 0, painting = true;
+        const paint = () => {{
+          if (!painting) return;
+          ctx.fillStyle = (frame++ % 2) ? "#e02020" : "#2020e0";
+          ctx.fillRect(0, 0, 64, 48);
+          requestAnimationFrame(paint);
+        }};
+        paint();
+        const recorder = new MediaRecorder(canvas.captureStream(30), {{ mimeType: type }});
+        if (recorder.state !== "inactive") return fail("initial state " + recorder.state);
+        const order = [];
+        const chunks = [];
+        recorder.onstart = () => order.push("start");
+        recorder.ondataavailable = (e) => {{ order.push("data"); if (e instanceof BlobEvent && e.data.size > 0) chunks.push(e.data); }};
+        const stopped = new Promise((resolve) => {{ recorder.onstop = () => {{ order.push("stop"); resolve(); }}; }});
+        recorder.start();
+        if (recorder.state !== "recording") return fail("state after start " + recorder.state);
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        recorder.stop();
+        painting = false;
+        if (recorder.state !== "inactive") return fail("state after stop " + recorder.state);
+        await stopped;
+        if (order.join(",") !== "start,data,stop") return fail("event order " + order.join(","));
+        const blob = new Blob(chunks, {{ type: recorder.mimeType }});
+        if (blob.size === 0) return fail("empty recording");
+        const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+        const hex = Array.from(head, (b) => b.toString(16).padStart(2, "0")).join("");
+        const container = hex === "1a45dfa3" ? "WebM/EBML" : hex === "4f676753" ? "Ogg" : null;
+        if (!container) return fail("bad container magic " + hex);
+        return pass(container + " " + blob.size + "B " + recorder.mimeType);
       }});
 
     await runProbe("media.mediasession", "media_audio_drm", "P1", "behavioral",
