@@ -826,6 +826,12 @@ async fn net_ipc_unix_socket_end_to_end_inline_shm_blocked_webtransport_and_zero
                         break;
                     }
                 }
+                // The broker acknowledges the frame once it is with QUIC.
+                NetIpcMessage::WtStreamDataAck {
+                    session_id: 42,
+                    stream_id: 7,
+                    bytes: 22,
+                } => {}
                 other => panic!("expected WtStreamData echo, got {other:?}"),
             }
         }
@@ -1357,4 +1363,341 @@ async fn net_ipc_webtransport_private_network_guard_uses_the_initiator_sent_in_w
     server.shutdown();
     wt_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// Polls `condition` for up to five seconds.
+async fn eventually(mut condition: impl FnMut() -> bool) -> bool {
+    for _ in 0..100 {
+        if condition() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    condition()
+}
+
+/// File descriptors this process has open.
+fn open_fd_count() -> usize {
+    std::fs::read_dir("/dev/fd").map_or(0, Iterator::count)
+}
+
+fn start_fixture_mode_net_ipc_server(
+    cert: &EphemeralCert,
+    name: &str,
+    connect_timeout: Duration,
+) -> (privacy_broker::NetIpcServerHandle, std::path::PathBuf, std::path::PathBuf) {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("damascus-net-ipc-{name}-{}-{unique}", std::process::id()));
+    let sock_path = tmp_dir.join("broker-net.sock");
+    let server = PrivacyBroker::start_net_ipc_server(
+        build_test_broker(),
+        sock_path.clone(),
+        tokio::runtime::Handle::current(),
+        NetIpcServerConfig {
+            webtransport: WebTransportConfig {
+                extra_root_certs: vec![cert.cert_der.clone()],
+                connect_timeout,
+                // The test reaches localhost servers without a page: fixture mode.
+                allow_private_network_fixtures: true,
+            },
+            ..NetIpcServerConfig::default()
+        },
+    )
+    .expect("start_net_ipc_server");
+    (server, sock_path, tmp_dir)
+}
+
+fn wt_open(session_id: u64, url: &str) -> NetIpcMessage {
+    NetIpcMessage::WtOpen(NetWtOpenRequest {
+        session_id,
+        tab_id: TabId::new(),
+        container_id: ContainerId::default_container(),
+        url: url.to_owned(),
+        top_level_url: None,
+        initiator_origin: None,
+        server_certificate_hashes: Vec::new(),
+    })
+}
+
+/// A page that loops `new WebTransport(url).close()` against a host that never answers must
+/// not pile up sockets in the broker, and sessions are capped per renderer connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn net_ipc_webtransport_close_cancels_the_connect_and_sessions_are_capped() {
+    let cert = generate_ephemeral_localhost_cert();
+    // A UDP port that takes packets and never answers.
+    let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind blackhole");
+    let url = format!("https://127.0.0.1:{}/wt", blackhole.local_addr().unwrap().port());
+    // A connect that is not cancelled would hold its socket for a minute.
+    let (mut server, sock_path, tmp_dir) =
+        start_fixture_mode_net_ipc_server(&cert, "cap", Duration::from_secs(60));
+    assert_eq!(server.webtransport_sessions(), 0);
+
+    // 1. Rapid open/close cycles leave nothing behind.
+    const CYCLES: u64 = 300;
+    let fds_before = open_fd_count();
+    let cycle_url = url.clone();
+    let mut conn = tokio::task::spawn_blocking(move || {
+        let mut conn = NetIpcConnection::connect(&sock_path).expect("connect net_ipc");
+        for session_id in 1..=CYCLES {
+            conn.send(&wt_open(session_id, &cycle_url)).expect("send WtOpen");
+            conn.send(&NetIpcMessage::WtClose {
+                session_id,
+                code: 0,
+                reason: String::new(),
+            })
+            .expect("send WtClose");
+        }
+        conn
+    })
+    .await
+    .expect("client");
+    assert!(
+        eventually(|| server.webtransport_sessions() == 0).await,
+        "{} sessions still connecting after they were closed",
+        server.webtransport_sessions()
+    );
+    // Each connecting session held a UDP socket. Other tests of this binary open and close
+    // descriptors meanwhile, hence the margin; 300 leaked sockets are far beyond it.
+    assert!(
+        eventually(|| open_fd_count() < fds_before + 100).await,
+        "descriptors before: {fds_before}, after: {}",
+        open_fd_count()
+    );
+
+    // 2. The cap: open + opening sessions per connection.
+    let cap = privacy_broker::net_ipc_server::MAX_WT_SESSIONS_PER_CONN as u64;
+    let cap_url = url.clone();
+    let mut conn = tokio::task::spawn_blocking(move || {
+        for session_id in 1000..1000 + cap {
+            conn.send(&wt_open(session_id, &cap_url)).expect("send WtOpen");
+        }
+        // One more is refused at once, while the others are still connecting.
+        conn.send(&wt_open(5000, &cap_url)).expect("send WtOpen");
+        match conn.recv().expect("recv").expect("a reply") {
+            NetIpcMessage::WtError { session_id: 5000, .. } => {}
+            other => panic!("expected the session over the cap to be refused, got {other:?}"),
+        }
+        // A session id that is in use is ignored: the session that has it is not disturbed,
+        // and no reply names it. (The next reply is the refusal of 5001.)
+        conn.send(&wt_open(1000, &cap_url)).expect("send WtOpen");
+        conn.send(&wt_open(5001, &cap_url)).expect("send WtOpen");
+        match conn.recv().expect("recv").expect("a reply") {
+            NetIpcMessage::WtError { session_id: 5001, .. } => {}
+            other => panic!("expected only the refusal of session 5001, got {other:?}"),
+        }
+        conn
+    })
+    .await
+    .expect("client");
+    assert_eq!(server.webtransport_sessions() as u64, cap);
+
+    // 3. Closing them frees the cap, and a disconnect cancels whatever is left.
+    let again_url = url.clone();
+    let conn = tokio::task::spawn_blocking(move || {
+        for session_id in 1000..1000 + cap - 3 {
+            conn.send(&NetIpcMessage::WtClose {
+                session_id,
+                code: 0,
+                reason: String::new(),
+            })
+            .expect("send WtClose");
+        }
+        conn.send(&wt_open(6000, &again_url)).expect("send WtOpen");
+        conn
+    })
+    .await
+    .expect("client");
+    assert!(
+        eventually(|| server.webtransport_sessions() == 4).await,
+        "{} sessions",
+        server.webtransport_sessions()
+    );
+    drop(conn);
+    assert!(
+        eventually(|| server.webtransport_sessions() == 0).await,
+        "{} sessions survive their renderer",
+        server.webtransport_sessions()
+    );
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// A renderer cannot make the broker hold unbounded streams or stream data, and no stream can
+/// stall the thread that reads the renderer's frames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn net_ipc_webtransport_streams_are_capped_and_never_block_the_reader() {
+    use browser_ipc::net_ipc::WT_STREAM_SEND_WINDOW_BYTES;
+
+    let cert = generate_ephemeral_localhost_cert();
+    let (wt_port, _uni_rx, wt_handle) = spawn_webtransport_test_server(&cert).await;
+    let (mut server, sock_path, tmp_dir) =
+        start_fixture_mode_net_ipc_server(&cert, "streams", Duration::from_secs(5));
+
+    tokio::task::spawn_blocking(move || {
+        let mut conn = NetIpcConnection::connect(&sock_path).expect("connect net_ipc");
+        // The next frame about a stream being refused or stopped, skipping everything else.
+        fn next_stop(conn: &mut NetIpcConnection) -> u64 {
+            loop {
+                if let NetIpcMessage::WtStreamStop { stream_id, .. } =
+                    conn.recv().expect("recv").expect("a frame")
+                {
+                    return stream_id;
+                }
+            }
+        }
+        conn.send(&wt_open(1, &format!("https://localhost:{wt_port}/wt")))
+            .expect("send WtOpen");
+        assert!(matches!(
+            conn.recv().expect("recv").expect("a reply"),
+            NetIpcMessage::WtOpened { session_id: 1, .. }
+        ));
+        let open = |conn: &mut NetIpcConnection, stream_id: u64| {
+            conn.send(&NetIpcMessage::WtStreamOpen {
+                session_id: 1,
+                stream_id,
+                bidirectional: false,
+            })
+            .expect("send WtStreamOpen");
+        };
+
+        // The server allows far fewer concurrent streams than the cap, so most of these wait
+        // in the broker to be opened. None is refused...
+        let cap = privacy_broker::net_ipc_server::MAX_WT_STREAMS_PER_SESSION as u64;
+        for stream_id in 1..=cap {
+            open(&mut conn, stream_id);
+        }
+        // ...but one more is, as if the peer had stopped it.
+        open(&mut conn, cap + 1);
+        assert_eq!(next_stop(&mut conn), cap + 1);
+
+        // A stream reset while it waits to be opened stops counting against the cap.
+        conn.send(&NetIpcMessage::WtStreamReset {
+            session_id: 1,
+            stream_id: cap,
+            code: 0,
+        })
+        .expect("send WtStreamReset");
+        std::thread::sleep(Duration::from_millis(300));
+        open(&mut conn, cap + 2);
+        open(&mut conn, cap + 3);
+        assert_eq!(next_stop(&mut conn), cap + 3, "stream {} took the freed slot", cap + 2);
+
+        // Data for a stream that cannot make progress is held up to the send window. A
+        // renderer that sends more loses the stream; the reader thread does not wait for it.
+        let waiting = cap - 1;
+        let frame = vec![0x5a; 64 * 1024];
+        for _ in 0..WT_STREAM_SEND_WINDOW_BYTES as usize / frame.len() {
+            conn.send(&NetIpcMessage::WtStreamData {
+                session_id: 1,
+                stream_id: waiting,
+                data: frame.clone(),
+                fin: false,
+            })
+            .expect("send WtStreamData");
+        }
+        conn.send(&NetIpcMessage::WtStreamData {
+            session_id: 1,
+            stream_id: waiting,
+            data: vec![1],
+            fin: false,
+        })
+        .expect("send WtStreamData");
+        assert_eq!(next_stop(&mut conn), waiting);
+
+        // The connection still serves the session: a datagram is echoed.
+        conn.send(&NetIpcMessage::WtDatagram {
+            session_id: 1,
+            payload: b"still-here".to_vec(),
+        })
+        .expect("send WtDatagram");
+        loop {
+            if let NetIpcMessage::WtDatagram { payload, .. } =
+                conn.recv().expect("recv").expect("a frame")
+            {
+                assert_eq!(payload, b"echo:still-here");
+                break;
+            }
+        }
+
+        // Data on a stream that is open is acknowledged frame by frame once it is with QUIC.
+        conn.send(&NetIpcMessage::WtStreamData {
+            session_id: 1,
+            stream_id: 1,
+            data: b"hello".to_vec(),
+            fin: true,
+        })
+        .expect("send WtStreamData");
+        loop {
+            if let NetIpcMessage::WtStreamDataAck { stream_id, bytes, .. } =
+                conn.recv().expect("recv").expect("a frame")
+            {
+                assert_eq!((stream_id, bytes), (1, 5));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("net_ipc client");
+
+    assert!(
+        eventually(|| server.webtransport_sessions() == 0).await,
+        "the session must end with its renderer"
+    );
+    server.shutdown();
+    wt_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// Without `serverCertificateHashes` the server's certificate must chain to a trusted root:
+/// the self-signed test certificate is refused unless it is configured as one.
+#[tokio::test]
+async fn webtransport_without_certificate_hashes_requires_a_trusted_certificate() {
+    let cert = generate_ephemeral_localhost_cert();
+    let (wt_port, _uni_rx, wt_handle) = spawn_webtransport_test_server(&cert).await;
+    let request = WebTransportOpenRequest {
+        url: format!("https://localhost:{wt_port}/wt"),
+        container_id: ContainerId::default_container(),
+        tab_id: TabId::new(),
+        source_url: None,
+        initiator_origin: None,
+        server_certificate_hashes: Vec::new(),
+        protocols: Vec::new(),
+    };
+
+    let web_pki_only = WebTransportBroker::new(
+        build_test_broker(),
+        WebTransportConfig {
+            extra_root_certs: Vec::new(),
+            connect_timeout: Duration::from_secs(5),
+            allow_private_network_fixtures: true,
+        },
+    );
+    let err = match web_pki_only.open_session(&request).await {
+        Ok(_) => panic!("a self-signed certificate must not be accepted"),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(!err.contains("timed out"), "refused by the handshake, not by a timeout: {err}");
+
+    // The same server is reachable once its certificate is a configured root, so the refusal
+    // above was about trust and nothing else.
+    let trusting = WebTransportBroker::new(
+        build_test_broker(),
+        WebTransportConfig {
+            extra_root_certs: vec![cert.cert_der.clone()],
+            connect_timeout: Duration::from_secs(5),
+            allow_private_network_fixtures: true,
+        },
+    );
+    trusting
+        .open_session(&request)
+        .await
+        .expect("trusted certificate")
+        .close(0, b"");
+
+    wt_handle.abort();
 }

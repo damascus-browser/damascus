@@ -27,13 +27,14 @@ impl AddressSpace {
     }
 }
 
-/// The address space of an IP address. IPv6 forms that carry an IPv4 address (IPv4-mapped,
-/// IPv4-compatible, NAT64, 6to4) are classified by that IPv4 address.
+/// The address space of an IP address that a connection is made to. IPv6 forms that carry
+/// an IPv4 address (IPv4-mapped, IPv4-translated, IPv4-compatible, NAT64, 6to4, Teredo) are
+/// classified by that IPv4 address, so that none of them is a way around the rule.
 #[must_use]
 pub fn address_space_of_ip(ip: IpAddr) -> AddressSpace {
     match ip {
         IpAddr::V4(v4) => address_space_of_ipv4(v4),
-        IpAddr::V6(v6) => address_space_of_ipv6(v6),
+        IpAddr::V6(v6) => address_space_of_ipv6(v6, true),
     }
 }
 
@@ -58,9 +59,15 @@ fn address_space_of_ipv4(ip: Ipv4Addr) -> AddressSpace {
     }
 }
 
-fn address_space_of_ipv6(ip: Ipv6Addr) -> AddressSpace {
+/// `follow_embedded_ipv4` is set for destinations. For the host of a page it is not: an
+/// address that merely carries an IPv4 address must never make a page count as more private
+/// than public, which would let it reach more.
+fn address_space_of_ipv6(ip: Ipv6Addr, follow_embedded_ipv4: bool) -> AddressSpace {
     let segments = ip.segments();
     let embedded_ipv4 = |high: u16, low: u16| {
+        if !follow_embedded_ipv4 {
+            return AddressSpace::Public;
+        }
         let [a, b] = high.to_be_bytes();
         let [c, d] = low.to_be_bytes();
         address_space_of_ipv4(Ipv4Addr::new(a, b, c, d))
@@ -73,6 +80,13 @@ fn address_space_of_ipv6(ip: Ipv6Addr) -> AddressSpace {
         // ::ffff:a.b.c.d (IPv4-mapped) and ::a.b.c.d (IPv4-compatible, deprecated).
         [0, 0, 0, 0, 0, 0xffff, high, low] | [0, 0, 0, 0, 0, 0, high, low] => {
             embedded_ipv4(high, low)
+        }
+        // ::ffff:0:a.b.c.d (IPv4-translated, SIIT).
+        [0, 0, 0, 0, 0xffff, 0, high, low] => embedded_ipv4(high, low),
+        // 2001::/32 (Teredo): the server's IPv4 address follows the prefix, and the client's
+        // is in the last 32 bits, inverted. The more private of the two decides.
+        [0x2001, 0, server_high, server_low, _, _, client_high, client_low] => {
+            embedded_ipv4(server_high, server_low).max(embedded_ipv4(!client_high, !client_low))
         }
         // 64:ff9b::/96 (NAT64 well-known prefix).
         [0x0064, 0xff9b, 0, 0, 0, 0, high, low] => embedded_ipv4(high, low),
@@ -97,7 +111,8 @@ fn address_space_of_ipv6(ip: Ipv6Addr) -> AddressSpace {
 /// The address space of the page behind a serialized origin or URL, judged by its host alone.
 ///
 /// Only `http:` and `https:` hosts that are IP literals or `localhost` names can be more
-/// private than public. Everything else is public: a missing, opaque or unparsable origin,
+/// private than public, and an IPv6 literal that only carries an IPv4 address (IPv4-mapped,
+/// NAT64, 6to4 and the like) cannot: those forms are followed for destinations alone. Everything else is public: a missing, opaque or unparsable origin,
 /// another scheme (`file:`, `data:`, `blob:`), and any other host name, because the broker
 /// does not know which address that page was really served from. Erring towards public only
 /// ever refuses more.
@@ -111,7 +126,7 @@ pub fn address_space_of_origin(origin: Option<&str>) -> AddressSpace {
     }
     match url.host() {
         Some(Host::Ipv4(ip)) => address_space_of_ipv4(ip),
-        Some(Host::Ipv6(ip)) => address_space_of_ipv6(ip),
+        Some(Host::Ipv6(ip)) => address_space_of_ipv6(ip, false),
         Some(Host::Domain(name)) => {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
             if name == "localhost" || name.ends_with(".localhost") {
@@ -176,7 +191,21 @@ mod tests {
 
     #[test]
     fn ipv6_addresses_are_classified_by_range_and_by_embedded_ipv4() {
-        for ip in ["::1", "::", "::ffff:127.0.0.1", "::ffff:7f00:1", "::127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:0001::1", "::ffff:0.0.0.0"] {
+        for ip in [
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::ffff:7f00:1",
+            "::127.0.0.1",
+            "64:ff9b::7f00:1",
+            "2002:7f00:0001::1",
+            "::ffff:0.0.0.0",
+            // IPv4-translated (SIIT) 127.0.0.1.
+            "::ffff:0:7f00:1",
+            // Teredo with client 127.0.0.1 (inverted: 80ff:fffe), and with server 127.0.0.1.
+            "2001:0:808:808::80ff:fffe",
+            "2001:0:7f00:1::f7f7:f7f7",
+        ] {
             assert_eq!(space(ip), AddressSpace::Loopback, "{ip}");
         }
         for ip in [
@@ -192,10 +221,22 @@ mod tests {
             "64:ff9b:1::1",
             "2002:0a00:0001::1",
             "2002:c0a8:0101::",
+            // IPv4-translated 10.0.0.1, and Teredo with client 192.168.1.1 (inverted).
+            "::ffff:0:a00:1",
+            "2001:0:808:808::3f57:fefe",
         ] {
             assert_eq!(space(ip), AddressSpace::Private, "{ip}");
         }
-        for ip in ["2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:0808:0808::1"] {
+        for ip in [
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+            "2002:0808:0808::1",
+            "::ffff:0:808:808",
+            // Teredo with public server and client (8.8.8.8, inverted: f7f7:f7f7).
+            "2001:0:808:808::f7f7:f7f7",
+        ] {
             assert_eq!(space(ip), AddressSpace::Public, "{ip}");
         }
     }
@@ -267,7 +308,6 @@ mod tests {
             "http://LOCALHOST.",
             "http://127.0.0.1:8080",
             "http://[::1]:8080",
-            "https://[::ffff:127.0.0.1]",
         ] {
             assert_eq!(address_space_of_origin(Some(origin)), AddressSpace::Loopback, "{origin}");
         }
@@ -275,6 +315,13 @@ mod tests {
             assert_eq!(address_space_of_origin(Some(origin)), AddressSpace::Private, "{origin}");
         }
         for origin in [
+            // An address that only carries an IPv4 address never raises a page above public.
+            "https://[::ffff:127.0.0.1]",
+            "http://[::ffff:192.168.1.1]",
+            "http://[64:ff9b::7f00:1]",
+            "http://[2002:7f00:1::1]",
+            "http://[::ffff:0:7f00:1]",
+            "http://[2001:0:7f00:1::f7f7:f7f7]",
             "https://example.com",
             "https://localhost.example.com",
             "https://notlocalhost",

@@ -209,7 +209,17 @@ impl WebTransportSession {
         }
     }
 
-    /// Cleanly closes the WebTransport session with an application error code and reason.
+    /// Closes the session with `error_code` and `reason`.
+    ///
+    /// Known gap: this closes the QUIC connection (`CONNECTION_CLOSE` of the application
+    /// kind, carrying `error_code` and `reason`) and does not first send the
+    /// `CLOSE_WEBTRANSPORT_SESSION` capsule on the CONNECT stream, as WebTransport over HTTP/3
+    /// asks. `wtransport` 0.7 reads that capsule but has no way to send it: the CONNECT
+    /// stream belongs to its private driver. A `wtransport` server reports the code and
+    /// reason of the connection close as the session's. Any other server sees the connection
+    /// go away with no capsule and no FIN on the CONNECT stream, so it reports the session as
+    /// ended abruptly, and the page's close code and reason do not reach its application.
+    /// Closes made by the server are not affected: a capsule from the peer is honoured.
     pub fn close(&self, error_code: u32, reason: &[u8]) {
         self.connection.close(error_code.into(), reason);
     }

@@ -42,12 +42,17 @@ use anyhow::{Context, Result, anyhow, bail};
 use browser_core::{ContainerId, ResourceKind, TabId};
 
 /// Protocol version negotiated in the [`NetIpcMessage::Hello`] / [`NetIpcMessage::HelloAck`] handshake.
-pub const NET_IPC_PROTOCOL_VERSION: u8 = 2;
+pub const NET_IPC_PROTOCOL_VERSION: u8 = 3;
 
 /// Bytes of one WebTransport stream the broker may send the client ahead of
 /// [`NetIpcMessage::WtStreamCredit`]. Every receiving stream starts with this much credit, and
 /// the broker never holds more than this for a stream.
 pub const WT_STREAM_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
+
+/// Bytes of one WebTransport stream the client may have sent the broker without a
+/// [`NetIpcMessage::WtStreamDataAck`] for them. The broker resets a stream whose client sends
+/// more, so that a stream the peer does not read cannot fill the broker's memory.
+pub const WT_STREAM_SEND_WINDOW_BYTES: u32 = 256 * 1024;
 
 /// Peer-initiated WebTransport streams of one kind (bidirectional or unidirectional) the broker
 /// may announce to the client ahead of [`NetIpcMessage::WtIncomingStreamCredit`]. Every session
@@ -275,6 +280,15 @@ pub enum NetIpcMessage {
         stream_id: u64,
         bytes: u32,
     },
+    /// Broker → client: one `WtStreamData` frame of `bytes` bytes (possibly none, for a bare
+    /// FIN) that the client sent is with QUIC. Frames are acknowledged in order, one
+    /// acknowledgement each, and the client keeps at most [`WT_STREAM_SEND_WINDOW_BYTES`] of a
+    /// stream unacknowledged.
+    WtStreamDataAck {
+        session_id: u64,
+        stream_id: u64,
+        bytes: u32,
+    },
     /// Client → broker: the client consumed `count` `WtIncomingStream` announcements of one
     /// kind, and the broker may accept and announce that many more peer-initiated streams.
     WtIncomingStreamCredit {
@@ -306,6 +320,7 @@ mod kind {
     pub const WT_STREAM_STOP: u8 = 0x39;
     pub const WT_STREAM_CREDIT: u8 = 0x3a;
     pub const WT_INCOMING_STREAM_CREDIT: u8 = 0x3b;
+    pub const WT_STREAM_DATA_ACK: u8 = 0x3c;
 }
 
 /// Message fields encoded ahead of an optional trailing bulk payload.
@@ -629,6 +644,16 @@ fn encode_message(msg: &NetIpcMessage) -> Result<EncodedFrame<'_>> {
             e.u32(*bytes);
             (kind::WT_STREAM_CREDIT, None)
         }
+        NetIpcMessage::WtStreamDataAck {
+            session_id,
+            stream_id,
+            bytes,
+        } => {
+            e.u64(*session_id);
+            e.u64(*stream_id);
+            e.u32(*bytes);
+            (kind::WT_STREAM_DATA_ACK, None)
+        }
         NetIpcMessage::WtIncomingStreamCredit {
             session_id,
             bidirectional,
@@ -804,6 +829,11 @@ fn decode_message(kind: u8, body: &[u8], shm_payload: Option<Vec<u8>>) -> Result
             code: d.u32()?,
         },
         kind::WT_STREAM_CREDIT => NetIpcMessage::WtStreamCredit {
+            session_id: d.u64()?,
+            stream_id: d.u64()?,
+            bytes: d.u32()?,
+        },
+        kind::WT_STREAM_DATA_ACK => NetIpcMessage::WtStreamDataAck {
             session_id: d.u64()?,
             stream_id: d.u64()?,
             bytes: d.u32()?,
@@ -1538,6 +1568,11 @@ mod tests {
                 session_id: 3,
                 bidirectional: true,
                 count: 2,
+            },
+            NetIpcMessage::WtStreamDataAck {
+                session_id: 3,
+                stream_id: 7,
+                bytes: 64 * 1024,
             },
         ]
     }

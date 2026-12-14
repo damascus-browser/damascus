@@ -77,6 +77,8 @@ pub struct PrivacyRuntime {
     /// One `net_ipc` server per container, each bound broker-side to that container, so the
     /// engine process of a container cannot claim another container's identity.
     container_net_ipc: std::sync::Mutex<HashMap<ContainerId, NetIpcServerHandle>>,
+    /// Numbers the socket files, so a name is never reused while its old server winds down.
+    next_net_ipc_socket: std::sync::atomic::AtomicU64,
     /// The proxy runtime, on which the per-container `net_ipc` servers run.
     net_ipc_runtime: Option<tokio::runtime::Handle>,
     net_ipc_dir: Option<tempfile::TempDir>,
@@ -198,6 +200,7 @@ impl PrivacyRuntime {
             proxy,
             proxy_addr,
             container_net_ipc: std::sync::Mutex::new(HashMap::new()),
+            next_net_ipc_socket: std::sync::atomic::AtomicU64::new(0),
             net_ipc_runtime: Some(net_ipc_runtime),
             net_ipc_dir,
             proxy_shutdown_tx: Some(stop_tx),
@@ -226,7 +229,10 @@ impl PrivacyRuntime {
             .clone()
             .context("the net_ipc runtime is gone")?;
         // The container id is not used in the file name: it is not a safe path component.
-        let socket_path = dir.path().join(format!("net-ipc-c{}.sock", servers.len()));
+        let socket_path = dir.path().join(format!(
+            "net-ipc-c{}.sock",
+            self.next_net_ipc_socket.fetch_add(1, Ordering::Relaxed)
+        ));
         let mut config = net_ipc_server_config();
         config.bound_container_id = Some(container_id.clone());
         let handle = PrivacyBroker::start_net_ipc_server(
@@ -237,6 +243,18 @@ impl PrivacyRuntime {
         )?;
         servers.insert(container_id.clone(), handle);
         Ok(socket_path)
+    }
+
+    /// Stops the `net_ipc` server of a container whose engine process is gone, and removes its
+    /// socket. Without this every ephemeral container would leave a server behind.
+    pub fn release_container_net_ipc_socket(&self, container_id: &ContainerId) {
+        let server = self
+            .container_net_ipc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(container_id);
+        // Dropped outside the lock: it joins the server's accept thread.
+        drop(server);
     }
 
     /// Binds (or returns the existing) isolated loopback proxy address dedicated to `container_id`.
@@ -1269,6 +1287,7 @@ impl EngineSupervisor {
         let container_still_used = self.tab_containers.values().any(|c| c == &cid);
         if !container_still_used {
             self.processes.remove(&cid);
+            self.privacy.release_container_net_ipc_socket(&cid);
         }
     }
 
@@ -1472,6 +1491,8 @@ impl EngineSupervisor {
         for (cid, reason) in crashed {
             warn!(container = cid.as_str(), %reason, "reaping crashed container renderer");
             self.processes.remove(&cid);
+            // A respawn gets a fresh server; the crashed engine's connection dies with it.
+            self.privacy.release_container_net_ipc_socket(&cid);
             let affected_tabs: Vec<TabId> = self
                 .tab_containers
                 .iter()
@@ -1860,6 +1881,15 @@ mod tests {
         assert_eq!(other_sock.parent(), sock_path.parent());
         assert_eq!(rt.bind_container_net_ipc_socket(&work).unwrap(), work_sock);
         assert!(work_sock.exists() && other_sock.exists());
+
+        // A container that is gone takes its server and socket with it; one that comes back
+        // gets a new socket.
+        rt.release_container_net_ipc_socket(&work);
+        assert!(!work_sock.exists() && other_sock.exists());
+        let work_again = rt.bind_container_net_ipc_socket(&work).expect("bound socket");
+        assert_ne!(work_again, work_sock);
+        assert!(work_again.exists());
+        let work_sock = work_again;
 
         drop(rt);
         assert!(!work_sock.exists() && !other_sock.exists());
