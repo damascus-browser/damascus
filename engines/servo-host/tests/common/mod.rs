@@ -82,6 +82,16 @@ impl LiveServoHarness {
     }
 
     pub fn start_with_theme(html: &'static str, theme: ResolvedTheme) -> Self {
+        Self::start_with_engine_env(html, theme, &[])
+    }
+
+    /// Like [`Self::start_with_theme`], with additional environment variables for the engine
+    /// process only.
+    pub fn start_with_engine_env(
+        html: &'static str,
+        theme: ResolvedTheme,
+        engine_env: &[(&str, &str)],
+    ) -> Self {
         let server = TestHttpServer::start(html);
         let url = format!("http://127.0.0.1:{}/", server.addr.port());
         let control_server = EngineControlServer::bind().unwrap();
@@ -97,7 +107,8 @@ impl LiveServoHarness {
             .env("GST_PLUGIN_FEATURE_RANK", "osxaudiosink:NONE,fakesink:MAX")
             .env("GST_AUDIO_SINK", "fakesink")
             .env("RUST_BROWSER_MUTE_AUDIO", "1")
-            .env("ORC_CODE", "backup");
+            .env("ORC_CODE", "backup")
+            .envs(engine_env.iter().copied());
         #[cfg(target_os = "macos")]
         cmd.arg("--surface-server")
             .arg(surface_receiver.service_name());
