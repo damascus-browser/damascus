@@ -124,7 +124,7 @@ interface mixin CanvasShadowStyles {
 
 interface mixin CanvasFilters {
   // filters
-  //attribute DOMString filter; // (default "none")
+  attribute DOMString filter; // (default "none")
 };
 
 interface mixin CanvasRect {

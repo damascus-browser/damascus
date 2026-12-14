@@ -50,7 +50,7 @@ DEFAULT_JSON_OUT = REPO_ROOT / "docs" / "compat_audit.json"
 
 ALL_BROWSERS = ("rust_browser", "safari", "firefox", "chrome")
 BROWSER_LABELS = {
-    "rust_browser": "rust-browser (Servo)",
+    "rust_browser": "Damascus (Servo)",
     "safari": "Safari (WebKit)",
     "firefox": "Firefox (Gecko)",
     "chrome": "Chrome (Blink)",
@@ -1722,17 +1722,33 @@ def _build_main_html(ws_url: str) -> bytes:
         const pc2 = new RTCPeerConnection();
         try {{
           const received = await new Promise(async (resolve, reject) => {{
-            pc1.onicecandidate = (e) => {{ if (e.candidate) pc2.addIceCandidate(e.candidate).catch(() => {{}}); }};
-            pc2.onicecandidate = (e) => {{ if (e.candidate) pc1.addIceCandidate(e.candidate).catch(() => {{}}); }};
+            const qForPc2 = [];
+            const qForPc1 = [];
+            let pc2RemoteReady = false;
+            let pc1RemoteReady = false;
+            pc1.onicecandidate = (e) => {{
+              if (!e.candidate) return;
+              if (pc2RemoteReady) pc2.addIceCandidate(e.candidate).catch(() => {{}});
+              else qForPc2.push(e.candidate);
+            }};
+            pc2.onicecandidate = (e) => {{
+              if (!e.candidate) return;
+              if (pc1RemoteReady) pc1.addIceCandidate(e.candidate).catch(() => {{}});
+              else qForPc1.push(e.candidate);
+            }};
             pc2.ondatachannel = (e) => {{ e.channel.onmessage = (m) => resolve(m.data); }};
             const dc = pc1.createDataChannel("audit");
             dc.onopen = () => dc.send("rtc-ok");
             const offer = await pc1.createOffer();
             await pc1.setLocalDescription(offer);
             await pc2.setRemoteDescription(offer);
+            pc2RemoteReady = true;
+            for (const c of qForPc2.splice(0)) {{ await pc2.addIceCandidate(c).catch(() => {{}}); }}
             const ans = await pc2.createAnswer();
             await pc2.setLocalDescription(ans);
             await pc1.setRemoteDescription(ans);
+            pc1RemoteReady = true;
+            for (const c of qForPc1.splice(0)) {{ await pc1.addIceCandidate(c).catch(() => {{}}); }}
           }});
           return received === "rtc-ok" ? pass("loopback RTCDataChannel='rtc-ok'") : fail("got " + received);
         }} finally {{ pc1.close(); pc2.close(); }}
@@ -3077,7 +3093,7 @@ def render_markdown_report(analysis: Dict[str, Any], raw_by_browser: Dict[str, D
     p1_2of3 = [g for g in two_of_three if g["severity"] == "P1"]
 
     lines: List[str] = []
-    lines.append("# Web Standards Completeness Gap Audit (`rust-browser` vs. Safari, Firefox & Chrome)")
+    lines.append("# Web Standards Completeness Gap Audit (Damascus vs. Safari, Firefox & Chrome)")
     lines.append("")
     lines.append(f"- **Generated (UTC):** `{analysis['generated_at_utc']}`")
     lines.append(f"- **Command:** `python3 scripts/compat_audit.py` (offline deterministic `http://localhost:<port>`, strictly muted across all 4 browsers)")
@@ -3100,11 +3116,11 @@ def render_markdown_report(analysis: Dict[str, Any], raw_by_browser: Dict[str, D
     if rb_ov:
         lines.append("### Headline Gap Summary")
         lines.append(
-            f"- **3-of-3 Incumbent Baseline Parity Gap** (Safari + Firefox + Chrome all `PASS`, `rust-browser` `FAIL`/`PARTIAL`): **{len(baseline_gaps)} probes** "
+            f"- **3-of-3 Incumbent Baseline Parity Gap** (Safari + Firefox + Chrome all `PASS`, Damascus `FAIL`/`PARTIAL`): **{len(baseline_gaps)} probes** "
             f"(**{len(p0_base)} P0 Daily-Driver Blockers**, **{len(p1_base)} P1 Modern Baseline**, **{len(p2_base)} P2 Niche**)."
         )
         lines.append(
-            f"- **2-of-3 Incumbent Gap** (2 of Safari/Firefox/Chrome `PASS`, `rust-browser` `FAIL`/`PARTIAL`): **{len(two_of_three)} probes** "
+            f"- **2-of-3 Incumbent Gap** (2 of Safari/Firefox/Chrome `PASS`, Damascus `FAIL`/`PARTIAL`): **{len(two_of_three)} probes** "
             f"(**{len(p0_2of3)} P0**, **{len(p1_2of3)} P1**)."
         )
         lines.append("")
@@ -3135,10 +3151,10 @@ def render_markdown_report(analysis: Dict[str, Any], raw_by_browser: Dict[str, D
             lines.append("")
             return
         if show_incumbents:
-            lines.append("| Probe ID | Category | `rust-browser` | Safari / Firefox / Chrome | Observed Detail | Real-World Impact | Remediation Bucket |")
+            lines.append("| Probe ID | Category | Damascus | Safari / Firefox / Chrome | Observed Detail | Real-World Impact | Remediation Bucket |")
             lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
         else:
-            lines.append("| Probe ID | Category | `rust-browser` | Observed Detail | Real-World Impact | Remediation Bucket |")
+            lines.append("| Probe ID | Category | Damascus | Observed Detail | Real-World Impact | Remediation Bucket |")
             lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
         for g in items:
             detail = g["rust_browser_detail"].replace("|", "\\|").replace("\n", " ")[:90]
@@ -3222,7 +3238,7 @@ def render_markdown_report(analysis: Dict[str, Any], raw_by_browser: Dict[str, D
     lines.append("")
     lines.append(
         f"Across **{analysis['total_probes']} real behavioral & capability probes**, "
-        f"`rust-browser` (Servo) scores **{rb_pct:.1f}%** vs. **Safari {sf_pct:.1f}%**, **Firefox {ff_pct:.1f}%**, and **Chrome {ch_pct:.1f}%** "
+        f"**Damascus** (Servo) scores **{rb_pct:.1f}%** vs. **Safari {sf_pct:.1f}%**, **Firefox {ff_pct:.1f}%**, and **Chrome {ch_pct:.1f}%** "
         f"(**{len(p0_base)} P0 Daily-Driver Blockers** where all 3 incumbents pass + **{len(p0_2of3)} P0** where 2 of 3 pass)."
     )
     lines.append("")

@@ -2449,6 +2449,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
 
     let (_storage_temp_dir, active_container_dir, http_disk_cache_path, http_disk_cache_size) =
         prepare_container_storage(&config)?;
+    script::set_opfs_root_dir(active_container_dir.join("opfs"));
 
     let opts = Opts {
         multiprocess: false,
@@ -5519,11 +5520,19 @@ pub fn build_eme_hook_script(nonce: &str) -> String {
             const marker = '{eme_marker}';\
             if (typeof window !== 'undefined' && !window.__rustBrowserEmeInstalled) {{\
                 Object.defineProperty(window, '__rustBrowserEmeInstalled', {{ value: true, configurable: false }});\
-                const emeHook = function(keySystem, _supportedConfigurations) {{\
-                    try {{\
-                        const ks = typeof keySystem === 'string' ? keySystem : String(keySystem || '');\
-                        emitDebug(marker + nonce + ':' + JSON.stringify({{ keySystem: ks }}));\
-                    }} catch (_) {{}}\
+                const nativeRequestMediaKeySystemAccess = (typeof Navigator !== 'undefined' && Navigator.prototype && typeof Navigator.prototype.requestMediaKeySystemAccess === 'function')\
+                    ? Navigator.prototype.requestMediaKeySystemAccess\
+                    : null;\
+                const emeHook = function(keySystem, supportedConfigurations) {{\
+                    const ks = typeof keySystem === 'string' ? keySystem : String(keySystem || '');\
+                    if (ks !== 'org.w3.clearkey' && ks !== 'org.w3c.clearkey') {{\
+                        try {{\
+                            emitDebug(marker + nonce + ':' + JSON.stringify({{ keySystem: ks }}));\
+                        }} catch (_) {{}}\
+                    }}\
+                    if (nativeRequestMediaKeySystemAccess) {{\
+                        return nativeRequestMediaKeySystemAccess.call(this, keySystem, supportedConfigurations);\
+                    }}\
                     return Promise.reject(new DOMException('Unsupported keySystem', 'NotSupportedError'));\
                 }};\
                 if (typeof Navigator !== 'undefined' && Navigator.prototype) {{\

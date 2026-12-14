@@ -212,6 +212,7 @@ pub(crate) struct WebGLRenderingContext {
     textures: Textures,
     #[no_trace]
     api_type: GlType,
+    context_lost: Cell<bool>,
     droppable: DroppableWebGLRenderingContext,
 }
 
@@ -284,11 +285,62 @@ impl WebGLRenderingContext {
                 current_vao_webgl2: Default::default(),
                 textures: Textures::new(max_combined_texture_image_units),
                 api_type: ctx_data.api_type,
+                context_lost: Cell::new(false),
                 droppable: DroppableWebGLRenderingContext {
                     webgl_sender: ctx_data.sender,
                 },
             }
         })
+    }
+
+    pub(crate) fn lose_context(&self, cx: &mut JSContext) {
+        if self.context_lost.replace(true) {
+            return;
+        }
+        let target: DomRoot<crate::dom::eventtarget::EventTarget> = match &self.canvas {
+            HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(canvas) => {
+                DomRoot::upcast(DomRoot::from_ref(&**canvas))
+            },
+            HTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(canvas) => {
+                DomRoot::upcast(DomRoot::from_ref(&**canvas))
+            },
+        };
+        let event = crate::dom::webgl::webglcontextevent::WebGLContextEvent::new(
+            cx,
+            self.global().as_window(),
+            stylo_atoms::Atom::from("webglcontextlost"),
+            crate::dom::event::EventBubbles::DoesNotBubble,
+            crate::dom::event::EventCancelable::Cancelable,
+            DOMString::from("WEBGL_lose_context"),
+        );
+        event
+            .upcast::<crate::dom::event::Event>()
+            .fire(cx, &target);
+    }
+
+    pub(crate) fn restore_context(&self, cx: &mut JSContext) {
+        if !self.context_lost.replace(false) {
+            return;
+        }
+        let target: DomRoot<crate::dom::eventtarget::EventTarget> = match &self.canvas {
+            HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(canvas) => {
+                DomRoot::upcast(DomRoot::from_ref(&**canvas))
+            },
+            HTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(canvas) => {
+                DomRoot::upcast(DomRoot::from_ref(&**canvas))
+            },
+        };
+        let event = crate::dom::webgl::webglcontextevent::WebGLContextEvent::new(
+            cx,
+            self.global().as_window(),
+            stylo_atoms::Atom::from("webglcontextrestored"),
+            crate::dom::event::EventBubbles::DoesNotBubble,
+            crate::dom::event::EventCancelable::NotCancelable,
+            DOMString::from("WEBGL_lose_context"),
+        );
+        event
+            .upcast::<crate::dom::event::Event>()
+            .fire(cx, &target);
     }
 
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
@@ -2728,7 +2780,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.13>
     fn IsContextLost(&self) -> bool {
-        false
+        self.context_lost.get()
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.14>

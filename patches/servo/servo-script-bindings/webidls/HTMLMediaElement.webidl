@@ -63,4 +63,10 @@ interface HTMLMediaElement : HTMLElement {
   readonly attribute VideoTrackList videoTracks;
   readonly attribute TextTrackList textTracks;
   TextTrack addTextTrack(TextTrackKind kind, optional DOMString label = "", optional DOMString language = "");
+
+  // https://w3c.github.io/encrypted-media/#htmlmediaelement-extensions
+  [SecureContext] readonly attribute MediaKeys? mediaKeys;
+  [SecureContext, NewObject] Promise<undefined> setMediaKeys(MediaKeys? mediaKeys);
+  attribute EventHandler onencrypted;
+  attribute EventHandler onwaitingforkey;
 };

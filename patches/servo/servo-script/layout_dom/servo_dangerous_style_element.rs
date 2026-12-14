@@ -8,6 +8,9 @@
 use std::hash::Hash;
 use std::slice;
 use std::sync::atomic::Ordering;
+use std::sync::{LazyLock, RwLock};
+
+use rustc_hash::FxHashMap;
 
 use embedder_traits::UntrustedNodeAddress;
 use euclid::default::Size2D;
@@ -55,6 +58,33 @@ use crate::layout_dom::{
     DOMDescendantIterator, ServoDangerousStyleNode, ServoDangerousStyleShadowRoot,
     ServoLayoutDomTypeBundle, ServoLayoutElement, ServoLayoutNode,
 };
+
+static QUERY_CONTAINER_SIZES: LazyLock<RwLock<FxHashMap<usize, Size2D<Option<app_units::Au>>>>> =
+    LazyLock::new(|| RwLock::new(FxHashMap::default()));
+
+/// Record the laid-out content box size for a CSS size query container element.
+/// Returns `true` if the recorded size changed compared to the previous layout pass.
+pub fn set_query_container_size(opaque_node: usize, size: Size2D<Option<app_units::Au>>) -> bool {
+    let mut map = QUERY_CONTAINER_SIZES.write().unwrap();
+    match map.insert(opaque_node, size) {
+        Some(prev) => prev != size,
+        None => true,
+    }
+}
+
+/// Look up the last laid-out content box size for a CSS size query container element.
+pub fn get_query_container_size(opaque_node: usize) -> Option<Size2D<Option<app_units::Au>>> {
+    QUERY_CONTAINER_SIZES
+        .read()
+        .unwrap()
+        .get(&opaque_node)
+        .copied()
+}
+
+/// Returns `true` if any CSS size query container has been laid out in this process.
+pub fn has_query_containers() -> bool {
+    !QUERY_CONTAINER_SIZES.read().unwrap().is_empty()
+}
 
 /// A wrapper around [`LayoutDom<_, Element>`] to be used with `stylo` and `selectors`.
 ///
@@ -463,8 +493,64 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.namespace()
     }
 
-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
-        todo!();
+    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
+        if display.is_none() || display.is_contents() {
+            return Size2D::new(None, None);
+        }
+
+        let opaque_id = self.as_node().opaque().0;
+        if let Some(size) = get_query_container_size(opaque_id) {
+            return size;
+        }
+
+        // Before the first layout pass completes, fall back to any definite CSS
+        // length on the container's computed width/height so initial styling and
+        // container query units resolve cleanly even before the second pass.
+        if let Some(data) = self.borrow_data() {
+            if let Some(primary) = data.styles.get_primary() {
+                let container_type = primary.get_box().container_type;
+                let pos = primary.get_position();
+                let resolve_definite =
+                    |size: &style::values::computed::Size| -> Option<app_units::Au> {
+                        match size {
+                            style::values::generics::length::GenericSize::LengthPercentage(lp) => {
+                                lp.0.to_length().map(|l| app_units::Au::from_f32_px(l.px()))
+                            },
+                            _ => None,
+                        }
+                    };
+                let is_horizontal = primary.writing_mode.is_horizontal();
+                let width = if container_type.intersects(
+                    style::values::computed::ContainerType::SIZE |
+                        if is_horizontal {
+                            style::values::computed::ContainerType::INLINE_SIZE
+                        } else {
+                            style::values::computed::ContainerType::NORMAL
+                        },
+                ) {
+                    resolve_definite(&pos.width)
+                } else {
+                    None
+                };
+                let height = if container_type.intersects(
+                    style::values::computed::ContainerType::SIZE |
+                        if !is_horizontal {
+                            style::values::computed::ContainerType::INLINE_SIZE
+                        } else {
+                            style::values::computed::ContainerType::NORMAL
+                        },
+                ) {
+                    resolve_definite(&pos.height)
+                } else {
+                    None
+                };
+                if width.is_some() || height.is_some() {
+                    return Size2D::new(width, height);
+                }
+            }
+        }
+
+        Size2D::new(None, None)
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {

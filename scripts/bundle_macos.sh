@@ -7,12 +7,13 @@
 #     MacOS/browser-shell
 #     Helpers/servo-host
 #     Helpers/engine-host
+#     Helpers/cdm-host
 #     Frameworks/          (optional: non-system dylibs when --bundle-dylibs is passed)
 #     Frameworks/gstreamer/ (optional: GStreamer plugins when --bundle-dylibs is passed; dot-free for codesign)
 #
 # Signing order is strictly inside-out with Hardened Runtime (`--options runtime --timestamp`):
 #   1. Bundled dylibs/plugins (if any)
-#   2. Contents/Helpers/engine-host (entitlements-shell.plist — NO JIT)
+#   2. Contents/Helpers/engine-host & cdm-host (entitlements-shell.plist — NO JIT)
 #   3. Contents/Helpers/servo-host  (entitlements-servo-host.plist — scoped JIT)
 #   4. Contents/MacOS/browser-shell & outer Damascus.app (entitlements-shell.plist — NO JIT)
 #
@@ -41,6 +42,7 @@ SERVO_ENTITLEMENTS_STRICT="${REPO_ROOT}/packaging/macos/entitlements-servo-host-
 
 SHELL_BIN="${REPO_ROOT}/target/release/browser-shell"
 ENGINE_HOST_BIN="${REPO_ROOT}/target/release/engine-host"
+CDM_HOST_BIN="${REPO_ROOT}/target/release/cdm-host"
 SERVO_HOST_BIN="${REPO_ROOT}/engines/servo-host/target/release/servo-host"
 
 usage() {
@@ -48,7 +50,7 @@ usage() {
 Usage: scripts/bundle_macos.sh [OPTIONS]
 
 Options:
-  --build                        Build release binaries first (browser-shell, engine-host, servo-host)
+  --build                        Build release binaries first (browser-shell, engine-host, cdm-host, servo-host)
   --bundle-dylibs                Copy non-system (/nix/store, Homebrew) dylibs + GStreamer plugins
                                  into the .app and rewrite install names via otool/install_name_tool
   --sign                         Sign with $APPLE_SIGN_IDENTITY or auto-discovered
@@ -184,7 +186,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[dry-run] Selected servo-host entitlements: ${ACTIVE_SERVO_ENTITLEMENTS}"
     echo "[dry-run] Target app bundle: ${APP_BUNDLE}"
     echo "[dry-run] Planned binaries:"
-    for b in "${SHELL_BIN}" "${ENGINE_HOST_BIN}" "${SERVO_HOST_BIN}"; do
+    for b in "${SHELL_BIN}" "${ENGINE_HOST_BIN}" "${CDM_HOST_BIN}" "${SERVO_HOST_BIN}"; do
         if [[ -x "${b}" ]]; then
             echo "  [present] ${b}"
         else
@@ -199,24 +201,24 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             echo "[dry-run] No Developer ID Application identity detected in keychain (set APPLE_SIGN_IDENTITY or --identity)."
         fi
     fi
-    echo "[dry-run] Signing order: dylibs/plugins -> Helpers/engine-host (no-JIT) -> Helpers/servo-host (scoped-JIT) -> MacOS/browser-shell & outer .app (no-JIT)."
+    echo "[dry-run] Signing order: dylibs/plugins -> Helpers/engine-host & cdm-host (no-JIT) -> Helpers/servo-host (scoped-JIT) -> MacOS/browser-shell & outer .app (no-JIT)."
     exit 0
 fi
 
 # 2. Optional release build.
 if [[ "${DO_BUILD}" -eq 1 ]]; then
-    echo "==> Building release binaries (browser-shell, engine-host, servo-host)..."
+    echo "==> Building release binaries (browser-shell, engine-host, cdm-host, servo-host)..."
     if command -v nix >/dev/null 2>&1 && [[ -f "${REPO_ROOT}/flake.nix" ]]; then
-        nix develop "${REPO_ROOT}" --command cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml" -p browser-shell -p engine-host
+        nix develop "${REPO_ROOT}" --command cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml" -p browser-shell -p engine-host -p cdm-host
         nix develop "${REPO_ROOT}" --command cargo build --release --manifest-path "${REPO_ROOT}/engines/servo-host/Cargo.toml"
     else
-        cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml" -p browser-shell -p engine-host
+        cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml" -p browser-shell -p engine-host -p cdm-host
         cargo build --release --manifest-path "${REPO_ROOT}/engines/servo-host/Cargo.toml"
     fi
 fi
 
 # 3. Verify binaries exist.
-for bin in "${SHELL_BIN}" "${ENGINE_HOST_BIN}" "${SERVO_HOST_BIN}"; do
+for bin in "${SHELL_BIN}" "${ENGINE_HOST_BIN}" "${CDM_HOST_BIN}" "${SERVO_HOST_BIN}"; do
     if [[ ! -x "${bin}" ]]; then
         echo "error: release binary not found or not executable: ${bin}" >&2
         echo "hint: re-run with --build or build release targets first." >&2
@@ -232,8 +234,9 @@ mkdir -p "${MACOS_DIR}" "${HELPERS_DIR}"
 cp "${PLIST_SRC}" "${CONTENTS_DIR}/Info.plist"
 cp "${SHELL_BIN}" "${MACOS_DIR}/browser-shell"
 cp "${ENGINE_HOST_BIN}" "${HELPERS_DIR}/engine-host"
+cp "${CDM_HOST_BIN}" "${HELPERS_DIR}/cdm-host"
 cp "${SERVO_HOST_BIN}" "${HELPERS_DIR}/servo-host"
-chmod 755 "${MACOS_DIR}/browser-shell" "${HELPERS_DIR}/engine-host" "${HELPERS_DIR}/servo-host"
+chmod 755 "${MACOS_DIR}/browser-shell" "${HELPERS_DIR}/engine-host" "${HELPERS_DIR}/cdm-host" "${HELPERS_DIR}/servo-host"
 
 # 5. Optional relocatable non-system dylib & GStreamer bundling via otool + install_name_tool.
 is_non_system_dylib() {
@@ -308,9 +311,11 @@ if [[ "${BUNDLE_DYLIBS}" -eq 1 ]]; then
     mkdir -p "${FRAMEWORKS_DIR}"
     bundle_binary_dylibs "${MACOS_DIR}/browser-shell" "@executable_path/../Frameworks"
     bundle_binary_dylibs "${HELPERS_DIR}/engine-host" "@executable_path/../Frameworks"
+    bundle_binary_dylibs "${HELPERS_DIR}/cdm-host" "@executable_path/../Frameworks"
     bundle_binary_dylibs "${HELPERS_DIR}/servo-host" "@executable_path/../Frameworks"
     strip_external_rpaths_and_set_bundle_rpath "${MACOS_DIR}/browser-shell" "@executable_path/../Frameworks"
     strip_external_rpaths_and_set_bundle_rpath "${HELPERS_DIR}/engine-host" "@executable_path/../Frameworks"
+    strip_external_rpaths_and_set_bundle_rpath "${HELPERS_DIR}/cdm-host" "@executable_path/../Frameworks"
     strip_external_rpaths_and_set_bundle_rpath "${HELPERS_DIR}/servo-host" "@executable_path/../Frameworks"
 
     GST_SOURCES="${GST_PLUGIN_SYSTEM_PATH_1_0:-}"
@@ -378,7 +383,7 @@ if [[ "${BUNDLE_DYLIBS}" -eq 1 ]]; then
     fi
 else
     echo "==> Checking external non-system dylib dependencies (pass --bundle-dylibs to relocate):"
-    for target in "${MACOS_DIR}/browser-shell" "${HELPERS_DIR}/engine-host" "${HELPERS_DIR}/servo-host"; do
+    for target in "${MACOS_DIR}/browser-shell" "${HELPERS_DIR}/engine-host" "${HELPERS_DIR}/cdm-host" "${HELPERS_DIR}/servo-host"; do
         non_sys="$(otool -L "${target}" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/System/|/usr/lib/|@)' || true)"
         if [[ -n "${non_sys}" ]]; then
             echo "  [note] $(basename "${target}") links non-system dylibs (relocate with --bundle-dylibs before distributing):"
@@ -428,6 +433,7 @@ if [[ "${SIGN_MODE}" != "none" ]]; then
         sign_item "${RESOLVED_ID}" "${SHELL_ENTITLEMENTS}" "${HELPERS_DIR}/gst-plugin-scanner"
     fi
     sign_item "${RESOLVED_ID}" "${SHELL_ENTITLEMENTS}" "${HELPERS_DIR}/engine-host"
+    sign_item "${RESOLVED_ID}" "${SHELL_ENTITLEMENTS}" "${HELPERS_DIR}/cdm-host"
     sign_item "${RESOLVED_ID}" "${ACTIVE_SERVO_ENTITLEMENTS}" "${HELPERS_DIR}/servo-host"
 
     # 6c. Sign main shell binary & outer .app bundle (NO JIT entitlements).

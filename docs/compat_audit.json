@@ -1,6 +1,6 @@
 {
   "analysis": {
-    "generated_at_utc": "2026-12-13T23:10:41Z",
+    "generated_at_utc": "2026-12-14T00:27:14Z",
     "browsers_tested": [
       "rust_browser",
       "safari",
@@ -11,10 +11,10 @@
     "overall": {
       "rust_browser": {
         "total": 157,
-        "pass": 137,
-        "partial": 3,
-        "fail": 17,
-        "pass_rate_pct": 87.3
+        "pass": 148,
+        "partial": 1,
+        "fail": 8,
+        "pass_rate_pct": 94.3
       },
       "safari": {
         "total": 157,
@@ -102,10 +102,10 @@
       "css_layout": {
         "rust_browser": {
           "total": 12,
-          "pass": 8,
-          "partial": 1,
-          "fail": 3,
-          "pass_rate_pct": 66.7
+          "pass": 11,
+          "partial": 0,
+          "fail": 1,
+          "pass_rate_pct": 91.7
         },
         "safari": {
           "total": 12,
@@ -132,10 +132,10 @@
       "css_modern": {
         "rust_browser": {
           "total": 14,
-          "pass": 11,
+          "pass": 12,
           "partial": 0,
-          "fail": 3,
-          "pass_rate_pct": 78.6
+          "fail": 2,
+          "pass_rate_pct": 85.7
         },
         "safari": {
           "total": 14,
@@ -222,10 +222,10 @@
       "storage_offline": {
         "rust_browser": {
           "total": 10,
-          "pass": 8,
+          "pass": 10,
           "partial": 0,
-          "fail": 2,
-          "pass_rate_pct": 80.0
+          "fail": 0,
+          "pass_rate_pct": 100.0
         },
         "safari": {
           "total": 10,
@@ -282,10 +282,10 @@
       "media_audio_drm": {
         "rust_browser": {
           "total": 11,
-          "pass": 6,
+          "pass": 8,
           "partial": 1,
-          "fail": 4,
-          "pass_rate_pct": 54.5
+          "fail": 2,
+          "pass_rate_pct": 72.7
         },
         "safari": {
           "total": 11,
@@ -312,10 +312,10 @@
       "canvas2d_svg_fonts": {
         "rust_browser": {
           "total": 9,
-          "pass": 6,
+          "pass": 8,
           "partial": 0,
-          "fail": 3,
-          "pass_rate_pct": 66.7
+          "fail": 1,
+          "pass_rate_pct": 88.9
         },
         "safari": {
           "total": 9,
@@ -342,10 +342,10 @@
       "graphics_webgl_webgpu": {
         "rust_browser": {
           "total": 8,
-          "pass": 7,
-          "partial": 1,
+          "pass": 8,
+          "partial": 0,
           "fail": 0,
-          "pass_rate_pct": 87.5
+          "pass_rate_pct": 100.0
         },
         "safari": {
           "total": 8,
@@ -462,57 +462,6 @@
     },
     "baseline_gaps_all_incumbents_pass": [
       {
-        "id": "css.subgrid",
-        "category": "css_layout",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "Aligned card grids & multi-column design systems",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "subgrid unsupported",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)",
-        "remediation_note": "Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid)."
-      },
-      {
-        "id": "css.container_queries",
-        "category": "css_layout",
-        "severity": "P0",
-        "probe_type": "behavioral",
-        "impact": "Component-level responsive design (Tailwind v4, modern UI kits)",
-        "rust_browser_status": "PARTIAL",
-        "rust_browser_detail": "supports=true but cSmall=rgb(1, 2, 3) cBig=rgb(1, 2, 3)",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)",
-        "remediation_note": "Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid)."
-      },
-      {
-        "id": "css.container_query_units",
-        "category": "css_layout",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "Fluid component typography & sizing (cqw/cqh)",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "cqw unsupported",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)",
-        "remediation_note": "Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid)."
-      },
-      {
         "id": "css.anchor_positioning",
         "category": "css_layout",
         "severity": "P2",
@@ -545,40 +494,6 @@
         "incumbent_pass_count": 3,
         "remediation_bucket": "4. Large Engine Epic (multi-quarter, high rebase cost)",
         "remediation_note": "Full standalone browser subsystem (WebRTC, Service Workers/Cache, WebCodecs, View Transitions); too large to carry out-of-tree long-term."
-      },
-      {
-        "id": "css.starting_style",
-        "category": "css_modern",
-        "severity": "P2",
-        "probe_type": "capability",
-        "impact": "Animating display:none -> block & popover/dialog entry",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "unsupported",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "2. Small Clean Rust Patch (1-5 days, low rebase risk)",
-        "remediation_note": "Isolated WebIDL/DOM/CSS/JS binding in `components/script` or `components/style` (clean to maintain in `[patch.crates-io]` and upstream to `servo/servo`)."
-      },
-      {
-        "id": "storage.opfs",
-        "category": "storage_offline",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "High-speed Origin Private File System (SQLite-WASM, VS Code Web, DuckDB)",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "storage.getDirectory missing",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)",
-        "remediation_note": "Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid)."
       },
       {
         "id": "media.webaudio_worklet",
@@ -615,23 +530,6 @@
         "remediation_note": "Full standalone browser subsystem (WebRTC, Service Workers/Cache, WebCodecs, View Transitions); too large to carry out-of-tree long-term."
       },
       {
-        "id": "media.eme_api_surface",
-        "category": "media_audio_drm",
-        "severity": "P0",
-        "probe_type": "capability",
-        "impact": "DRM streaming (Netflix, Disney+, Spotify, Prime Video, Apple TV+)",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "EME API missing",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "5. Institutional / Vendor Wall",
-        "remediation_note": "Commercial DRM attestation (Widevine VMP signing on macOS; FairPlay Apple entitlements). Linux L3 EME needs Servo MSE+EME+CDM host."
-      },
-      {
         "id": "media.mediarecorder",
         "category": "media_audio_drm",
         "severity": "P1",
@@ -649,23 +547,6 @@
         "remediation_note": "Full standalone browser subsystem (WebRTC, Service Workers/Cache, WebCodecs, View Transitions); too large to carry out-of-tree long-term."
       },
       {
-        "id": "gfx2d.svg_filters",
-        "category": "canvas2d_svg_fonts",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "SVG blur/glow/color effects",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "SVG filter element unsupported",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)",
-        "remediation_note": "Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid)."
-      },
-      {
         "id": "gfx2d.svg_smil",
         "category": "canvas2d_svg_fonts",
         "severity": "P2",
@@ -673,23 +554,6 @@
         "impact": "Declarative SVG <animate> spinners & vector graphics",
         "rust_browser_status": "FAIL",
         "rust_browser_detail": "SVG SMIL unsupported",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "2. Small Clean Rust Patch (1-5 days, low rebase risk)",
-        "remediation_note": "Isolated WebIDL/DOM/CSS/JS binding in `components/script` or `components/style` (clean to maintain in `[patch.crates-io]` and upstream to `servo/servo`)."
-      },
-      {
-        "id": "gfx3d.webgl_extensions",
-        "category": "graphics_webgl_webgpu",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "HDR/float textures & instanced 3D rendering",
-        "rust_browser_status": "PARTIAL",
-        "rust_browser_detail": "exts=2 float=true",
         "incumbent_statuses": {
           "safari": "PASS",
           "firefox": "PASS",
@@ -751,77 +615,9 @@
         "incumbent_pass_count": 2,
         "remediation_bucket": "4. Large Engine Epic (multi-quarter, high rebase cost)",
         "remediation_note": "Full standalone browser subsystem (WebRTC, Service Workers/Cache, WebCodecs, View Transitions); too large to carry out-of-tree long-term."
-      },
-      {
-        "id": "gfx2d.canvas_filter",
-        "category": "canvas2d_svg_fonts",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "Canvas blur/drop-shadow rendering (image editors, games)",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "ctx.filter missing",
-        "incumbent_statuses": {
-          "safari": "FAIL",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 2,
-        "remediation_bucket": "2. Small Clean Rust Patch (1-5 days, low rebase risk)",
-        "remediation_note": "Isolated WebIDL/DOM/CSS/JS binding in `components/script` or `components/style` (clean to maintain in `[patch.crates-io]` and upstream to `servo/servo`)."
       }
     ],
     "all_rust_browser_non_pass": [
-      {
-        "id": "css.subgrid",
-        "category": "css_layout",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "Aligned card grids & multi-column design systems",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "subgrid unsupported",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)",
-        "remediation_note": "Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid)."
-      },
-      {
-        "id": "css.container_queries",
-        "category": "css_layout",
-        "severity": "P0",
-        "probe_type": "behavioral",
-        "impact": "Component-level responsive design (Tailwind v4, modern UI kits)",
-        "rust_browser_status": "PARTIAL",
-        "rust_browser_detail": "supports=true but cSmall=rgb(1, 2, 3) cBig=rgb(1, 2, 3)",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)",
-        "remediation_note": "Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid)."
-      },
-      {
-        "id": "css.container_query_units",
-        "category": "css_layout",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "Fluid component typography & sizing (cqw/cqh)",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "cqw unsupported",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)",
-        "remediation_note": "Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid)."
-      },
       {
         "id": "css.anchor_positioning",
         "category": "css_layout",
@@ -874,57 +670,6 @@
         "remediation_note": "Full standalone browser subsystem (WebRTC, Service Workers/Cache, WebCodecs, View Transitions); too large to carry out-of-tree long-term."
       },
       {
-        "id": "css.starting_style",
-        "category": "css_modern",
-        "severity": "P2",
-        "probe_type": "capability",
-        "impact": "Animating display:none -> block & popover/dialog entry",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "unsupported",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "2. Small Clean Rust Patch (1-5 days, low rebase risk)",
-        "remediation_note": "Isolated WebIDL/DOM/CSS/JS binding in `components/script` or `components/style` (clean to maintain in `[patch.crates-io]` and upstream to `servo/servo`)."
-      },
-      {
-        "id": "storage.opfs",
-        "category": "storage_offline",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "High-speed Origin Private File System (SQLite-WASM, VS Code Web, DuckDB)",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "storage.getDirectory missing",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)",
-        "remediation_note": "Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid)."
-      },
-      {
-        "id": "storage.file_system_access",
-        "category": "storage_offline",
-        "severity": "P2",
-        "probe_type": "capability",
-        "impact": "Direct local disk editing (VS Code Web, Photopea, Excalidraw)",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "missing",
-        "incumbent_statuses": {
-          "safari": "FAIL",
-          "firefox": "FAIL",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 1,
-        "remediation_bucket": "4. Large Engine Epic (multi-quarter, high rebase cost)",
-        "remediation_note": "Full standalone browser subsystem (WebRTC, Service Workers/Cache, WebCodecs, View Transitions); too large to carry out-of-tree long-term."
-      },
-      {
         "id": "media.webaudio_worklet",
         "category": "media_audio_drm",
         "severity": "P1",
@@ -959,40 +704,6 @@
         "remediation_note": "Full standalone browser subsystem (WebRTC, Service Workers/Cache, WebCodecs, View Transitions); too large to carry out-of-tree long-term."
       },
       {
-        "id": "media.eme_api_surface",
-        "category": "media_audio_drm",
-        "severity": "P0",
-        "probe_type": "capability",
-        "impact": "DRM streaming (Netflix, Disney+, Spotify, Prime Video, Apple TV+)",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "EME API missing",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "5. Institutional / Vendor Wall",
-        "remediation_note": "Commercial DRM attestation (Widevine VMP signing on macOS; FairPlay Apple entitlements). Linux L3 EME needs Servo MSE+EME+CDM host."
-      },
-      {
-        "id": "media.eme_clearkey",
-        "category": "media_audio_drm",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "W3C baseline EME key-system handshake (`org.w3c.clearkey`)",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "exception: Unsupported keySystem",
-        "incumbent_statuses": {
-          "safari": "FAIL",
-          "firefox": "FAIL",
-          "chrome": "FAIL"
-        },
-        "incumbent_pass_count": 0,
-        "remediation_bucket": "5. Institutional / Vendor Wall",
-        "remediation_note": "Commercial DRM attestation (Widevine VMP signing on macOS; FairPlay Apple entitlements). Linux L3 EME needs Servo MSE+EME+CDM host."
-      },
-      {
         "id": "media.mediarecorder",
         "category": "media_audio_drm",
         "severity": "P1",
@@ -1010,23 +721,6 @@
         "remediation_note": "Full standalone browser subsystem (WebRTC, Service Workers/Cache, WebCodecs, View Transitions); too large to carry out-of-tree long-term."
       },
       {
-        "id": "gfx2d.svg_filters",
-        "category": "canvas2d_svg_fonts",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "SVG blur/glow/color effects",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "SVG filter element unsupported",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "3. Medium Subsystem Patch (2-6 weeks, moderate rebase risk)",
-        "remediation_note": "Deeper single-subsystem work (COOP/COEP + SAB/WASM Threads, IndexedDB, WebAuthn/Clipboard/Fullscreen embedder bridge, WebAudio, Container Queries/Subgrid)."
-      },
-      {
         "id": "gfx2d.svg_smil",
         "category": "canvas2d_svg_fonts",
         "severity": "P2",
@@ -1034,40 +728,6 @@
         "impact": "Declarative SVG <animate> spinners & vector graphics",
         "rust_browser_status": "FAIL",
         "rust_browser_detail": "SVG SMIL unsupported",
-        "incumbent_statuses": {
-          "safari": "PASS",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 3,
-        "remediation_bucket": "2. Small Clean Rust Patch (1-5 days, low rebase risk)",
-        "remediation_note": "Isolated WebIDL/DOM/CSS/JS binding in `components/script` or `components/style` (clean to maintain in `[patch.crates-io]` and upstream to `servo/servo`)."
-      },
-      {
-        "id": "gfx2d.canvas_filter",
-        "category": "canvas2d_svg_fonts",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "Canvas blur/drop-shadow rendering (image editors, games)",
-        "rust_browser_status": "FAIL",
-        "rust_browser_detail": "ctx.filter missing",
-        "incumbent_statuses": {
-          "safari": "FAIL",
-          "firefox": "PASS",
-          "chrome": "PASS"
-        },
-        "incumbent_pass_count": 2,
-        "remediation_bucket": "2. Small Clean Rust Patch (1-5 days, low rebase risk)",
-        "remediation_note": "Isolated WebIDL/DOM/CSS/JS binding in `components/script` or `components/style` (clean to maintain in `[patch.crates-io]` and upstream to `servo/servo`)."
-      },
-      {
-        "id": "gfx3d.webgl_extensions",
-        "category": "graphics_webgl_webgpu",
-        "severity": "P1",
-        "probe_type": "behavioral",
-        "impact": "HDR/float textures & instanced 3D rendering",
-        "rust_browser_status": "PARTIAL",
-        "rust_browser_detail": "exts=2 float=true",
         "incumbent_statuses": {
           "safari": "PASS",
           "firefox": "PASS",
@@ -2222,1574 +1882,1574 @@
       "total": 157,
       "results": [
         {
-          "status": "PASS",
-          "duration_ms": 3.2,
-          "severity": "P0",
           "impact": "Modern modal dialogs (GitHub, Linear, Stripe, Radix UI)",
+          "status": "PASS",
+          "category": "html5_forms_popovers",
+          "severity": "P0",
+          "duration_ms": 8.6,
           "id": "html.dialog_modal",
-          "probe_type": "behavioral",
           "detail": "showModal/close/returnValue ok",
-          "category": "html5_forms_popovers"
+          "probe_type": "behavioral"
         },
         {
-          "category": "html5_forms_popovers",
-          "severity": "P0",
-          "detail": "show/hide/:popover-open ok",
+          "id": "html.popover_api",
+          "duration_ms": 0.6,
+          "status": "PASS",
           "probe_type": "behavioral",
+          "severity": "P0",
+          "category": "html5_forms_popovers",
           "impact": "Native dropdowns, tooltips & menus without z-index hacks",
-          "status": "PASS",
-          "duration_ms": 0.1,
-          "id": "html.popover_api"
+          "detail": "show/hide/:popover-open ok"
         },
         {
+          "category": "html5_forms_popovers",
+          "duration_ms": 0.1,
+          "severity": "P1",
+          "status": "PASS",
           "id": "html.inert_attribute",
-          "severity": "P1",
-          "duration_ms": 0.0,
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "category": "html5_forms_popovers",
           "impact": "Modal focus trapping & accessible background disabling",
-          "detail": "inert property reflects"
+          "detail": "inert property reflects",
+          "probe_type": "behavioral"
         },
         {
           "status": "PASS",
-          "probe_type": "behavioral",
-          "detail": "exclusive group closes sibling",
           "id": "html.details_exclusive_name",
-          "duration_ms": 0.1,
+          "impact": "Native CSS/HTML accordions (<details name=...>) ",
           "severity": "P1",
-          "category": "html5_forms_popovers",
-          "impact": "Native CSS/HTML accordions (<details name=...>) "
-        },
-        {
-          "detail": "DocumentFragment clone ok",
+          "detail": "exclusive group closes sibling",
           "probe_type": "behavioral",
-          "id": "html.template_element",
-          "duration_ms": 0.1,
           "category": "html5_forms_popovers",
-          "impact": "Client-side templating & Web Components",
-          "severity": "P0",
-          "status": "PASS"
+          "duration_ms": 1.1
         },
         {
+          "severity": "P0",
+          "probe_type": "behavioral",
+          "duration_ms": 0.7,
+          "id": "html.template_element",
+          "impact": "Client-side templating & Web Components",
+          "status": "PASS",
+          "category": "html5_forms_popovers",
+          "detail": "DocumentFragment clone ok"
+        },
+        {
+          "category": "html5_forms_popovers",
           "probe_type": "behavioral",
           "id": "html.constraint_validation",
-          "category": "html5_forms_popovers",
+          "severity": "P0",
           "impact": "HTML form validation across checkout, login & SaaS forms",
-          "severity": "P0",
+          "duration_ms": 2.9,
           "detail": "checkValidity + customValidity ok",
-          "status": "PASS",
-          "duration_ms": 0.3
+          "status": "PASS"
         },
         {
+          "duration_ms": 0.4,
+          "id": "html.formdata_event",
+          "category": "html5_forms_popovers",
           "impact": "Multipart form uploads & JS form submission",
-          "duration_ms": 0.1,
-          "category": "html5_forms_popovers",
-          "status": "PASS",
-          "probe_type": "behavioral",
-          "severity": "P0",
           "detail": "FormData + formdata event ok",
-          "id": "html.formdata_event"
+          "severity": "P0",
+          "probe_type": "behavioral",
+          "status": "PASS"
+        },
+        {
+          "id": "html.input_modern_types",
+          "probe_type": "behavioral",
+          "category": "html5_forms_popovers",
+          "status": "PASS",
+          "duration_ms": 0.3,
+          "detail": "all 5 types retained",
+          "impact": "Date, color & range pickers in dashboards and forms",
+          "severity": "P1"
         },
         {
           "category": "html5_forms_popovers",
-          "detail": "all 5 types retained",
-          "severity": "P1",
-          "duration_ms": 0.2,
+          "impact": "Native autocomplete combo boxes",
+          "duration_ms": 0.3,
+          "detail": "input.list links to datalist",
           "status": "PASS",
+          "severity": "P1",
           "probe_type": "behavioral",
-          "id": "html.input_modern_types",
-          "impact": "Date, color & range pickers in dashboards and forms"
+          "id": "html.datalist_element"
         },
         {
+          "id": "html.img_lazy_loading",
           "severity": "P1",
-          "impact": "Native autocomplete combo boxes",
           "status": "PASS",
-          "id": "html.datalist_element",
-          "duration_ms": 0.1,
-          "detail": "input.list links to datalist",
+          "duration_ms": 0.3,
+          "impact": "Image lazy loading on content-heavy sites & feeds",
+          "detail": "img.loading='lazy' ok",
           "category": "html5_forms_popovers",
           "probe_type": "behavioral"
         },
         {
-          "detail": "img.loading='lazy' ok",
-          "duration_ms": 0.0,
-          "probe_type": "behavioral",
           "severity": "P1",
-          "status": "PASS",
           "category": "html5_forms_popovers",
-          "impact": "Image lazy loading on content-heavy sites & feeds",
-          "id": "html.img_lazy_loading"
-        },
-        {
-          "status": "PASS",
-          "probe_type": "behavioral",
           "impact": "Legacy enterprise & older web scripts checking `if (document.all)`",
-          "category": "html5_forms_popovers",
-          "severity": "P1",
+          "status": "PASS",
           "id": "html.document_all_annex_b",
-          "duration_ms": 0.1,
-          "detail": "Annex-B IsHTMLDDA semantics ok"
-        },
-        {
-          "status": "PASS",
-          "detail": "DOMParser + XMLSerializer ok",
-          "id": "html.domparser_xmlserializer",
-          "severity": "P0",
-          "duration_ms": 1.4,
-          "category": "html5_forms_popovers",
+          "detail": "Annex-B IsHTMLDDA semantics ok",
           "probe_type": "behavioral",
-          "impact": "HTML/SVG/XML parsing in rich text editors & RSS/SOAP apps"
-        },
-        {
-          "detail": "open shadow + slot distribution ok",
-          "id": "dom.shadow_dom_v1_slots",
-          "category": "dom_web_components",
-          "status": "PASS",
-          "probe_type": "behavioral",
-          "impact": "YouTube, GitHub, Reddit, Lit, Shoelace, Salesforce LWC",
-          "severity": "P0",
           "duration_ms": 0.2
         },
         {
-          "detail": "closed shadowRoot hidden",
-          "severity": "P1",
-          "duration_ms": 0.0,
-          "id": "dom.shadow_dom_closed",
+          "duration_ms": 2.1,
+          "impact": "HTML/SVG/XML parsing in rich text editors & RSS/SOAP apps",
+          "id": "html.domparser_xmlserializer",
           "probe_type": "behavioral",
+          "status": "PASS",
+          "category": "html5_forms_popovers",
+          "detail": "DOMParser + XMLSerializer ok",
+          "severity": "P0"
+        },
+        {
+          "impact": "YouTube, GitHub, Reddit, Lit, Shoelace, Salesforce LWC",
+          "detail": "open shadow + slot distribution ok",
+          "status": "PASS",
+          "severity": "P0",
+          "category": "dom_web_components",
+          "probe_type": "behavioral",
+          "duration_ms": 0.7,
+          "id": "dom.shadow_dom_v1_slots"
+        },
+        {
+          "severity": "P1",
+          "id": "dom.shadow_dom_closed",
           "impact": "Encapsulated widgets & embeddable components",
           "status": "PASS",
-          "category": "dom_web_components"
+          "duration_ms": 0.1,
+          "detail": "closed shadowRoot hidden",
+          "category": "dom_web_components",
+          "probe_type": "behavioral"
         },
         {
-          "id": "dom.declarative_shadow_dom",
           "impact": "SSR Web Components (shadowrootmode='open' in HTML parser)",
+          "severity": "P1",
+          "category": "dom_web_components",
+          "status": "PASS",
           "detail": "Declarative Shadow DOM parsed",
           "probe_type": "behavioral",
-          "severity": "P1",
-          "category": "dom_web_components",
-          "duration_ms": 0.0,
-          "status": "PASS"
-        },
-        {
-          "probe_type": "behavioral",
-          "category": "dom_web_components",
-          "duration_ms": 0.2,
-          "severity": "P0",
-          "detail": "connected + attributeChanged callbacks ok",
-          "impact": "YouTube Polymer, GitHub Catalyst, Reddit, Lit apps",
-          "status": "PASS",
-          "id": "dom.custom_elements_v1"
-        },
-        {
-          "impact": "Web Components extending native HTML elements (`is=...`)",
-          "detail": "customized built-in upgraded",
-          "duration_ms": 0.1,
-          "probe_type": "behavioral",
-          "category": "dom_web_components",
-          "id": "dom.customized_builtins",
-          "severity": "P2",
-          "status": "PASS"
-        },
-        {
-          "detail": "adoptedStyleSheets applied",
-          "duration_ms": 1.0,
-          "impact": "Lit, Angular, Fast, modern CSS-in-JS & Shadow DOM styling",
-          "id": "dom.adopted_stylesheets",
-          "severity": "P0",
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "category": "dom_web_components"
-        },
-        {
-          "impact": "React/Vue/Angular tooling, editors, password managers, extensions",
-          "duration_ms": 0.1,
-          "category": "dom_web_components",
-          "id": "dom.mutation_observer",
-          "severity": "P0",
-          "probe_type": "behavioral",
-          "detail": "MutationObserver delivered record",
-          "status": "PASS"
-        },
-        {
-          "id": "dom.resize_observer",
-          "probe_type": "behavioral",
-          "detail": "ResizeObserver contentRect.width=50",
-          "status": "PASS",
-          "severity": "P0",
-          "category": "dom_web_components",
-          "duration_ms": 0.7,
-          "impact": "Charts, virtual lists, Figma/Notion/Slack responsive panes"
-        },
-        {
-          "duration_ms": 0.4,
-          "status": "PASS",
-          "category": "dom_web_components",
-          "probe_type": "behavioral",
-          "detail": "IntersectionObserver delivered entry",
-          "id": "dom.intersection_observer",
-          "impact": "Infinite scroll, lazy media, analytics, virtualized feeds",
-          "severity": "P0"
-        },
-        {
-          "id": "dom.range_selection",
-          "severity": "P0",
-          "category": "dom_web_components",
-          "probe_type": "behavioral",
-          "detail": "Range + Selection ok",
-          "status": "PASS",
-          "impact": "Rich text editors (Google Docs, Notion, ProseMirror, Slate)",
-          "duration_ms": 0.2
-        },
-        {
-          "impact": "Modern CSS/DOM query libraries & component frameworks",
-          "probe_type": "behavioral",
-          "severity": "P0",
-          "id": "dom.selectors_is_where_closest",
-          "category": "dom_web_components",
-          "detail": ":is/:where/closest ok",
-          "status": "PASS",
-          "duration_ms": 0.1
-        },
-        {
-          "impact": "UI testing, focus management & accessibility visibility checks",
-          "detail": "checkVisibility true/false ok",
-          "status": "PASS",
-          "duration_ms": 0.1,
-          "category": "dom_web_components",
-          "severity": "P1",
-          "id": "dom.check_visibility",
-          "probe_type": "behavioral"
-        },
-        {
-          "detail": "DOMRect + getBoundingClientRect ok",
-          "duration_ms": 0.1,
-          "category": "dom_web_components",
-          "id": "dom.domrect_geometry",
-          "impact": "Popovers, tooltips, drag-and-drop & canvas coordinate math",
-          "status": "PASS",
-          "probe_type": "behavioral",
-          "severity": "P0"
-        },
-        {
-          "status": "PASS",
-          "duration_ms": 0.0,
-          "detail": "100px + 1fr(200px) verified",
-          "severity": "P0",
-          "category": "css_layout",
-          "id": "css.grid_layout_tracks",
-          "impact": "Core modern page & dashboard layout",
-          "probe_type": "behavioral"
-        },
-        {
-          "id": "css.subgrid",
-          "severity": "P1",
-          "duration_ms": 0.1,
-          "probe_type": "behavioral",
-          "detail": "subgrid unsupported",
-          "status": "FAIL",
-          "category": "css_layout",
-          "impact": "Aligned card grids & multi-column design systems"
-        },
-        {
-          "duration_ms": 0.0,
-          "status": "PASS",
-          "category": "css_layout",
-          "id": "css.flexbox_gap_order",
-          "severity": "P0",
-          "probe_type": "behavioral",
-          "impact": "Virtually all modern web apps & toolbars",
-          "detail": "flex order + 20px gap verified"
-        },
-        {
-          "id": "css.position_sticky",
-          "category": "css_layout",
-          "detail": "position=sticky",
-          "severity": "P0",
-          "duration_ms": 0.0,
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "impact": "Sticky headers, sidebars, data tables"
-        },
-        {
-          "status": "PARTIAL",
-          "detail": "supports=true but cSmall=rgb(1, 2, 3) cBig=rgb(1, 2, 3)",
-          "duration_ms": 0.1,
-          "id": "css.container_queries",
-          "impact": "Component-level responsive design (Tailwind v4, modern UI kits)",
-          "severity": "P0",
-          "category": "css_layout",
-          "probe_type": "behavioral"
-        },
-        {
-          "impact": "Fluid component typography & sizing (cqw/cqh)",
-          "id": "css.container_query_units",
-          "probe_type": "behavioral",
-          "detail": "cqw unsupported",
-          "status": "FAIL",
-          "duration_ms": 0.1,
-          "severity": "P1",
-          "category": "css_layout"
-        },
-        {
-          "severity": "P0",
-          "category": "css_layout",
-          "status": "PASS",
-          "probe_type": "behavioral",
-          "id": "css.aspect_ratio",
-          "detail": "120x60 (2/1) verified",
-          "duration_ms": 0.0,
-          "impact": "Responsive video/image cards without layout shift (CLS)"
-        },
-        {
-          "detail": "column-count=2",
-          "category": "css_layout",
-          "status": "PASS",
-          "impact": "Article/documentation newspaper columns",
-          "severity": "P1",
-          "duration_ms": 0.0,
-          "id": "css.multicol",
-          "probe_type": "behavioral"
-        },
-        {
-          "detail": "margin-inline-start -> marginLeft=24px",
-          "status": "PASS",
-          "duration_ms": 0.0,
-          "probe_type": "behavioral",
-          "id": "css.logical_properties",
-          "category": "css_layout",
-          "impact": "Internationalized RTL/LTR layouts & Tailwind logical utilities",
-          "severity": "P0"
-        },
-        {
-          "probe_type": "behavioral",
-          "category": "css_layout",
-          "severity": "P0",
-          "detail": "clamp() width=100px",
-          "impact": "Fluid spacing & responsive typography",
-          "status": "PASS",
-          "duration_ms": 0.0,
-          "id": "css.math_clamp_minmax"
-        },
-        {
-          "id": "css.calc_mixed_units",
-          "detail": "calc(10px + 1rem)=26px",
-          "severity": "P0",
-          "status": "PASS",
-          "impact": "Universal CSS sizing math",
-          "duration_ms": 0.1,
-          "category": "css_layout",
-          "probe_type": "behavioral"
-        },
-        {
-          "duration_ms": 0.0,
-          "probe_type": "capability",
-          "impact": "CSS-only positioned tooltips & menus (emerging 2025/2026)",
-          "severity": "P2",
-          "detail": "unsupported",
-          "id": "css.anchor_positioning",
-          "category": "css_layout",
-          "status": "FAIL"
-        },
-        {
-          "duration_ms": 0.0,
-          "probe_type": "behavioral",
-          "category": "css_modern",
-          "impact": "Parent/sibling conditional styling across modern sites",
-          "id": "css.has_selector",
-          "severity": "P0",
-          "detail": ":has(> .hit) computed color verified",
-          "status": "PASS"
-        },
-        {
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "category": "css_modern",
-          "severity": "P1",
-          "id": "css.nesting",
-          "impact": "Native CSS nesting without Sass/PostCSS",
-          "duration_ms": 0.0,
-          "detail": "native & nesting verified"
-        },
-        {
-          "category": "css_modern",
-          "id": "css.cascade_layers",
-          "impact": "Tailwind v4, Bootstrap, enterprise design-system resets (@layer)",
-          "severity": "P0",
-          "status": "PASS",
-          "detail": "@layer precedence verified",
-          "duration_ms": 0.0,
-          "probe_type": "behavioral"
-        },
-        {
-          "impact": "Component-scoped stylesheets (@scope)",
-          "detail": "@scope verified",
-          "severity": "P2",
-          "id": "css.at_scope",
-          "duration_ms": 0.0,
-          "category": "css_modern",
-          "status": "PASS",
-          "probe_type": "behavioral"
-        },
-        {
-          "category": "css_modern",
-          "duration_ms": 0.0,
-          "impact": "Theming, dark mode & design tokens (--var)",
-          "severity": "P0",
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "id": "css.custom_properties",
-          "detail": "var(--audit-color) resolved"
-        },
-        {
-          "id": "css.register_property",
-          "category": "css_modern",
-          "severity": "P1",
-          "detail": "CSS.registerProperty initialValue=7",
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "duration_ms": 0.4,
-          "impact": "Animatable typed custom properties (@property / Houdini)"
-        },
-        {
-          "impact": "Frosted-glass toolbars, modals & translucent chrome",
-          "status": "PASS",
-          "severity": "P1",
-          "detail": "backdrop-filter=blur(4px)",
-          "probe_type": "behavioral",
-          "duration_ms": 0.0,
-          "id": "css.backdrop_filter",
-          "category": "css_modern"
-        },
-        {
-          "id": "css.oklch_color_mix",
-          "duration_ms": 0.1,
-          "category": "css_modern",
-          "detail": "oklch + color-mix=color(srgb 0.392157 0 0.392157)",
-          "impact": "Tailwind v4 OKLCH palettes & dynamic color-mix() themes",
-          "severity": "P1",
-          "status": "PASS",
-          "probe_type": "behavioral"
-        },
-        {
-          "impact": "Single-line light/dark theme tokens",
-          "status": "PASS",
-          "category": "css_modern",
-          "id": "css.light_dark_fn",
-          "probe_type": "behavioral",
-          "detail": "light-dark() resolved light branch",
-          "severity": "P2",
+          "id": "dom.declarative_shadow_dom",
           "duration_ms": 0.0
         },
         {
-          "impact": "Framer Motion, Material/Radix transitions, smooth UI motion",
-          "id": "css.waapi_element_animate",
-          "status": "PASS",
-          "duration_ms": 0.1,
-          "severity": "P0",
-          "detail": "WAAPI Animation created",
-          "category": "css_modern",
-          "probe_type": "behavioral"
-        },
-        {
+          "category": "dom_web_components",
           "status": "PASS",
           "severity": "P0",
-          "impact": "Interactive state transitions & modal unmount hooks",
-          "duration_ms": 0.0,
-          "category": "css_modern",
-          "id": "css.transitions_event",
-          "detail": "transitionDuration=0.01s",
-          "probe_type": "behavioral"
+          "probe_type": "behavioral",
+          "impact": "YouTube Polymer, GitHub Catalyst, Reddit, Lit apps",
+          "detail": "connected + attributeChanged callbacks ok",
+          "duration_ms": 0.4,
+          "id": "dom.custom_elements_v1"
         },
         {
-          "impact": "SPA / MPA native animated page transitions",
-          "id": "css.view_transitions",
-          "duration_ms": 0.1,
-          "detail": "missing",
-          "status": "FAIL",
-          "probe_type": "capability",
+          "id": "dom.customized_builtins",
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "detail": "customized built-in upgraded",
+          "category": "dom_web_components",
           "severity": "P2",
-          "category": "css_modern"
+          "duration_ms": 0.3,
+          "impact": "Web Components extending native HTML elements (`is=...`)"
         },
         {
-          "severity": "P2",
-          "detail": "unsupported",
-          "duration_ms": 0.0,
-          "id": "css.scroll_driven_animations",
-          "category": "css_modern",
-          "impact": "Compositor-driven scroll parallax & reading progress bars",
-          "status": "FAIL",
-          "probe_type": "capability"
+          "status": "PASS",
+          "probe_type": "behavioral",
+          "category": "dom_web_components",
+          "duration_ms": 2.7,
+          "detail": "adoptedStyleSheets applied",
+          "id": "dom.adopted_stylesheets",
+          "severity": "P0",
+          "impact": "Lit, Angular, Fast, modern CSS-in-JS & Shadow DOM styling"
         },
         {
-          "probe_type": "capability",
-          "category": "css_modern",
-          "status": "FAIL",
-          "severity": "P2",
-          "impact": "Animating display:none -> block & popover/dialog entry",
+          "category": "dom_web_components",
+          "detail": "MutationObserver delivered record",
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "id": "dom.mutation_observer",
+          "impact": "React/Vue/Angular tooling, editors, password managers, extensions",
           "duration_ms": 0.1,
-          "detail": "unsupported",
-          "id": "css.starting_style"
+          "severity": "P0"
         },
         {
-          "duration_ms": 25.3,
-          "id": "api.fetch_json_headers",
-          "detail": "fetch 200+header+JSON+404 ok",
-          "impact": "Universal web networking (REST, GraphQL, SPAs)",
+          "category": "dom_web_components",
+          "status": "PASS",
+          "probe_type": "behavioral",
+          "detail": "ResizeObserver contentRect.width=50",
+          "severity": "P0",
+          "impact": "Charts, virtual lists, Figma/Notion/Slack responsive panes",
+          "id": "dom.resize_observer",
+          "duration_ms": 1251.1
+        },
+        {
+          "impact": "Infinite scroll, lazy media, analytics, virtualized feeds",
+          "duration_ms": 0.6,
           "severity": "P0",
           "probe_type": "behavioral",
           "status": "PASS",
-          "category": "web_apis_fetch_streams"
+          "id": "dom.intersection_observer",
+          "category": "dom_web_components",
+          "detail": "IntersectionObserver delivered entry"
         },
         {
-          "detail": "AbortController + timeout + any ok",
-          "duration_ms": 0.1,
-          "category": "web_apis_fetch_streams",
-          "id": "api.abort_controller_signal",
           "status": "PASS",
           "severity": "P0",
+          "id": "dom.range_selection",
+          "category": "dom_web_components",
+          "detail": "Range + Selection ok",
           "probe_type": "behavioral",
-          "impact": "Request cancellation, React Query, SWR, timeouts"
+          "impact": "Rich text editors (Google Docs, Notion, ProseMirror, Slate)",
+          "duration_ms": 0.8
         },
         {
-          "severity": "P0",
-          "id": "api.readable_stream",
-          "category": "web_apis_fetch_streams",
-          "status": "PASS",
-          "impact": "AI LLM token streaming (ChatGPT/Claude), streaming fetch",
           "duration_ms": 0.1,
-          "detail": "ReadableStream reader='ab'",
+          "severity": "P0",
+          "detail": ":is/:where/closest ok",
+          "id": "dom.selectors_is_where_closest",
+          "status": "PASS",
+          "impact": "Modern CSS/DOM query libraries & component frameworks",
+          "category": "dom_web_components",
           "probe_type": "behavioral"
-        },
-        {
-          "probe_type": "behavioral",
-          "id": "api.writable_stream_pipeto",
-          "status": "PASS",
-          "severity": "P0",
-          "impact": "Streaming file/upload/download pipelines",
-          "detail": "pipeTo ok",
-          "duration_ms": 0.1,
-          "category": "web_apis_fetch_streams"
-        },
-        {
-          "severity": "P0",
-          "category": "web_apis_fetch_streams",
-          "id": "api.transform_stream",
-          "detail": "TransformStream pipeThrough='HI'",
-          "probe_type": "behavioral",
-          "impact": "Streaming decoders, SSE parsers, LLM chunk transforms",
-          "status": "PASS",
-          "duration_ms": 0.1
         },
         {
           "severity": "P1",
-          "detail": "gzip round-trip ok",
-          "duration_ms": 0.2,
-          "id": "api.compression_stream",
+          "status": "PASS",
+          "id": "dom.check_visibility",
+          "detail": "checkVisibility true/false ok",
+          "duration_ms": 0.4,
           "probe_type": "behavioral",
-          "impact": "In-browser gzip/deflate (telemetry, archives, editors)",
+          "impact": "UI testing, focus management & accessibility visibility checks",
+          "category": "dom_web_components"
+        },
+        {
+          "id": "dom.domrect_geometry",
+          "category": "dom_web_components",
+          "probe_type": "behavioral",
+          "severity": "P0",
+          "impact": "Popovers, tooltips, drag-and-drop & canvas coordinate math",
+          "status": "PASS",
+          "detail": "DOMRect + getBoundingClientRect ok",
+          "duration_ms": 0.0
+        },
+        {
+          "impact": "Core modern page & dashboard layout",
+          "id": "css.grid_layout_tracks",
+          "category": "css_layout",
+          "duration_ms": 0.1,
+          "detail": "100px + 1fr(200px) verified",
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "severity": "P0"
+        },
+        {
+          "status": "PASS",
+          "category": "css_layout",
+          "severity": "P1",
+          "impact": "Aligned card grids & multi-column design systems",
+          "detail": "subgrid tracks 80px/120px verified",
+          "duration_ms": 0.0,
+          "probe_type": "behavioral",
+          "id": "css.subgrid"
+        },
+        {
+          "severity": "P0",
+          "detail": "flex order + 20px gap verified",
+          "status": "PASS",
+          "duration_ms": 0.1,
+          "category": "css_layout",
+          "probe_type": "behavioral",
+          "impact": "Virtually all modern web apps & toolbars",
+          "id": "css.flexbox_gap_order"
+        },
+        {
+          "detail": "position=sticky",
+          "category": "css_layout",
+          "duration_ms": 0.2,
+          "probe_type": "behavioral",
+          "id": "css.position_sticky",
+          "status": "PASS",
+          "severity": "P0",
+          "impact": "Sticky headers, sidebars, data tables"
+        },
+        {
+          "probe_type": "behavioral",
+          "impact": "Component-level responsive design (Tailwind v4, modern UI kits)",
+          "severity": "P0",
+          "status": "PASS",
+          "detail": "@container live flip verified",
+          "id": "css.container_queries",
+          "category": "css_layout",
+          "duration_ms": 0.2
+        },
+        {
+          "impact": "Fluid component typography & sizing (cqw/cqh)",
+          "status": "PASS",
+          "detail": "50cqw of 150px = 75px",
+          "id": "css.container_query_units",
+          "category": "css_layout",
+          "duration_ms": 0.1,
+          "severity": "P1",
+          "probe_type": "behavioral"
+        },
+        {
+          "impact": "Responsive video/image cards without layout shift (CLS)",
+          "severity": "P0",
+          "status": "PASS",
+          "detail": "120x60 (2/1) verified",
+          "duration_ms": 0.0,
+          "probe_type": "behavioral",
+          "id": "css.aspect_ratio",
+          "category": "css_layout"
+        },
+        {
+          "probe_type": "behavioral",
+          "duration_ms": 0.3,
+          "category": "css_layout",
+          "severity": "P1",
+          "status": "PASS",
+          "id": "css.multicol",
+          "impact": "Article/documentation newspaper columns",
+          "detail": "column-count=2"
+        },
+        {
+          "status": "PASS",
+          "impact": "Internationalized RTL/LTR layouts & Tailwind logical utilities",
+          "probe_type": "behavioral",
+          "duration_ms": 0.1,
+          "category": "css_layout",
+          "id": "css.logical_properties",
+          "detail": "margin-inline-start -> marginLeft=24px",
+          "severity": "P0"
+        },
+        {
+          "id": "css.math_clamp_minmax",
+          "detail": "clamp() width=100px",
+          "status": "PASS",
+          "impact": "Fluid spacing & responsive typography",
+          "category": "css_layout",
+          "duration_ms": 0.1,
+          "probe_type": "behavioral",
+          "severity": "P0"
+        },
+        {
+          "impact": "Universal CSS sizing math",
+          "status": "PASS",
+          "id": "css.calc_mixed_units",
+          "detail": "calc(10px + 1rem)=26px",
+          "category": "css_layout",
+          "severity": "P0",
+          "duration_ms": 0.0,
+          "probe_type": "behavioral"
+        },
+        {
+          "detail": "unsupported",
+          "id": "css.anchor_positioning",
+          "duration_ms": 0.0,
+          "status": "FAIL",
+          "severity": "P2",
+          "probe_type": "capability",
+          "category": "css_layout",
+          "impact": "CSS-only positioned tooltips & menus (emerging 2025/2026)"
+        },
+        {
+          "category": "css_modern",
+          "impact": "Parent/sibling conditional styling across modern sites",
+          "duration_ms": 0.0,
+          "probe_type": "behavioral",
+          "id": "css.has_selector",
+          "detail": ":has(> .hit) computed color verified",
+          "severity": "P0",
+          "status": "PASS"
+        },
+        {
+          "id": "css.nesting",
+          "probe_type": "behavioral",
+          "severity": "P1",
+          "detail": "native & nesting verified",
+          "duration_ms": 0.0,
+          "category": "css_modern",
+          "status": "PASS",
+          "impact": "Native CSS nesting without Sass/PostCSS"
+        },
+        {
+          "category": "css_modern",
+          "detail": "@layer precedence verified",
+          "status": "PASS",
+          "severity": "P0",
+          "duration_ms": 0.1,
+          "impact": "Tailwind v4, Bootstrap, enterprise design-system resets (@layer)",
+          "id": "css.cascade_layers",
+          "probe_type": "behavioral"
+        },
+        {
+          "probe_type": "behavioral",
+          "id": "css.at_scope",
+          "impact": "Component-scoped stylesheets (@scope)",
+          "status": "PASS",
+          "severity": "P2",
+          "duration_ms": 0.0,
+          "detail": "@scope verified",
+          "category": "css_modern"
+        },
+        {
+          "probe_type": "behavioral",
+          "impact": "Theming, dark mode & design tokens (--var)",
+          "duration_ms": 0.0,
+          "severity": "P0",
+          "status": "PASS",
+          "category": "css_modern",
+          "detail": "var(--audit-color) resolved",
+          "id": "css.custom_properties"
+        },
+        {
+          "impact": "Animatable typed custom properties (@property / Houdini)",
+          "status": "PASS",
+          "category": "css_modern",
+          "duration_ms": 0.7,
+          "id": "css.register_property",
+          "severity": "P1",
+          "detail": "CSS.registerProperty initialValue=7",
+          "probe_type": "behavioral"
+        },
+        {
+          "detail": "backdrop-filter=blur(4px)",
+          "category": "css_modern",
+          "duration_ms": 0.1,
+          "impact": "Frosted-glass toolbars, modals & translucent chrome",
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "id": "css.backdrop_filter",
+          "severity": "P1"
+        },
+        {
+          "id": "css.oklch_color_mix",
+          "severity": "P1",
+          "impact": "Tailwind v4 OKLCH palettes & dynamic color-mix() themes",
+          "status": "PASS",
+          "duration_ms": 0.3,
+          "category": "css_modern",
+          "detail": "oklch + color-mix=color(srgb 0.392157 0 0.392157)",
+          "probe_type": "behavioral"
+        },
+        {
+          "detail": "light-dark() resolved light branch",
+          "impact": "Single-line light/dark theme tokens",
+          "probe_type": "behavioral",
+          "duration_ms": 0.0,
+          "severity": "P2",
+          "id": "css.light_dark_fn",
+          "category": "css_modern",
+          "status": "PASS"
+        },
+        {
+          "category": "css_modern",
+          "id": "css.waapi_element_animate",
+          "impact": "Framer Motion, Material/Radix transitions, smooth UI motion",
+          "status": "PASS",
+          "detail": "WAAPI Animation created",
+          "severity": "P0",
+          "probe_type": "behavioral",
+          "duration_ms": 0.5
+        },
+        {
+          "severity": "P0",
+          "duration_ms": 0.2,
+          "detail": "transitionDuration=0.01s",
+          "id": "css.transitions_event",
+          "category": "css_modern",
+          "impact": "Interactive state transitions & modal unmount hooks",
+          "status": "PASS",
+          "probe_type": "behavioral"
+        },
+        {
+          "category": "css_modern",
+          "detail": "missing",
+          "impact": "SPA / MPA native animated page transitions",
+          "status": "FAIL",
+          "severity": "P2",
+          "duration_ms": 0.1,
+          "id": "css.view_transitions",
+          "probe_type": "capability"
+        },
+        {
+          "duration_ms": 0.0,
+          "category": "css_modern",
+          "impact": "Compositor-driven scroll parallax & reading progress bars",
+          "id": "css.scroll_driven_animations",
+          "detail": "unsupported",
+          "status": "FAIL",
+          "probe_type": "capability",
+          "severity": "P2"
+        },
+        {
+          "category": "css_modern",
+          "severity": "P2",
+          "detail": "@starting-style parsed",
+          "impact": "Animating display:none -> block & popover/dialog entry",
+          "probe_type": "capability",
+          "status": "PASS",
+          "duration_ms": 0.1,
+          "id": "css.starting_style"
+        },
+        {
+          "severity": "P0",
+          "duration_ms": 20.2,
+          "id": "api.fetch_json_headers",
+          "probe_type": "behavioral",
+          "impact": "Universal web networking (REST, GraphQL, SPAs)",
+          "status": "PASS",
+          "detail": "fetch 200+header+JSON+404 ok",
+          "category": "web_apis_fetch_streams"
+        },
+        {
+          "status": "PASS",
+          "probe_type": "behavioral",
+          "impact": "Request cancellation, React Query, SWR, timeouts",
+          "id": "api.abort_controller_signal",
+          "category": "web_apis_fetch_streams",
+          "duration_ms": 0.1,
+          "detail": "AbortController + timeout + any ok",
+          "severity": "P0"
+        },
+        {
+          "category": "web_apis_fetch_streams",
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "id": "api.readable_stream",
+          "severity": "P0",
+          "impact": "AI LLM token streaming (ChatGPT/Claude), streaming fetch",
+          "detail": "ReadableStream reader='ab'",
+          "duration_ms": 0.9
+        },
+        {
+          "detail": "pipeTo ok",
+          "severity": "P0",
+          "id": "api.writable_stream_pipeto",
+          "probe_type": "behavioral",
+          "duration_ms": 0.7,
+          "impact": "Streaming file/upload/download pipelines",
           "category": "web_apis_fetch_streams",
           "status": "PASS"
         },
         {
-          "duration_ms": 0.0,
+          "status": "PASS",
           "severity": "P0",
+          "impact": "Streaming decoders, SSE parsers, LLM chunk transforms",
+          "detail": "TransformStream pipeThrough='HI'",
+          "duration_ms": 0.1,
+          "probe_type": "behavioral",
+          "category": "web_apis_fetch_streams",
+          "id": "api.transform_stream"
+        },
+        {
+          "severity": "P1",
+          "status": "PASS",
+          "impact": "In-browser gzip/deflate (telemetry, archives, editors)",
+          "duration_ms": 0.8,
+          "category": "web_apis_fetch_streams",
+          "probe_type": "behavioral",
+          "detail": "gzip round-trip ok",
+          "id": "api.compression_stream"
+        },
+        {
+          "duration_ms": 0.1,
+          "severity": "P0",
+          "category": "web_apis_fetch_streams",
           "probe_type": "behavioral",
           "id": "api.url_canparse",
           "status": "PASS",
           "detail": "URL + URLSearchParams + URL.canParse ok",
-          "impact": "Routing, query parsing & safe URL validation",
-          "category": "web_apis_fetch_streams"
+          "impact": "Routing, query parsing & safe URL validation"
         },
         {
-          "id": "api.url_pattern",
-          "probe_type": "behavioral",
-          "detail": "URLPattern matched id=42",
-          "duration_ms": 0.5,
-          "severity": "P1",
-          "status": "PASS",
           "impact": "SPA routers & Service Worker route matching",
-          "category": "web_apis_fetch_streams"
+          "severity": "P1",
+          "detail": "URLPattern matched id=42",
+          "category": "web_apis_fetch_streams",
+          "status": "PASS",
+          "duration_ms": 1.5,
+          "probe_type": "behavioral",
+          "id": "api.url_pattern"
+        },
+        {
+          "impact": "Deep cloning state, Worker messaging & IndexedDB",
+          "status": "PASS",
+          "category": "web_apis_fetch_streams",
+          "detail": "cyclic + Map + ArrayBuffer ok",
+          "probe_type": "behavioral",
+          "id": "api.structured_clone",
+          "duration_ms": 0.1,
+          "severity": "P0"
+        },
+        {
+          "impact": "Multi-tab auth logout sync & state broadcast (Slack, Discord, SaaS)",
+          "probe_type": "behavioral",
+          "duration_ms": 0.6,
+          "status": "PASS",
+          "detail": "BroadcastChannel round-trip ok",
+          "category": "web_apis_fetch_streams",
+          "severity": "P1",
+          "id": "api.broadcast_channel"
+        },
+        {
+          "duration_ms": 0.2,
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "category": "web_apis_fetch_streams",
+          "id": "api.message_channel",
+          "severity": "P0",
+          "impact": "React scheduler (MessageChannel), iframe/worker RPC",
+          "detail": "MessageChannel port1->port2 ok"
+        },
+        {
+          "duration_ms": 0.2,
+          "severity": "P0",
+          "status": "PASS",
+          "id": "api.text_encoder_decoder",
+          "detail": "UTF-8 emoji round-trip ok",
+          "impact": "Binary protocol decoding, crypto, WASM string interop",
+          "category": "web_apis_fetch_streams",
+          "probe_type": "behavioral"
+        },
+        {
+          "id": "api.performance_observer",
+          "impact": "RUM telemetry, Core Web Vitals, app profiling",
+          "category": "web_apis_fetch_streams",
+          "detail": "PerformanceObserver mark received",
+          "status": "PASS",
+          "duration_ms": 0.1,
+          "severity": "P0",
+          "probe_type": "behavioral"
         },
         {
           "duration_ms": 0.1,
+          "impact": "Framework task scheduling (React/Vue/Angular)",
           "probe_type": "behavioral",
-          "detail": "cyclic + Map + ArrayBuffer ok",
-          "impact": "Deep cloning state, Worker messaging & IndexedDB",
-          "id": "api.structured_clone",
-          "category": "web_apis_fetch_streams",
-          "severity": "P0",
-          "status": "PASS"
-        },
-        {
+          "id": "api.microtask_idle_scheduler",
+          "detail": "queueMicrotask + rIC ok (scheduler=false)",
           "severity": "P1",
-          "category": "web_apis_fetch_streams",
-          "detail": "BroadcastChannel round-trip ok",
-          "id": "api.broadcast_channel",
-          "impact": "Multi-tab auth logout sync & state broadcast (Slack, Discord, SaaS)",
-          "probe_type": "behavioral",
-          "duration_ms": 0.0,
-          "status": "PASS"
+          "status": "PASS",
+          "category": "web_apis_fetch_streams"
         },
         {
-          "category": "web_apis_fetch_streams",
+          "id": "crypto.subtle_sha256",
           "status": "PASS",
-          "duration_ms": 0.0,
+          "detail": "SHA-256 exact match",
           "probe_type": "behavioral",
-          "impact": "React scheduler (MessageChannel), iframe/worker RPC",
-          "detail": "MessageChannel port1->port2 ok",
-          "id": "api.message_channel",
+          "impact": "OAuth PKCE, Passkeys, E2EE web apps (Proton, Signal, 1Password, GitHub)",
+          "category": "js_intl_crypto",
+          "duration_ms": 1.5,
           "severity": "P0"
         },
         {
           "severity": "P0",
           "status": "PASS",
-          "detail": "UTF-8 emoji round-trip ok",
-          "probe_type": "behavioral",
-          "id": "api.text_encoder_decoder",
-          "duration_ms": 0.1,
-          "category": "web_apis_fetch_streams",
-          "impact": "Binary protocol decoding, crypto, WASM string interop"
-        },
-        {
-          "severity": "P0",
-          "id": "api.performance_observer",
-          "detail": "PerformanceObserver mark received",
-          "category": "web_apis_fetch_streams",
-          "impact": "RUM telemetry, Core Web Vitals, app profiling",
-          "status": "PASS",
-          "probe_type": "behavioral",
-          "duration_ms": 0.0
-        },
-        {
-          "impact": "Framework task scheduling (React/Vue/Angular)",
-          "severity": "P1",
-          "probe_type": "behavioral",
-          "detail": "queueMicrotask + rIC ok (scheduler=false)",
-          "id": "api.microtask_idle_scheduler",
-          "status": "PASS",
-          "category": "web_apis_fetch_streams",
-          "duration_ms": 0.1
-        },
-        {
-          "duration_ms": 0.2,
-          "id": "crypto.subtle_sha256",
           "category": "js_intl_crypto",
-          "severity": "P0",
-          "probe_type": "behavioral",
-          "detail": "SHA-256 exact match",
-          "impact": "OAuth PKCE, Passkeys, E2EE web apps (Proton, Signal, 1Password, GitHub)",
-          "status": "PASS"
-        },
-        {
-          "probe_type": "behavioral",
-          "id": "crypto.subtle_aes_gcm",
-          "severity": "P0",
-          "impact": "Client-side vault & E2EE messaging (Bitwarden, Proton, Matrix)",
           "detail": "AES-256-GCM round-trip ok",
-          "status": "PASS",
-          "category": "js_intl_crypto",
-          "duration_ms": 0.1
+          "impact": "Client-side vault & E2EE messaging (Bitwarden, Proton, Matrix)",
+          "duration_ms": 1.1,
+          "probe_type": "behavioral",
+          "id": "crypto.subtle_aes_gcm"
         },
         {
+          "duration_ms": 1.2,
+          "status": "PASS",
           "impact": "JWT verification, WebAuthn/DPoP client signing, wallets",
-          "detail": "ECDSA P-256 sign+verify ok",
-          "duration_ms": 0.5,
+          "probe_type": "behavioral",
           "severity": "P0",
+          "category": "js_intl_crypto",
           "id": "crypto.subtle_ecdsa",
-          "probe_type": "behavioral",
-          "category": "js_intl_crypto",
-          "status": "PASS"
+          "detail": "ECDSA P-256 sign+verify ok"
         },
         {
-          "probe_type": "behavioral",
           "id": "crypto.random_uuid",
-          "severity": "P0",
-          "status": "PASS",
-          "category": "js_intl_crypto",
-          "duration_ms": 0.2,
           "impact": "Session/request/entity ID generation across modern JS apps",
-          "detail": "d5b0f495-c621-4eb6-806b-c268e86101c8"
-        },
-        {
           "probe_type": "behavioral",
           "severity": "P0",
-          "detail": "DateTime/Number/Segmenter ok",
-          "id": "js.intl_core_segmenter",
-          "impact": "Localized dates, currencies & Unicode grapheme segmentation",
-          "duration_ms": 3.0,
+          "status": "PASS",
+          "duration_ms": 0.6,
           "category": "js_intl_crypto",
-          "status": "PASS"
+          "detail": "8c70bd05-c4c8-4918-b86f-7c0ce36c4e49"
         },
         {
-          "status": "PASS",
-          "probe_type": "behavioral",
+          "impact": "Localized dates, currencies & Unicode grapheme segmentation",
+          "severity": "P0",
+          "id": "js.intl_core_segmenter",
           "category": "js_intl_crypto",
-          "impact": "Human-readable localized durations (ES2025/Intl)",
+          "status": "PASS",
+          "duration_ms": 10.3,
+          "probe_type": "behavioral",
+          "detail": "DateTime/Number/Segmenter ok"
+        },
+        {
+          "probe_type": "behavioral",
           "id": "js.intl_duration_format",
+          "duration_ms": 1.6,
+          "impact": "Human-readable localized durations (ES2025/Intl)",
+          "category": "js_intl_crypto",
           "severity": "P2",
           "detail": "1 hr, 30 min",
-          "duration_ms": 0.4
+          "status": "PASS"
         },
         {
-          "severity": "P2",
           "status": "PASS",
+          "duration_ms": 0.5,
+          "probe_type": "behavioral",
+          "severity": "P2",
           "detail": "Temporal.PlainDate.add ok",
           "id": "js.temporal_api",
           "category": "js_intl_crypto",
-          "impact": "Modern date/time replacement (TC39 Stage 3/4 Temporal)",
-          "duration_ms": 0.1,
-          "probe_type": "behavioral"
+          "impact": "Modern date/time replacement (TC39 Stage 3/4 Temporal)"
         },
         {
           "category": "js_intl_crypto",
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "id": "js.es2024_2025_builtins",
+          "severity": "P0",
           "detail": "groupBy+withResolvers+Set+Iterator ok",
           "duration_ms": 0.1,
-          "severity": "P0",
-          "status": "PASS",
-          "impact": "Modern JS apps using Object.groupBy, Promise.withResolvers, Set methods, Iterator helpers",
-          "probe_type": "behavioral",
-          "id": "js.es2024_2025_builtins"
+          "impact": "Modern JS apps using Object.groupBy, Promise.withResolvers, Set methods, Iterator helpers"
         },
         {
           "id": "js.regexp_unicode_lookbehind",
           "status": "PASS",
-          "duration_ms": 0.3,
-          "probe_type": "behavioral",
-          "severity": "P0",
-          "impact": "Markdown/code parsers, form validators & i18n regexes",
+          "duration_ms": 0.7,
           "detail": "lookbehind + p{Script} ok",
-          "category": "js_intl_crypto"
+          "probe_type": "behavioral",
+          "impact": "Markdown/code parsers, form validators & i18n regexes",
+          "category": "js_intl_crypto",
+          "severity": "P0"
         },
         {
-          "category": "js_intl_crypto",
-          "id": "js.weakref_finalization",
           "detail": "WeakRef + FinalizationRegistry ok",
-          "probe_type": "behavioral",
           "severity": "P1",
-          "duration_ms": 0.0,
-          "impact": "WASM/Canvas/framework memory caches & resource cleanup",
-          "status": "PASS"
-        },
-        {
-          "severity": "P2",
-          "detail": "Error.isError + Promise.try ok",
-          "impact": "ES2025 ergonomics (Error.isError, Promise.try)",
-          "id": "js.error_iserror_promise_try",
           "category": "js_intl_crypto",
+          "duration_ms": 0.0,
           "probe_type": "behavioral",
+          "impact": "WASM/Canvas/framework memory caches & resource cleanup",
           "status": "PASS",
-          "duration_ms": 0.1
+          "id": "js.weakref_finalization"
         },
         {
-          "duration_ms": 1.9,
-          "severity": "P0",
-          "id": "storage.web_storage",
-          "detail": "localStorage + sessionStorage ok",
-          "category": "storage_offline",
+          "category": "js_intl_crypto",
+          "impact": "ES2025 ergonomics (Error.isError, Promise.try)",
+          "detail": "Error.isError + Promise.try ok",
+          "id": "js.error_iserror_promise_try",
           "probe_type": "behavioral",
-          "impact": "App preferences, auth tokens & session state",
+          "duration_ms": 0.1,
+          "severity": "P2",
           "status": "PASS"
         },
         {
-          "impact": "Session auth, CSRF tokens, site preferences",
+          "id": "storage.web_storage",
+          "probe_type": "behavioral",
+          "category": "storage_offline",
+          "impact": "App preferences, auth tokens & session state",
           "severity": "P0",
+          "status": "PASS",
+          "duration_ms": 2.6,
+          "detail": "localStorage + sessionStorage ok"
+        },
+        {
           "probe_type": "behavioral",
           "detail": "document.cookie set/read ok",
-          "status": "PASS",
-          "duration_ms": 0.1,
+          "impact": "Session auth, CSRF tokens, site preferences",
+          "id": "storage.document_cookie",
+          "duration_ms": 0.3,
           "category": "storage_offline",
-          "id": "storage.document_cookie"
-        },
-        {
-          "duration_ms": 0.2,
-          "detail": "CookieStore set/get/delete ok",
-          "impact": "Async cookie management in PWAs & Service Workers",
-          "probe_type": "behavioral",
-          "severity": "P1",
-          "category": "storage_offline",
-          "id": "storage.cookie_store_api",
+          "severity": "P0",
           "status": "PASS"
         },
         {
-          "id": "storage.indexeddb",
-          "severity": "P0",
           "status": "PASS",
           "category": "storage_offline",
-          "duration_ms": 4.8,
-          "detail": "IndexedDB open/put/get ok",
+          "id": "storage.cookie_store_api",
+          "severity": "P1",
+          "duration_ms": 0.3,
+          "impact": "Async cookie management in PWAs & Service Workers",
+          "detail": "CookieStore set/get/delete ok",
+          "probe_type": "behavioral"
+        },
+        {
+          "category": "storage_offline",
+          "status": "PASS",
           "probe_type": "behavioral",
+          "severity": "P0",
+          "duration_ms": 5.9,
+          "detail": "IndexedDB open/put/get ok",
+          "id": "storage.indexeddb",
           "impact": "Notion, Slack, Gmail, Discord, Figma, Firebase/LocalForage offline DB"
         },
         {
-          "duration_ms": 3.5,
-          "probe_type": "behavioral",
-          "severity": "P0",
+          "impact": "PWAs, offline assets, AI model/WASM caching",
+          "status": "PASS",
+          "duration_ms": 2.9,
           "id": "storage.cache_api",
           "detail": "Cache API put/match/delete ok",
-          "status": "PASS",
-          "impact": "PWAs, offline assets, AI model/WASM caching",
-          "category": "storage_offline"
+          "severity": "P0",
+          "category": "storage_offline",
+          "probe_type": "behavioral"
         },
         {
-          "detail": "ServiceWorker register + ready + unregister ok",
-          "id": "storage.service_worker",
-          "status": "PASS",
-          "probe_type": "behavioral",
           "impact": "PWAs, offline apps (Google Docs/Notion/Linear), push & background sync",
           "severity": "P0",
           "category": "storage_offline",
-          "duration_ms": 7.2
-        },
-        {
-          "category": "storage_offline",
-          "id": "storage.storage_manager",
-          "impact": "Quota estimation for offline apps & local AI caches",
           "probe_type": "behavioral",
           "status": "PASS",
+          "id": "storage.service_worker",
+          "detail": "ServiceWorker register + ready + unregister ok",
+          "duration_ms": 9.1
+        },
+        {
+          "severity": "P1",
+          "category": "storage_offline",
+          "duration_ms": 0.9,
+          "status": "PASS",
+          "probe_type": "behavioral",
           "detail": "quota=10737418240",
-          "duration_ms": 0.9,
-          "severity": "P1"
+          "id": "storage.storage_manager",
+          "impact": "Quota estimation for offline apps & local AI caches"
         },
         {
-          "detail": "storage.getDirectory missing",
-          "id": "storage.opfs",
-          "category": "storage_offline",
-          "probe_type": "behavioral",
           "severity": "P1",
-          "duration_ms": 0.0,
+          "probe_type": "behavioral",
+          "category": "storage_offline",
+          "detail": "OPFS getDirectory/getFileHandle ok",
           "impact": "High-speed Origin Private File System (SQLite-WASM, VS Code Web, DuckDB)",
-          "status": "FAIL"
+          "status": "PASS",
+          "id": "storage.opfs",
+          "duration_ms": 0.3
         },
         {
-          "category": "storage_offline",
-          "probe_type": "capability",
+          "status": "PASS",
+          "severity": "P2",
           "id": "storage.file_system_access",
-          "impact": "Direct local disk editing (VS Code Web, Photopea, Excalidraw)",
-          "severity": "P2",
+          "detail": "showOpenFilePicker present",
           "duration_ms": 0.0,
-          "detail": "missing",
-          "status": "FAIL"
-        },
-        {
-          "detail": "Blob text/arrayBuffer + FileReader ok",
           "category": "storage_offline",
-          "impact": "File uploads, client downloads & drag-and-drop attachments",
-          "status": "PASS",
-          "id": "storage.blob_filereader",
-          "duration_ms": 0.2,
-          "probe_type": "behavioral",
-          "severity": "P0"
-        },
-        {
-          "id": "workers.dedicated_classic",
-          "impact": "Off-main-thread compute (Figma, VS Code Web, editors, crypto)",
-          "detail": "classic Worker round-trip ok",
-          "duration_ms": 2.7,
-          "status": "PASS",
-          "category": "workers_concurrency",
-          "severity": "P0",
-          "probe_type": "behavioral"
-        },
-        {
-          "impact": "Modern ES-module Vite/Webpack bundled Web Workers",
-          "detail": "module Worker round-trip ok",
-          "severity": "P1",
-          "category": "workers_concurrency",
-          "duration_ms": 3.6,
-          "id": "workers.dedicated_module",
-          "probe_type": "behavioral",
-          "status": "PASS"
-        },
-        {
-          "id": "workers.blob_url",
-          "severity": "P0",
-          "probe_type": "behavioral",
-          "category": "workers_concurrency",
-          "duration_ms": 2.3,
-          "status": "PASS",
-          "detail": "Blob URL Worker ok",
-          "impact": "Inline bundled workers (Monaco, PDF.js, Three.js, Vite)"
-        },
-        {
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "id": "workers.shared_worker",
-          "category": "workers_concurrency",
-          "severity": "P1",
-          "duration_ms": 7.1,
-          "detail": "SharedWorker round-trip ok",
-          "impact": "Cross-tab shared SQLite/WebSocket coordinators"
-        },
-        {
-          "severity": "P1",
-          "impact": "Off-thread 2D/WebGL rendering (maps, charts, video effects)",
-          "id": "workers.offscreen_canvas",
-          "category": "workers_concurrency",
-          "detail": "OffscreenCanvas 2D draw+read ok",
-          "status": "PASS",
-          "duration_ms": 0.4,
-          "probe_type": "behavioral"
-        },
-        {
-          "id": "media.html5_codecs_canplay",
-          "category": "media_audio_drm",
-          "detail": "h264=probably vp9=probably av1=probably opus=probably",
-          "probe_type": "behavioral",
-          "severity": "P0",
-          "duration_ms": 0.9,
-          "status": "PASS",
-          "impact": "HTML5 video/audio playback (YouTube, X, news, podcasts)"
-        },
-        {
-          "detail": "MediaSource h264=true vp9=true",
-          "severity": "P0",
-          "duration_ms": 0.0,
-          "category": "media_audio_drm",
-          "impact": "Adaptive streaming (YouTube, Twitch, Vimeo, DASH/HLS.js)",
-          "status": "PASS",
-          "id": "media.mse_mediasource",
-          "probe_type": "behavioral"
-        },
-        {
-          "category": "media_audio_drm",
-          "duration_ms": 0.1,
-          "severity": "P2",
-          "id": "media.managed_mediasource",
-          "impact": "Power-efficient streaming MSE (Safari/iOS)",
-          "probe_type": "capability",
-          "status": "PASS",
-          "detail": "ManagedMediaSource present"
-        },
-        {
-          "impact": "Web games, voice/meeting apps, DAWs, audio visualizers (silent OfflineAudioContext)",
-          "duration_ms": 1.1,
-          "status": "PASS",
-          "probe_type": "behavioral",
-          "detail": "OfflineAudioContext rendered peak=0.50",
-          "id": "media.webaudio_offline_render",
-          "category": "media_audio_drm",
-          "severity": "P0"
-        },
-        {
-          "id": "media.webaudio_worklet",
-          "category": "media_audio_drm",
-          "severity": "P1",
-          "status": "PARTIAL",
-          "detail": "AudioContext present, AudioWorkletNode missing",
-          "duration_ms": 0.0,
-          "impact": "Low-latency audio DSP & noise suppression (Discord, Meet, Zoom)",
+          "impact": "Direct local disk editing (VS Code Web, Photopea, Excalidraw)",
           "probe_type": "capability"
         },
         {
-          "impact": "Browser video editors, low-latency cloud gaming & streaming",
-          "id": "media.webcodecs",
-          "severity": "P1",
-          "probe_type": "capability",
-          "category": "media_audio_drm",
-          "detail": "WebCodecs missing",
+          "id": "storage.blob_filereader",
+          "category": "storage_offline",
           "duration_ms": 0.1,
-          "status": "FAIL"
+          "status": "PASS",
+          "severity": "P0",
+          "impact": "File uploads, client downloads & drag-and-drop attachments",
+          "probe_type": "behavioral",
+          "detail": "Blob text/arrayBuffer + FileReader ok"
         },
         {
-          "probe_type": "capability",
-          "detail": "EME API missing",
-          "impact": "DRM streaming (Netflix, Disney+, Spotify, Prime Video, Apple TV+)",
-          "status": "FAIL",
-          "duration_ms": 0.0,
+          "id": "workers.dedicated_classic",
+          "category": "workers_concurrency",
           "severity": "P0",
+          "status": "PASS",
+          "impact": "Off-main-thread compute (Figma, VS Code Web, editors, crypto)",
+          "duration_ms": 2.4,
+          "probe_type": "behavioral",
+          "detail": "classic Worker round-trip ok"
+        },
+        {
+          "category": "workers_concurrency",
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "impact": "Modern ES-module Vite/Webpack bundled Web Workers",
+          "duration_ms": 3.3,
+          "severity": "P1",
+          "detail": "module Worker round-trip ok",
+          "id": "workers.dedicated_module"
+        },
+        {
+          "duration_ms": 2.0,
+          "impact": "Inline bundled workers (Monaco, PDF.js, Three.js, Vite)",
+          "status": "PASS",
+          "probe_type": "behavioral",
+          "detail": "Blob URL Worker ok",
+          "severity": "P0",
+          "id": "workers.blob_url",
+          "category": "workers_concurrency"
+        },
+        {
+          "probe_type": "behavioral",
+          "duration_ms": 5.6,
+          "category": "workers_concurrency",
+          "id": "workers.shared_worker",
+          "status": "PASS",
+          "impact": "Cross-tab shared SQLite/WebSocket coordinators",
+          "severity": "P1",
+          "detail": "SharedWorker round-trip ok"
+        },
+        {
+          "impact": "Off-thread 2D/WebGL rendering (maps, charts, video effects)",
+          "detail": "OffscreenCanvas 2D draw+read ok",
+          "duration_ms": 2.3,
+          "category": "workers_concurrency",
+          "probe_type": "behavioral",
+          "id": "workers.offscreen_canvas",
+          "severity": "P1",
+          "status": "PASS"
+        },
+        {
+          "detail": "h264=probably vp9=probably av1=probably opus=probably",
+          "severity": "P0",
+          "impact": "HTML5 video/audio playback (YouTube, X, news, podcasts)",
+          "probe_type": "behavioral",
+          "id": "media.html5_codecs_canplay",
+          "duration_ms": 1.2,
+          "category": "media_audio_drm",
+          "status": "PASS"
+        },
+        {
+          "impact": "Adaptive streaming (YouTube, Twitch, Vimeo, DASH/HLS.js)",
+          "status": "PASS",
+          "category": "media_audio_drm",
+          "severity": "P0",
+          "id": "media.mse_mediasource",
+          "duration_ms": 0.0,
+          "detail": "MediaSource h264=true vp9=true",
+          "probe_type": "behavioral"
+        },
+        {
+          "id": "media.managed_mediasource",
+          "category": "media_audio_drm",
+          "probe_type": "capability",
+          "duration_ms": 0.1,
+          "severity": "P2",
+          "status": "PASS",
+          "detail": "ManagedMediaSource present",
+          "impact": "Power-efficient streaming MSE (Safari/iOS)"
+        },
+        {
+          "category": "media_audio_drm",
+          "status": "PASS",
+          "probe_type": "behavioral",
+          "severity": "P0",
+          "detail": "OfflineAudioContext rendered peak=0.50",
+          "duration_ms": 2.4,
+          "id": "media.webaudio_offline_render",
+          "impact": "Web games, voice/meeting apps, DAWs, audio visualizers (silent OfflineAudioContext)"
+        },
+        {
+          "duration_ms": 0.0,
+          "id": "media.webaudio_worklet",
+          "status": "PARTIAL",
+          "impact": "Low-latency audio DSP & noise suppression (Discord, Meet, Zoom)",
+          "category": "media_audio_drm",
+          "probe_type": "capability",
+          "detail": "AudioContext present, AudioWorkletNode missing",
+          "severity": "P1"
+        },
+        {
+          "severity": "P1",
+          "category": "media_audio_drm",
+          "status": "FAIL",
+          "id": "media.webcodecs",
+          "probe_type": "capability",
+          "duration_ms": 0.0,
+          "detail": "WebCodecs missing",
+          "impact": "Browser video editors, low-latency cloud gaming & streaming"
+        },
+        {
+          "impact": "DRM streaming (Netflix, Disney+, Spotify, Prime Video, Apple TV+)",
+          "probe_type": "capability",
+          "severity": "P0",
+          "detail": "EME requestMediaKeySystemAccess + MediaKeys present",
+          "category": "media_audio_drm",
+          "status": "PASS",
           "id": "media.eme_api_surface",
-          "category": "media_audio_drm"
+          "duration_ms": 0.0
         },
         {
           "impact": "W3C baseline EME key-system handshake (`org.w3c.clearkey`)",
-          "category": "media_audio_drm",
-          "status": "FAIL",
-          "severity": "P1",
-          "duration_ms": 0.2,
+          "status": "PASS",
           "id": "media.eme_clearkey",
           "probe_type": "behavioral",
-          "detail": "exception: Unsupported keySystem"
-        },
-        {
-          "duration_ms": 0.0,
-          "severity": "P1",
-          "probe_type": "capability",
-          "detail": "std=true webkit=false",
           "category": "media_audio_drm",
-          "id": "media.picture_in_picture",
-          "status": "PASS",
-          "impact": "Floating video playback (YouTube, Meet, Twitch)"
+          "severity": "P1",
+          "detail": "ClearKey MediaKeys created",
+          "duration_ms": 0.3
         },
         {
-          "probe_type": "capability",
-          "duration_ms": 0.0,
-          "id": "media.mediarecorder",
-          "status": "FAIL",
+          "id": "media.picture_in_picture",
           "severity": "P1",
+          "probe_type": "capability",
+          "category": "media_audio_drm",
+          "status": "PASS",
+          "duration_ms": 0.0,
+          "impact": "Floating video playback (YouTube, Meet, Twitch)",
+          "detail": "std=true webkit=false"
+        },
+        {
+          "id": "media.mediarecorder",
           "detail": "missing",
           "category": "media_audio_drm",
+          "severity": "P1",
+          "probe_type": "capability",
+          "status": "FAIL",
+          "duration_ms": 0.0,
           "impact": "In-browser screen/voice recording (Loom, Slack clips, Discord)"
         },
         {
           "probe_type": "behavioral",
-          "category": "media_audio_drm",
           "status": "PASS",
-          "severity": "P1",
-          "id": "media.mediasession",
-          "duration_ms": 0.0,
+          "category": "media_audio_drm",
+          "duration_ms": 0.3,
+          "detail": "MediaSession metadata set",
           "impact": "OS media keys & Now Playing controls (macOS/Linux MPRIS)",
-          "detail": "MediaSession metadata set"
+          "severity": "P1",
+          "id": "media.mediasession"
         },
         {
-          "status": "PASS",
-          "category": "canvas2d_svg_fonts",
-          "id": "gfx2d.canvas_pixel_readback",
           "impact": "Charts, diagrams, PDF.js, Excalidraw, games",
           "duration_ms": 0.2,
-          "detail": "exact RGBA readback ok",
+          "category": "canvas2d_svg_fonts",
+          "status": "PASS",
+          "id": "gfx2d.canvas_pixel_readback",
           "severity": "P0",
-          "probe_type": "behavioral"
+          "probe_type": "behavioral",
+          "detail": "exact RGBA readback ok"
         },
         {
-          "category": "canvas2d_svg_fonts",
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "impact": "Modern Canvas UI kits & data visualization",
+          "severity": "P1",
           "id": "gfx2d.canvas_path2d_roundrect_conic",
-          "severity": "P1",
+          "status": "PASS",
+          "duration_ms": 0.3,
           "detail": "Path2D + roundRect + conicGradient ok",
-          "duration_ms": 0.1
+          "category": "canvas2d_svg_fonts",
+          "probe_type": "behavioral",
+          "impact": "Modern Canvas UI kits & data visualization"
         },
         {
+          "impact": "Async off-thread image decode for feeds, Figma, WebGL textures",
+          "probe_type": "behavioral",
+          "severity": "P0",
           "detail": "createImageBitmap 8x8 ok",
-          "severity": "P0",
           "duration_ms": 0.0,
-          "status": "PASS",
+          "category": "canvas2d_svg_fonts",
           "id": "gfx2d.create_image_bitmap",
-          "category": "canvas2d_svg_fonts",
-          "probe_type": "behavioral",
-          "impact": "Async off-thread image decode for feeds, Figma, WebGL textures"
+          "status": "PASS"
         },
         {
-          "status": "PASS",
-          "id": "gfx2d.svg_inline_getbbox",
-          "probe_type": "behavioral",
           "impact": "Icons, D3/Mermaid charts, diagrams, vector illustrations",
-          "category": "canvas2d_svg_fonts",
-          "detail": "SVG getBBox 30x20 ok",
-          "duration_ms": 0.1,
-          "severity": "P0"
-        },
-        {
-          "probe_type": "behavioral",
-          "status": "FAIL",
-          "impact": "SVG blur/glow/color effects",
-          "duration_ms": 0.0,
-          "detail": "SVG filter element unsupported",
-          "id": "gfx2d.svg_filters",
-          "severity": "P1",
-          "category": "canvas2d_svg_fonts"
-        },
-        {
-          "severity": "P2",
-          "detail": "SVG SMIL unsupported",
-          "status": "FAIL",
-          "id": "gfx2d.svg_smil",
-          "duration_ms": 0.1,
-          "category": "canvas2d_svg_fonts",
-          "probe_type": "capability",
-          "impact": "Declarative SVG <animate> spinners & vector graphics"
-        },
-        {
-          "detail": "FontFace + document.fonts.ready ok",
-          "id": "gfx2d.fontface_loading_api",
-          "probe_type": "behavioral",
-          "category": "canvas2d_svg_fonts",
-          "impact": "Web font loading, icon fonts, Figma/Google Docs typography",
-          "severity": "P0",
-          "duration_ms": 0.0,
-          "status": "PASS"
-        },
-        {
-          "id": "gfx2d.variable_fonts",
-          "probe_type": "capability",
-          "detail": "font-variation-settings supported",
-          "impact": "Modern variable typography (Inter, Geist, San Francisco)",
-          "category": "canvas2d_svg_fonts",
-          "severity": "P1",
-          "duration_ms": 0.0,
-          "status": "PASS"
-        },
-        {
+          "status": "PASS",
           "category": "canvas2d_svg_fonts",
           "probe_type": "behavioral",
-          "severity": "P1",
-          "detail": "ctx.filter missing",
-          "status": "FAIL",
-          "impact": "Canvas blur/drop-shadow rendering (image editors, games)",
-          "id": "gfx2d.canvas_filter",
-          "duration_ms": 0.1
-        },
-        {
-          "impact": "Maps (Mapbox/Google Maps), 3D previews, Three.js fallback",
-          "category": "graphics_webgl_webgpu",
-          "probe_type": "behavioral",
-          "id": "gfx3d.webgl1_draw_readpixels",
-          "duration_ms": 6.1,
+          "id": "gfx2d.svg_inline_getbbox",
           "severity": "P0",
-          "status": "PASS",
-          "detail": "WebGL1 clear+readPixels ok"
-        },
-        {
-          "detail": "WebGL2 VAO + GLSL ES 3.00 ok",
-          "status": "PASS",
-          "id": "gfx3d.webgl2_vao_glsl300",
-          "probe_type": "behavioral",
-          "category": "graphics_webgl_webgpu",
-          "severity": "P0",
-          "impact": "Figma, Google Earth, Three.js, Unity WebGL, Spline",
-          "duration_ms": 5.0
-        },
-        {
-          "severity": "P1",
-          "duration_ms": 6.5,
-          "impact": "HDR/float textures & instanced 3D rendering",
-          "detail": "exts=2 float=true",
-          "probe_type": "behavioral",
-          "id": "gfx3d.webgl_extensions",
-          "category": "graphics_webgl_webgpu",
-          "status": "PARTIAL"
-        },
-        {
-          "impact": "Next-gen GPU compute, WebLLM/ONNX-Web, Babylon/Three WebGPU",
-          "duration_ms": 0.0,
-          "status": "PASS",
-          "category": "graphics_webgl_webgpu",
-          "id": "gfx3d.webgpu_surface",
-          "severity": "P0",
-          "detail": "navigator.gpu exposed",
-          "probe_type": "capability"
-        },
-        {
-          "detail": "GPUAdapter acquired",
-          "id": "gfx3d.webgpu_adapter",
-          "impact": "WebGPU hardware adapter negotiation",
-          "duration_ms": 0.5,
-          "status": "PASS",
-          "severity": "P0",
-          "probe_type": "behavioral",
-          "category": "graphics_webgl_webgpu"
-        },
-        {
-          "impact": "End-to-end WGSL compute shader execution & GPU->CPU buffer readback",
-          "status": "PASS",
-          "severity": "P0",
-          "duration_ms": 2.9,
-          "id": "gfx3d.webgpu_compute_readback",
-          "category": "graphics_webgl_webgpu",
-          "probe_type": "behavioral",
-          "detail": "WGSL compute output=42"
-        },
-        {
-          "impact": "Worker-thread WebGL rendering (maps, 3D editors)",
-          "status": "PASS",
-          "duration_ms": 4.6,
-          "severity": "P1",
-          "detail": "OffscreenCanvas webgl2 ok",
-          "probe_type": "behavioral",
-          "id": "gfx3d.offscreen_webgl",
-          "category": "graphics_webgl_webgpu"
-        },
-        {
-          "category": "graphics_webgl_webgpu",
-          "status": "PASS",
-          "duration_ms": 4.5,
-          "impact": "Modern 3D engines using Uniform Buffer Objects",
-          "detail": "WebGL2 UBO bind+upload ok",
-          "probe_type": "behavioral",
-          "id": "gfx3d.webgl2_ubo",
-          "severity": "P1"
-        },
-        {
-          "severity": "P0",
-          "category": "realtime_networking",
-          "status": "PASS",
-          "impact": "Slack, Discord, GitHub live updates, trading/collab apps, HMR",
-          "probe_type": "behavioral",
-          "id": "net.websocket_echo",
-          "duration_ms": 1.6,
-          "detail": "live WebSocket echo='echo:ping'"
-        },
-        {
-          "severity": "P0",
-          "status": "PASS",
-          "impact": "AI chat streaming, live feeds, build logs (SSE)",
-          "category": "realtime_networking",
-          "id": "net.eventsource_sse",
-          "detail": "live EventSource='sse-ok'",
-          "probe_type": "behavioral",
-          "duration_ms": 0.7
-        },
-        {
-          "id": "net.webrtc_peerconnection",
-          "severity": "P0",
-          "category": "realtime_networking",
-          "detail": "RTCPeerConnection createOffer SDP ok",
-          "duration_ms": 30.2,
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "impact": "Google Meet, Discord voice/video, Zoom Web, Slack Huddles, Jitsi"
-        },
-        {
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "category": "realtime_networking",
-          "duration_ms": 189.5,
-          "detail": "loopback RTCDataChannel='rtc-ok'",
-          "id": "net.webrtc_datachannel_loopback",
-          "severity": "P0",
-          "impact": "End-to-end WebRTC ICE/SDP/SCTP peer data exchange"
-        },
-        {
-          "severity": "P0",
-          "impact": "Camera/microphone/screen capture API surface for video calls",
-          "probe_type": "capability",
-          "category": "realtime_networking",
-          "id": "net.media_devices",
-          "status": "PASS",
-          "detail": "getUserMedia + getDisplayMedia present",
-          "duration_ms": 0.2
-        },
-        {
-          "id": "net.webtransport",
-          "category": "realtime_networking",
-          "probe_type": "capability",
-          "impact": "HTTP/3 QUIC low-latency streams & datagrams",
-          "duration_ms": 0.1,
-          "status": "FAIL",
-          "severity": "P2",
-          "detail": "missing"
-        },
-        {
-          "detail": "sendBeacon queued",
-          "severity": "P1",
-          "impact": "Reliable unload analytics & session flush",
-          "probe_type": "behavioral",
-          "category": "realtime_networking",
-          "id": "net.send_beacon",
-          "status": "PASS",
-          "duration_ms": 0.4
-        },
-        {
-          "duration_ms": 2.4,
-          "severity": "P0",
-          "impact": "Legacy apps & upload progress bars (XMLHttpRequest)",
-          "status": "PASS",
-          "detail": "XHR arraybuffer bytes=23",
-          "probe_type": "behavioral",
-          "id": "net.xhr_arraybuffer",
-          "category": "realtime_networking"
-        },
-        {
-          "category": "security_input_a11y",
-          "probe_type": "behavioral",
-          "severity": "P0",
-          "impact": "XSS defense (Content-Security-Policy enforcement)",
-          "id": "sec.csp_inline_blocking",
-          "status": "PASS",
-          "duration_ms": 40.3,
-          "detail": "inline script blocked (violationEvent=true)"
-        },
-        {
-          "id": "sec.trusted_types",
           "duration_ms": 0.2,
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "category": "security_input_a11y",
-          "severity": "P2",
-          "detail": "TrustedTypes createPolicy ok",
-          "impact": "DOM XSS mitigation (Google Workspace, Gmail, YouTube)"
+          "detail": "SVG getBBox 30x20 ok"
         },
         {
-          "category": "security_input_a11y",
-          "detail": "isSecureContext=true on localhost",
-          "impact": "Secure Context gating on localhost/HTTPS (Crypto, SW, WebGPU, WebAuthn)",
-          "id": "sec.is_secure_context",
-          "probe_type": "behavioral",
+          "id": "gfx2d.svg_filters",
           "status": "PASS",
-          "severity": "P0",
+          "probe_type": "behavioral",
+          "detail": "SVGFEGaussianBlurElement ok",
+          "category": "canvas2d_svg_fonts",
+          "impact": "SVG blur/glow/color effects",
+          "severity": "P1",
           "duration_ms": 0.0
         },
         {
-          "id": "sec.permissions_api",
-          "impact": "Pre-flight permission status checks (camera, mic, clipboard, notifications)",
+          "category": "canvas2d_svg_fonts",
+          "status": "FAIL",
+          "severity": "P2",
+          "probe_type": "capability",
+          "detail": "SVG SMIL unsupported",
+          "duration_ms": 0.0,
+          "impact": "Declarative SVG <animate> spinners & vector graphics",
+          "id": "gfx2d.svg_smil"
+        },
+        {
+          "category": "canvas2d_svg_fonts",
+          "status": "PASS",
+          "severity": "P0",
+          "probe_type": "behavioral",
+          "id": "gfx2d.fontface_loading_api",
+          "duration_ms": 0.0,
+          "impact": "Web font loading, icon fonts, Figma/Google Docs typography",
+          "detail": "FontFace + document.fonts.ready ok"
+        },
+        {
+          "impact": "Modern variable typography (Inter, Geist, San Francisco)",
+          "category": "canvas2d_svg_fonts",
+          "id": "gfx2d.variable_fonts",
+          "severity": "P1",
+          "detail": "font-variation-settings supported",
+          "status": "PASS",
+          "probe_type": "capability",
+          "duration_ms": 0.1
+        },
+        {
+          "impact": "Canvas blur/drop-shadow rendering (image editors, games)",
+          "category": "canvas2d_svg_fonts",
+          "status": "PASS",
+          "probe_type": "behavioral",
+          "severity": "P1",
+          "duration_ms": 0.0,
+          "detail": "ctx.filter='blur(2px)'",
+          "id": "gfx2d.canvas_filter"
+        },
+        {
+          "impact": "Maps (Mapbox/Google Maps), 3D previews, Three.js fallback",
+          "status": "PASS",
+          "detail": "WebGL1 clear+readPixels ok",
+          "severity": "P0",
+          "category": "graphics_webgl_webgpu",
+          "duration_ms": 8.3,
+          "id": "gfx3d.webgl1_draw_readpixels",
+          "probe_type": "behavioral"
+        },
+        {
+          "category": "graphics_webgl_webgpu",
+          "status": "PASS",
+          "id": "gfx3d.webgl2_vao_glsl300",
+          "probe_type": "behavioral",
+          "detail": "WebGL2 VAO + GLSL ES 3.00 ok",
+          "impact": "Figma, Google Earth, Three.js, Unity WebGL, Spline",
+          "severity": "P0",
+          "duration_ms": 9.0
+        },
+        {
+          "detail": "9 exts, EXT_color_buffer_float ok",
+          "probe_type": "behavioral",
+          "duration_ms": 5.2,
+          "status": "PASS",
+          "severity": "P1",
+          "id": "gfx3d.webgl_extensions",
+          "category": "graphics_webgl_webgpu",
+          "impact": "HDR/float textures & instanced 3D rendering"
+        },
+        {
+          "category": "graphics_webgl_webgpu",
+          "impact": "Next-gen GPU compute, WebLLM/ONNX-Web, Babylon/Three WebGPU",
+          "duration_ms": 0.0,
+          "status": "PASS",
+          "probe_type": "capability",
+          "severity": "P0",
+          "detail": "navigator.gpu exposed",
+          "id": "gfx3d.webgpu_surface"
+        },
+        {
+          "impact": "WebGPU hardware adapter negotiation",
+          "detail": "GPUAdapter acquired",
+          "id": "gfx3d.webgpu_adapter",
+          "duration_ms": 2.3,
+          "category": "graphics_webgl_webgpu",
+          "severity": "P0",
+          "status": "PASS",
+          "probe_type": "behavioral"
+        },
+        {
+          "id": "gfx3d.webgpu_compute_readback",
+          "severity": "P0",
+          "detail": "WGSL compute output=42",
+          "duration_ms": 5.3,
+          "impact": "End-to-end WGSL compute shader execution & GPU->CPU buffer readback",
+          "status": "PASS",
+          "category": "graphics_webgl_webgpu",
+          "probe_type": "behavioral"
+        },
+        {
+          "duration_ms": 4.1,
+          "impact": "Worker-thread WebGL rendering (maps, 3D editors)",
+          "detail": "OffscreenCanvas webgl2 ok",
+          "category": "graphics_webgl_webgpu",
+          "id": "gfx3d.offscreen_webgl",
           "severity": "P1",
           "probe_type": "behavioral",
-          "detail": "notifications.state=prompt",
-          "duration_ms": 0.2,
-          "category": "security_input_a11y",
           "status": "PASS"
         },
         {
-          "status": "PASS",
-          "id": "sec.webauthn_passkeys",
-          "category": "security_input_a11y",
-          "probe_type": "capability",
-          "duration_ms": 0.1,
-          "severity": "P0",
-          "impact": "Passkeys & hardware security keys (GitHub, Google, Apple, 1Password, banking)",
-          "detail": "PublicKeyCredential present (platformAuth=true)"
-        },
-        {
-          "status": "PASS",
-          "duration_ms": 0.0,
-          "detail": "Element.setHTML present",
-          "impact": "Built-in HTML Sanitizer API (`Element.prototype.setHTML`)",
-          "category": "security_input_a11y",
-          "severity": "P2",
-          "probe_type": "capability",
-          "id": "sec.sanitizer_sethtml"
-        },
-        {
-          "detail": "script.integrity supported",
-          "id": "sec.sri_integrity_attr",
-          "category": "security_input_a11y",
-          "probe_type": "capability",
-          "status": "PASS",
-          "severity": "P1",
-          "duration_ms": 0.1,
-          "impact": "Subresource Integrity (`<script integrity=...>`) "
-        },
-        {
-          "status": "PASS",
-          "impact": "Privacy-preserving referrer trimming on links/fetch",
-          "id": "sec.referrer_policy_attr",
-          "detail": "referrerPolicy reflects",
-          "duration_ms": 0.1,
-          "category": "security_input_a11y",
+          "detail": "WebGL2 UBO bind+upload ok",
+          "duration_ms": 4.1,
+          "impact": "Modern 3D engines using Uniform Buffer Objects",
+          "id": "gfx3d.webgl2_ubo",
           "probe_type": "behavioral",
+          "category": "graphics_webgl_webgpu",
+          "status": "PASS",
           "severity": "P1"
         },
         {
           "probe_type": "behavioral",
           "status": "PASS",
-          "severity": "P0",
-          "detail": "PointerEvent constructed",
-          "impact": "Unified mouse/pen/trackpad/touch drag & canvas interactions (Figma, Miro, maps)",
-          "category": "security_input_a11y",
-          "duration_ms": 0.3,
-          "id": "input.pointer_events"
-        },
-        {
-          "id": "input.wheel_event",
-          "impact": "Smooth trackpad scroll & pinch-zoom canvas controls",
-          "category": "security_input_a11y",
-          "probe_type": "behavioral",
-          "status": "PASS",
-          "detail": "WheelEvent ok",
-          "duration_ms": 0.2,
+          "impact": "Slack, Discord, GitHub live updates, trading/collab apps, HMR",
+          "id": "net.websocket_echo",
+          "detail": "live WebSocket echo='echo:ping'",
+          "duration_ms": 2.0,
+          "category": "realtime_networking",
           "severity": "P0"
         },
         {
-          "detail": "clipboard writeText/readText + ClipboardItem present",
+          "impact": "AI chat streaming, live feeds, build logs (SSE)",
+          "duration_ms": 0.5,
+          "id": "net.eventsource_sse",
           "status": "PASS",
-          "category": "security_input_a11y",
-          "probe_type": "capability",
-          "impact": "Copy-code buttons, Figma/Docs/Notion rich copy & paste",
-          "duration_ms": 0.1,
-          "severity": "P0",
-          "id": "input.async_clipboard_api"
-        },
-        {
-          "id": "input.fullscreen_api",
-          "detail": "std=true webkit=false",
-          "impact": "Video players, presentations, cloud games",
-          "status": "PASS",
-          "duration_ms": 0.1,
-          "severity": "P0",
-          "category": "security_input_a11y",
-          "probe_type": "capability"
-        },
-        {
-          "impact": "Pinch-zoom & floating toolbar positioning",
-          "category": "security_input_a11y",
-          "status": "PASS",
-          "detail": "visualViewport=1280x676",
-          "duration_ms": 0.0,
           "probe_type": "behavioral",
-          "severity": "P1",
-          "id": "input.visual_viewport"
+          "severity": "P0",
+          "detail": "live EventSource='sse-ok'",
+          "category": "realtime_networking"
         },
         {
-          "impact": "Modern SPA History replacement (`window.navigation`)",
-          "id": "input.navigation_api",
+          "probe_type": "behavioral",
+          "impact": "Google Meet, Discord voice/video, Zoom Web, Slack Huddles, Jitsi",
+          "status": "PASS",
+          "detail": "RTCPeerConnection createOffer SDP ok",
+          "category": "realtime_networking",
+          "duration_ms": 29.8,
+          "id": "net.webrtc_peerconnection",
+          "severity": "P0"
+        },
+        {
+          "severity": "P0",
+          "category": "realtime_networking",
+          "duration_ms": 186.2,
+          "impact": "End-to-end WebRTC ICE/SDP/SCTP peer data exchange",
+          "probe_type": "behavioral",
+          "id": "net.webrtc_datachannel_loopback",
+          "status": "PASS",
+          "detail": "loopback RTCDataChannel='rtc-ok'"
+        },
+        {
+          "status": "PASS",
+          "severity": "P0",
+          "category": "realtime_networking",
+          "id": "net.media_devices",
+          "detail": "getUserMedia + getDisplayMedia present",
+          "probe_type": "capability",
+          "duration_ms": 0.0,
+          "impact": "Camera/microphone/screen capture API surface for video calls"
+        },
+        {
           "duration_ms": 0.1,
           "status": "FAIL",
-          "severity": "P2",
-          "category": "security_input_a11y",
+          "impact": "HTTP/3 QUIC low-latency streams & datagrams",
+          "detail": "missing",
           "probe_type": "capability",
-          "detail": "missing"
+          "severity": "P2",
+          "id": "net.webtransport",
+          "category": "realtime_networking"
         },
         {
-          "id": "a11y.aria_reflection",
-          "probe_type": "behavioral",
-          "impact": "Screen readers, VoiceOver/AT-SPI & accessible web components (ARIA reflection)",
+          "category": "realtime_networking",
           "status": "PASS",
+          "severity": "P1",
+          "probe_type": "behavioral",
+          "id": "net.send_beacon",
+          "duration_ms": 0.2,
+          "impact": "Reliable unload analytics & session flush",
+          "detail": "sendBeacon queued"
+        },
+        {
+          "severity": "P0",
+          "category": "realtime_networking",
+          "impact": "Legacy apps & upload progress bars (XMLHttpRequest)",
+          "id": "net.xhr_arraybuffer",
+          "probe_type": "behavioral",
+          "detail": "XHR arraybuffer bytes=23",
+          "status": "PASS",
+          "duration_ms": 1.1
+        },
+        {
+          "duration_ms": 40.8,
+          "id": "sec.csp_inline_blocking",
+          "detail": "inline script blocked (violationEvent=true)",
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "severity": "P0",
+          "category": "security_input_a11y",
+          "impact": "XSS defense (Content-Security-Policy enforcement)"
+        },
+        {
+          "probe_type": "behavioral",
+          "detail": "TrustedTypes createPolicy ok",
+          "severity": "P2",
+          "status": "PASS",
+          "category": "security_input_a11y",
+          "impact": "DOM XSS mitigation (Google Workspace, Gmail, YouTube)",
+          "duration_ms": 0.1,
+          "id": "sec.trusted_types"
+        },
+        {
+          "id": "sec.is_secure_context",
+          "category": "security_input_a11y",
+          "probe_type": "behavioral",
+          "detail": "isSecureContext=true on localhost",
+          "status": "PASS",
+          "impact": "Secure Context gating on localhost/HTTPS (Crypto, SW, WebGPU, WebAuthn)",
+          "severity": "P0",
+          "duration_ms": 0.1
+        },
+        {
+          "id": "sec.permissions_api",
+          "detail": "notifications.state=prompt",
+          "category": "security_input_a11y",
+          "probe_type": "behavioral",
+          "duration_ms": 0.1,
+          "severity": "P1",
+          "status": "PASS",
+          "impact": "Pre-flight permission status checks (camera, mic, clipboard, notifications)"
+        },
+        {
+          "status": "PASS",
+          "detail": "PublicKeyCredential present (platformAuth=true)",
+          "category": "security_input_a11y",
+          "id": "sec.webauthn_passkeys",
+          "probe_type": "capability",
+          "duration_ms": 0.0,
+          "impact": "Passkeys & hardware security keys (GitHub, Google, Apple, 1Password, banking)",
+          "severity": "P0"
+        },
+        {
+          "id": "sec.sanitizer_sethtml",
+          "severity": "P2",
+          "duration_ms": 0.1,
+          "probe_type": "capability",
+          "impact": "Built-in HTML Sanitizer API (`Element.prototype.setHTML`)",
+          "category": "security_input_a11y",
+          "status": "PASS",
+          "detail": "Element.setHTML present"
+        },
+        {
+          "detail": "script.integrity supported",
+          "probe_type": "capability",
+          "category": "security_input_a11y",
+          "id": "sec.sri_integrity_attr",
+          "impact": "Subresource Integrity (`<script integrity=...>`) ",
+          "severity": "P1",
+          "status": "PASS",
+          "duration_ms": 0.0
+        },
+        {
+          "category": "security_input_a11y",
+          "id": "sec.referrer_policy_attr",
+          "probe_type": "behavioral",
+          "impact": "Privacy-preserving referrer trimming on links/fetch",
+          "detail": "referrerPolicy reflects",
+          "status": "PASS",
+          "duration_ms": 0.1,
+          "severity": "P1"
+        },
+        {
+          "detail": "PointerEvent constructed",
+          "category": "security_input_a11y",
+          "probe_type": "behavioral",
+          "duration_ms": 0.2,
+          "id": "input.pointer_events",
+          "status": "PASS",
+          "impact": "Unified mouse/pen/trackpad/touch drag & canvas interactions (Figma, Miro, maps)",
+          "severity": "P0"
+        },
+        {
+          "detail": "WheelEvent ok",
+          "category": "security_input_a11y",
+          "id": "input.wheel_event",
+          "status": "PASS",
+          "probe_type": "behavioral",
+          "severity": "P0",
+          "impact": "Smooth trackpad scroll & pinch-zoom canvas controls",
+          "duration_ms": 0.0
+        },
+        {
+          "impact": "Copy-code buttons, Figma/Docs/Notion rich copy & paste",
+          "duration_ms": 0.1,
+          "probe_type": "capability",
+          "detail": "clipboard writeText/readText + ClipboardItem present",
+          "id": "input.async_clipboard_api",
+          "status": "PASS",
+          "category": "security_input_a11y",
+          "severity": "P0"
+        },
+        {
+          "probe_type": "capability",
+          "impact": "Video players, presentations, cloud games",
+          "detail": "std=true webkit=false",
+          "id": "input.fullscreen_api",
+          "category": "security_input_a11y",
+          "severity": "P0",
+          "duration_ms": 0.1,
+          "status": "PASS"
+        },
+        {
+          "severity": "P1",
+          "id": "input.visual_viewport",
+          "status": "PASS",
+          "duration_ms": 0.1,
+          "detail": "visualViewport=1280x676",
+          "probe_type": "behavioral",
+          "category": "security_input_a11y",
+          "impact": "Pinch-zoom & floating toolbar positioning"
+        },
+        {
+          "severity": "P2",
+          "id": "input.navigation_api",
+          "impact": "Modern SPA History replacement (`window.navigation`)",
+          "category": "security_input_a11y",
+          "detail": "missing",
+          "duration_ms": 0.0,
+          "probe_type": "capability",
+          "status": "FAIL"
+        },
+        {
           "detail": "role + ariaLabel reflection ok",
           "severity": "P1",
-          "duration_ms": 0.0,
-          "category": "security_input_a11y"
-        },
-        {
-          "detail": "add(2,3)=5",
-          "severity": "P0",
-          "id": "wasm.core_mvp",
-          "duration_ms": 1.3,
-          "category": "wasm",
-          "status": "PASS",
+          "id": "a11y.aria_reflection",
+          "duration_ms": 0.1,
           "probe_type": "behavioral",
-          "impact": "All WebAssembly apps (Figma, Photoshop Web, games, codecs)"
+          "category": "security_input_a11y",
+          "impact": "Screen readers, VoiceOver/AT-SPI & accessible web components (ARIA reflection)",
+          "status": "PASS"
         },
         {
+          "id": "wasm.core_mvp",
+          "impact": "All WebAssembly apps (Figma, Photoshop Web, games, codecs)",
+          "category": "wasm",
           "severity": "P0",
-          "id": "wasm.instantiate_streaming",
+          "probe_type": "behavioral",
+          "duration_ms": 1.6,
+          "status": "PASS",
+          "detail": "add(2,3)=5"
+        },
+        {
           "status": "PASS",
           "detail": "streaming add(20,22)=42",
-          "impact": "Fast streaming compilation of large .wasm bundles",
+          "duration_ms": 1.3,
           "category": "wasm",
-          "duration_ms": 2.4,
-          "probe_type": "behavioral"
+          "id": "wasm.instantiate_streaming",
+          "severity": "P0",
+          "probe_type": "behavioral",
+          "impact": "Fast streaming compilation of large .wasm bundles"
         },
         {
-          "duration_ms": 0.4,
-          "category": "wasm",
-          "detail": "i64 add(10n,32n)=42n",
           "impact": "Rust/Go/C++ 64-bit integer interop (wasm-bindgen, SQLite-WASM)",
-          "severity": "P0",
           "id": "wasm.bigint_i64",
+          "severity": "P0",
+          "detail": "i64 add(10n,32n)=42n",
           "status": "PASS",
-          "probe_type": "behavioral"
+          "category": "wasm",
+          "probe_type": "behavioral",
+          "duration_ms": 0.2
         },
         {
-          "category": "wasm",
-          "severity": "P1",
-          "duration_ms": 0.3,
+          "duration_ms": 0.2,
           "detail": "multi-value [7,9] ok",
-          "status": "PASS",
+          "impact": "Modern LLVM/Rust multi-return ABI",
           "probe_type": "behavioral",
+          "status": "PASS",
+          "severity": "P1",
           "id": "wasm.multi_value",
-          "impact": "Modern LLVM/Rust multi-return ABI"
-        },
-        {
-          "probe_type": "behavioral",
-          "duration_ms": 0.3,
-          "status": "PASS",
-          "severity": "P0",
-          "category": "wasm",
-          "id": "wasm.bulk_memory",
-          "impact": "Modern Rust/Emscripten memcpy/memset compiled modules",
-          "detail": "memory.fill -> 42 ok"
-        },
-        {
-          "duration_ms": 0.3,
-          "probe_type": "behavioral",
-          "detail": "externref identity preserved",
-          "category": "wasm",
-          "severity": "P0",
-          "id": "wasm.reference_types",
-          "status": "PASS",
-          "impact": "wasm-bindgen externref JS-object passing without table glue"
-        },
-        {
-          "probe_type": "behavioral",
-          "category": "wasm",
-          "impact": "C++/Emscripten/Kotlin zero-overhead WASM exceptions",
-          "duration_ms": 0.2,
-          "severity": "P1",
-          "id": "wasm.exception_handling",
-          "status": "PASS",
-          "detail": "Tag + Exception ok"
-        },
-        {
-          "detail": "i32x4.add -> 42 ok",
-          "status": "PASS",
-          "category": "wasm",
-          "severity": "P0",
-          "impact": "In-browser ML/codecs/image editors/games (v128 SIMD)",
-          "id": "wasm.simd_128",
-          "duration_ms": 0.2,
-          "probe_type": "behavioral"
-        },
-        {
-          "severity": "P1",
-          "id": "wasm.gc",
-          "duration_ms": 0.3,
-          "probe_type": "behavioral",
-          "detail": "struct.new + struct.get -> 42 ok",
-          "impact": "Dart/Flutter Web, Kotlin/Wasm, Java/Wasm GC-managed modules",
-          "status": "PASS",
           "category": "wasm"
         },
         {
-          "severity": "P2",
-          "id": "wasm.jspi",
+          "severity": "P0",
+          "duration_ms": 0.2,
+          "impact": "Modern Rust/Emscripten memcpy/memset compiled modules",
+          "probe_type": "behavioral",
+          "detail": "memory.fill -> 42 ok",
+          "status": "PASS",
+          "id": "wasm.bulk_memory",
+          "category": "wasm"
+        },
+        {
+          "probe_type": "behavioral",
+          "impact": "wasm-bindgen externref JS-object passing without table glue",
+          "status": "PASS",
+          "detail": "externref identity preserved",
+          "id": "wasm.reference_types",
+          "duration_ms": 0.2,
           "category": "wasm",
+          "severity": "P0"
+        },
+        {
+          "category": "wasm",
+          "severity": "P1",
+          "status": "PASS",
+          "probe_type": "behavioral",
+          "duration_ms": 0.1,
+          "id": "wasm.exception_handling",
+          "detail": "Tag + Exception ok",
+          "impact": "C++/Emscripten/Kotlin zero-overhead WASM exceptions"
+        },
+        {
+          "duration_ms": 0.1,
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "impact": "In-browser ML/codecs/image editors/games (v128 SIMD)",
+          "id": "wasm.simd_128",
+          "category": "wasm",
+          "detail": "i32x4.add -> 42 ok",
+          "severity": "P0"
+        },
+        {
+          "severity": "P1",
+          "probe_type": "behavioral",
+          "status": "PASS",
+          "duration_ms": 0.3,
+          "id": "wasm.gc",
+          "detail": "struct.new + struct.get -> 42 ok",
+          "impact": "Dart/Flutter Web, Kotlin/Wasm, Java/Wasm GC-managed modules",
+          "category": "wasm"
+        },
+        {
           "probe_type": "capability",
+          "category": "wasm",
+          "severity": "P2",
+          "impact": "Async stack-switching JS Promise Integration (emerging 2025/2026)",
+          "status": "PASS",
           "detail": "WebAssembly.Suspending + promising present",
           "duration_ms": 0.0,
-          "status": "PASS",
-          "impact": "Async stack-switching JS Promise Integration (emerging 2025/2026)"
+          "id": "wasm.jspi"
         },
         {
-          "category": "security_input_a11y",
           "probe_type": "behavioral",
+          "severity": "P0",
+          "impact": "Cross-Origin Isolation (COOP/COEP) gating SharedArrayBuffer & high-res timers",
           "detail": "crossOriginIsolated=true under COOP+COEP",
-          "status": "PASS",
-          "duration_ms": 0.4,
+          "category": "security_input_a11y",
+          "duration_ms": 0.2,
           "id": "sec.coop_coep_isolation",
-          "severity": "P0",
-          "impact": "Cross-Origin Isolation (COOP/COEP) gating SharedArrayBuffer & high-res timers"
+          "status": "PASS"
         },
         {
+          "status": "PASS",
           "impact": "Multi-threaded web apps (Zoom Web, Photoshop, FFmpeg.wasm, WebContainers)",
-          "probe_type": "behavioral",
-          "duration_ms": 0.0,
-          "category": "workers_concurrency",
-          "detail": "crossOriginIsolated=true",
           "severity": "P0",
+          "category": "workers_concurrency",
           "id": "workers.cross_origin_isolated",
-          "status": "PASS"
+          "probe_type": "behavioral",
+          "detail": "crossOriginIsolated=true",
+          "duration_ms": 0.0
         },
         {
-          "category": "workers_concurrency",
-          "severity": "P0",
-          "status": "PASS",
-          "impact": "Shared-memory multithreading (FFmpeg.wasm, StackBlitz WebContainers, Figma, Zoom)",
           "probe_type": "behavioral",
-          "id": "workers.shared_array_buffer",
+          "status": "PASS",
           "detail": "SharedArrayBuffer 16B ok",
-          "duration_ms": 0.1
-        },
-        {
-          "impact": "Lock-free synchronization across Web Workers",
-          "status": "PASS",
+          "severity": "P0",
           "category": "workers_concurrency",
-          "severity": "P0",
-          "id": "workers.atomics_ops",
-          "probe_type": "behavioral",
-          "detail": "Atomics store/add/load/CAS ok",
-          "duration_ms": 0.1
+          "impact": "Shared-memory multithreading (FFmpeg.wasm, StackBlitz WebContainers, Figma, Zoom)",
+          "duration_ms": 0.1,
+          "id": "workers.shared_array_buffer"
         },
         {
-          "duration_ms": 1.5,
-          "severity": "P0",
-          "detail": "WASM shared memory + i32.atomic.rmw.add ok",
-          "id": "wasm.threads_shared_memory",
+          "status": "PASS",
+          "detail": "Atomics store/add/load/CAS ok",
+          "impact": "Lock-free synchronization across Web Workers",
+          "category": "workers_concurrency",
+          "duration_ms": 0.1,
           "probe_type": "behavioral",
+          "severity": "P0",
+          "id": "workers.atomics_ops"
+        },
+        {
+          "duration_ms": 1.2,
           "category": "wasm",
-          "impact": "Multi-threaded Rust/C++ WASM (pthreads, FFmpeg.wasm, Photoshop Web, ONNX)",
-          "status": "PASS"
+          "severity": "P0",
+          "probe_type": "behavioral",
+          "id": "wasm.threads_shared_memory",
+          "detail": "WASM shared memory + i32.atomic.rmw.add ok",
+          "status": "PASS",
+          "impact": "Multi-threaded Rust/C++ WASM (pthreads, FFmpeg.wasm, Photoshop Web, ONNX)"
         }
       ]
     },

@@ -18,6 +18,7 @@ FIRST_PARTY_CRATES: Set[str] = {
     "browser-core",
     "browser-ipc",
     "browser-shell",
+    "cdm-host",
     "credential-keepassxc",
     "engine-host",
     "ml-filter",

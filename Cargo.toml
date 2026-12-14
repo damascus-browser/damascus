@@ -8,6 +8,7 @@ members = [
     "crates/privacy-broker",
     "crates/credential-keepassxc",
     "crates/agent-control",
+    "crates/cdm-host",
     "crates/ml-filter",
     "crates/plugin-forge",
     "crates/userscript-engine",
@@ -37,6 +38,7 @@ browser-ipc = { path = "crates/browser-ipc" }
 privacy-broker = { path = "crates/privacy-broker" }
 credential-keepassxc = { path = "crates/credential-keepassxc" }
 agent-control = { path = "crates/agent-control" }
+cdm-host = { path = "crates/cdm-host" }
 ml-filter = { path = "crates/ml-filter" }
 plugin-forge = { path = "crates/plugin-forge" }
 userscript-engine = { path = "crates/userscript-engine" }

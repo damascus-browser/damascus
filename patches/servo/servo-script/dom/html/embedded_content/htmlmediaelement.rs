@@ -83,6 +83,7 @@ use crate::dom::html::htmlaudioelement::HTMLAudioElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlsourceelement::HTMLSourceElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+use crate::dom::media::mediakeys::MediaKeys;
 use crate::dom::media::mediasource::MediaSource;
 use crate::dom::mediaerror::MediaError;
 use crate::dom::mediafragmentparser::MediaFragmentParser;
@@ -300,6 +301,8 @@ pub(crate) struct HTMLMediaElement {
     mse_player_ready: Cell<bool>,
     /// True when `MediaSource.endOfStream()` was called before all queued chunks drained.
     mse_eos_pending: Cell<bool>,
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
+    media_keys: MutNullableDom<MediaKeys>,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
@@ -473,6 +476,7 @@ impl HTMLMediaElement {
             mse_pending_chunks: DomRefCell::new(VecDeque::new()),
             mse_player_ready: Cell::new(false),
             mse_eos_pending: Cell::new(false),
+            media_keys: Default::default(),
         }
     }
 
@@ -3796,6 +3800,29 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         // Step 5. Return the new TextTrack object.
         DomRoot::from_ref(&track)
     }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
+    fn GetMediaKeys(&self) -> Option<DomRoot<MediaKeys>> {
+        self.media_keys.get()
+    }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-setmediakeys>
+    fn SetMediaKeys(
+        &self,
+        cx: &mut CurrentRealm,
+        media_keys: Option<&MediaKeys>,
+    ) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        self.media_keys.set(media_keys);
+        promise.resolve_native(cx, &());
+        promise
+    }
+
+    // https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-onencrypted
+    event_handler!(encrypted, GetOnencrypted, SetOnencrypted);
+
+    // https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-onwaitingforkey
+    event_handler!(waitingforkey, GetOnwaitingforkey, SetOnwaitingforkey);
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-volume>
     fn GetVolume(&self) -> Fallible<Finite<f64>> {

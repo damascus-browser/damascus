@@ -95,8 +95,8 @@ impl CopilotProviderOption {
     pub const fn credential_ref(self) -> &'static str {
         match self {
             Self::LocalOllama => "loopback://127.0.0.1:11434 (no secret required)",
-            Self::ByokHttps => "dev-pass:projects/rustinet-explorer/llm/byok-api-key",
-            Self::AcpCli => "keychain:org.rustinet-explorer.acp-cli (sandboxed subprocess)",
+            Self::ByokHttps => "dev-pass:projects/damascus/llm/byok-api-key",
+            Self::AcpCli => "keychain:org.damascus-browser.acp-cli (sandboxed subprocess)",
         }
     }
 
@@ -583,7 +583,7 @@ where
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Rustinet Co-Pilot"))
+                        .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Damascus Co-Pilot"))
                         .child(xs_muted("Chrome-local · MCP-isolated · Zero idle overhead", p)),
                 )
                 .child(action_btn("copilot-close-btn", "Close", false, p, h.on_close)),

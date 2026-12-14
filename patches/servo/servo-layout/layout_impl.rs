@@ -556,6 +556,7 @@ impl Layout for LayoutThread {
             );
 
             if script::targeted_style_query_active() &&
+                !script::layout_dom::has_query_containers() &&
                 pseudo.is_none() &&
                 self.have_added_user_agent_stylesheets &&
                 !self.device_has_changed &&
@@ -1405,161 +1406,190 @@ impl LayoutThread {
             .restyle
             .as_ref()
             .expect("Should not get here if there is not restyle.");
-
-        let recalc_style_traversal;
-        let dirty_root;
-        {
-            let _span = profile_traits::trace_span!("Styling").entered();
-
-            let original_dirty_root = unsafe {
-                ServoLayoutNode::new(&restyle.dirty_root.unwrap())
-                    .as_element()
-                    .unwrap()
-                    .dangerous_style_element()
-            };
-
-            recalc_style_traversal = RecalcStyle::new(&layout_context);
-            let token = {
-                let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
-                    &recalc_style_traversal,
-                );
-                RecalcStyle::pre_traverse(original_dirty_root, shared)
-            };
-
-            if !token.should_traverse() {
-                layout_context.style_context.stylist.rule_tree().maybe_gc();
-                return Default::default();
-            }
-
-            dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
-        }
+        let initial_dirty_root = unsafe {
+            ServoLayoutNode::new(&restyle.dirty_root.unwrap())
+                .as_element()
+                .unwrap()
+                .dangerous_style_element()
+        };
 
         let root_node = root_element.as_node();
-        let damage_from_environment = if device_has_changed {
-            LayoutDamage::Relayout
-        } else {
-            LayoutDamage::empty()
-        };
+        let mut ran_layout = false;
 
-        let mut box_tree = self.box_tree.borrow_mut();
-        let mut layout_roots = Vec::new();
-        let damage = {
-            let box_tree = &mut *box_tree;
-            let mut compute_damage_and_build_box_tree = || {
-                compute_damage_and_rebuild_box_tree(
-                    box_tree,
-                    &layout_context,
-                    dirty_root.layout_node(),
-                    root_node,
-                    damage_from_environment,
-                    &mut layout_roots,
-                )
+        for container_query_pass in 0..2 {
+            let recalc_style_traversal;
+            let dirty_root;
+            {
+                let _span = profile_traits::trace_span!("Styling").entered();
+
+                let pass_dirty_root = if container_query_pass == 0 {
+                    initial_dirty_root
+                } else {
+                    dangerous_root_element
+                };
+
+                recalc_style_traversal = RecalcStyle::new(&layout_context);
+                let token = {
+                    let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
+                        &recalc_style_traversal,
+                    );
+                    RecalcStyle::pre_traverse(pass_dirty_root, shared)
+                };
+
+                if !token.should_traverse() {
+                    if container_query_pass == 0 {
+                        layout_context.style_context.stylist.rule_tree().maybe_gc();
+                        return Default::default();
+                    }
+                    break;
+                }
+
+                dirty_root =
+                    driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
+            }
+
+            let damage_from_environment = if device_has_changed {
+                LayoutDamage::Relayout
+            } else {
+                LayoutDamage::empty()
             };
 
-            if let Some(pool) = rayon_pool {
-                pool.install(compute_damage_and_build_box_tree)
-            } else {
-                compute_damage_and_build_box_tree()
+            let mut box_tree = self.box_tree.borrow_mut();
+            let mut layout_roots = Vec::new();
+            let damage = {
+                let box_tree = &mut *box_tree;
+                let mut compute_damage_and_build_box_tree = || {
+                    compute_damage_and_rebuild_box_tree(
+                        box_tree,
+                        &layout_context,
+                        dirty_root.layout_node(),
+                        root_node,
+                        damage_from_environment,
+                        &mut layout_roots,
+                    )
+                };
+
+                if let Some(pool) = rayon_pool {
+                    pool.install(compute_damage_and_build_box_tree)
+                } else {
+                    compute_damage_and_build_box_tree()
+                }
+            };
+
+            if damage.contains(LayoutDamage::RebuildStackingContextTree) {
+                self.need_new_stacking_context_tree.set(true);
             }
-        };
-
-        if damage.contains(LayoutDamage::RebuildStackingContextTree) {
-            self.need_new_stacking_context_tree.set(true);
-        }
-        if damage.contains(LayoutDamage::Repaint) {
-            self.need_new_display_list.set(true);
-        }
-
-        let mut insert_accessibility_damage_if_necessary = |node: ServoLayoutNode<'dom>| {
-            if let Some(map) = accessibility_damage.as_mut() {
-                map.entry(node.opaque())
-                    .or_insert((node, AccessibilityDamage::empty()))
-                    .1
-                    .insert(AccessibilityDamage::Layout);
-            }
-        };
-
-        if !damage.contains(LayoutDamage::Relayout) {
-            if damage.contains(LayoutDamage::RecalculateOverflow) {
-                assert!(self.need_new_display_list.get());
-                assert!(self.need_new_stacking_context_tree.get());
-                self.fragment_tree
-                    .borrow()
-                    .as_ref()
-                    .expect("Should always have a FragmentTree when layout unnecessary")
-                    .clear_scrollable_overflow();
+            if damage.contains(LayoutDamage::Repaint) {
+                self.need_new_display_list.set(true);
             }
 
-            if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
-                layout_context.style_context.stylist.rule_tree().maybe_gc();
-                return (
-                    ReflowPhasesRun::empty(),
-                    IFrameSizes::default(),
-                    stylist_update.changed_web_fonts,
+            let mut insert_accessibility_damage_if_necessary = |node: ServoLayoutNode<'dom>| {
+                if let Some(map) = accessibility_damage.as_mut() {
+                    map.entry(node.opaque())
+                        .or_insert((node, AccessibilityDamage::empty()))
+                        .1
+                        .insert(AccessibilityDamage::Layout);
+                }
+            };
+
+            let mut need_full_layout = true;
+            if !damage.contains(LayoutDamage::Relayout) {
+                if damage.contains(LayoutDamage::RecalculateOverflow) {
+                    assert!(self.need_new_display_list.get());
+                    assert!(self.need_new_stacking_context_tree.get());
+                    self.fragment_tree
+                        .borrow()
+                        .as_ref()
+                        .expect("Should always have a FragmentTree when layout unnecessary")
+                        .clear_scrollable_overflow();
+                }
+
+                if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
+                    need_full_layout = false;
+                } else {
+                    debug_assert!(!layout_roots.is_empty());
+
+                    for layout_root in &layout_roots {
+                        insert_accessibility_damage_if_necessary(layout_root.node());
+                    }
+
+                    if layout_roots
+                        .iter()
+                        .all(|layout_root| layout_root.try_layout(&layout_context))
+                    {
+                        ran_layout = true;
+                        need_full_layout = false;
+                    } else {
+                        // LayoutRoot layout has failed and now the layout root and descendants may have
+                        // been only partially laid out. As the next step is to do a full `FragmentTree`
+                        // layout, we need to ensure that none of the partial layout results corrupt
+                        // the upcoming full layout.
+                        for layout_root in layout_roots {
+                            layout_root.handle_failed_layout_root_layout();
+                        }
+                    }
+                }
+            }
+
+            if need_full_layout {
+                insert_accessibility_damage_if_necessary(root_node);
+
+                let box_tree_ref = &*box_tree;
+                let viewport_size = self.stylist.device().au_viewport_size();
+                let run_layout = || {
+                    box_tree_ref
+                        .as_ref()
+                        .unwrap()
+                        .layout(recalc_style_traversal.context(), viewport_size)
+                };
+                let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
+                    pool.install(run_layout)
+                } else {
+                    run_layout()
+                });
+
+                *self.fragment_tree.borrow_mut() = Some(fragment_tree);
+                ran_layout = true;
+            }
+            drop(box_tree);
+
+            let changed_containers = self.sync_query_container_sizes();
+            if !changed_containers.is_empty() && container_query_pass == 0 {
+                if mark_changed_containers_for_restyle(dangerous_root_element, &changed_containers)
+                {
+                    self.need_new_stacking_context_tree.set(true);
+                    self.need_new_display_list.set(true);
+                    continue;
+                }
+            }
+
+            if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
+                println!(
+                    "{:?}",
+                    ShowSubtreeDataAndPrimaryValues(dangerous_root_element.as_node())
                 );
             }
-
-            debug_assert!(!layout_roots.is_empty());
-
-            for layout_root in &layout_roots {
-                insert_accessibility_damage_if_necessary(layout_root.node());
+            if self.debug.is_enabled(DiagnosticsLoggingOption::RuleTree) {
+                recalc_style_traversal
+                    .context()
+                    .style_context
+                    .stylist
+                    .rule_tree()
+                    .dump_stdout(&layout_context.style_context.guards);
             }
-
-            if layout_roots
-                .iter()
-                .all(|layout_root| layout_root.try_layout(&layout_context))
-            {
-                return (
-                    ReflowPhasesRun::RanLayout,
-                    std::mem::take(&mut *layout_context.iframe_sizes.lock()),
-                    stylist_update.changed_web_fonts,
-                );
-            }
-
-            // LayoutRoot layout has failed and now the layout root and descendants may have
-            // been only partially laid out. As the next step is to do a full `FragmentTree`
-            // layout, we need to ensure that none of the partial layout results corrupt
-            // the upcoming full layout.
-            for layout_root in layout_roots {
-                layout_root.handle_failed_layout_root_layout();
-            }
-        }
-
-        insert_accessibility_damage_if_necessary(root_node);
-
-        let box_tree = &*box_tree;
-        let viewport_size = self.stylist.device().au_viewport_size();
-        let run_layout = || {
-            box_tree
-                .as_ref()
-                .unwrap()
-                .layout(recalc_style_traversal.context(), viewport_size)
-        };
-        let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
-            pool.install(run_layout)
-        } else {
-            run_layout()
-        });
-
-        *self.fragment_tree.borrow_mut() = Some(fragment_tree);
-
-        if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
-            println!(
-                "{:?}",
-                ShowSubtreeDataAndPrimaryValues(dangerous_root_element.as_node())
-            );
-        }
-        if self.debug.is_enabled(DiagnosticsLoggingOption::RuleTree) {
-            recalc_style_traversal
-                .context()
-                .style_context
-                .stylist
-                .rule_tree()
-                .dump_stdout(&layout_context.style_context.guards);
+            break;
         }
 
         // GC the rule tree if some heuristics are met.
         layout_context.style_context.stylist.rule_tree().maybe_gc();
+
+        if !ran_layout {
+            return (
+                ReflowPhasesRun::empty(),
+                IFrameSizes::default(),
+                stylist_update.changed_web_fonts,
+            );
+        }
 
         let mut iframe_sizes = layout_context.iframe_sizes.lock();
         (
@@ -1567,6 +1597,84 @@ impl LayoutThread {
             std::mem::take(&mut *iframe_sizes),
             stylist_update.changed_web_fonts,
         )
+    }
+
+    /// Walk the current `FragmentTree`, record every CSS size query container's
+    /// laid-out content box size, and return the `OpaqueNode`s whose size changed.
+    fn sync_query_container_sizes(&self) -> rustc_hash::FxHashSet<style::dom::OpaqueNode> {
+        let mut changed = rustc_hash::FxHashSet::default();
+        let fragment_tree = self.fragment_tree.borrow();
+        let Some(fragment_tree) = fragment_tree.as_ref() else {
+            return changed;
+        };
+
+        fn visit_fragments(
+            fragments: &[crate::fragment_tree::Fragment],
+            changed: &mut rustc_hash::FxHashSet<style::dom::OpaqueNode>,
+        ) {
+            for fragment in fragments {
+                visit_fragment(fragment, changed);
+            }
+        }
+
+        fn visit_fragment(
+            fragment: &crate::fragment_tree::Fragment,
+            changed: &mut rustc_hash::FxHashSet<style::dom::OpaqueNode>,
+        ) {
+            match fragment {
+                crate::fragment_tree::Fragment::Box(box_frag) |
+                crate::fragment_tree::Fragment::Float(box_frag) => {
+                    if let Some(tag) = box_frag.base.tag {
+                        if tag.pseudo_element_chain.primary.is_none() &&
+                            tag.pseudo_element_chain.secondary.is_none()
+                        {
+                            let style = box_frag.style();
+                            let container_type = style.get_box().container_type;
+                            if container_type.is_size_container_type() {
+                                let content_size = box_frag.content_rect().size;
+                                let is_horizontal = style.writing_mode.is_horizontal();
+                                let size = if container_type
+                                    .intersects(style::values::computed::ContainerType::SIZE)
+                                {
+                                    euclid::default::Size2D::new(
+                                        Some(content_size.width),
+                                        Some(content_size.height),
+                                    )
+                                } else if container_type.intersects(
+                                    style::values::computed::ContainerType::INLINE_SIZE,
+                                ) {
+                                    if is_horizontal {
+                                        euclid::default::Size2D::new(Some(content_size.width), None)
+                                    } else {
+                                        euclid::default::Size2D::new(
+                                            None,
+                                            Some(content_size.height),
+                                        )
+                                    }
+                                } else {
+                                    euclid::default::Size2D::new(None, None)
+                                };
+                                if script::layout_dom::set_query_container_size(tag.node.0, size) {
+                                    changed.insert(tag.node);
+                                }
+                            }
+                        }
+                    }
+                    visit_fragments(&box_frag.children, changed);
+                },
+                crate::fragment_tree::Fragment::Positioning(pos_frag) => {
+                    visit_fragments(&pos_frag.children, changed);
+                },
+                crate::fragment_tree::Fragment::LayoutRoot(root_frag) => {
+                    let inner = root_frag.inner();
+                    visit_fragment(&inner, changed);
+                },
+                _ => {},
+            }
+        }
+
+        visit_fragments(&fragment_tree.root_fragments, &mut changed);
+        changed
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
@@ -2199,6 +2307,48 @@ impl ReflowPhases {
             },
         }
     }
+}
+
+/// Recursively walk the DOM from `root` to locate every container element whose
+/// laid-out content box size changed, mark its subtree for restyle (so `@container`
+/// rules and `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` units re-evaluate), and set
+/// `dirty_descendants` along the ancestor chain back to `root`.
+fn mark_changed_containers_for_restyle(
+    element: ServoDangerousStyleElement<'_>,
+    changed: &rustc_hash::FxHashSet<style::dom::OpaqueNode>,
+) -> bool {
+    let mut marked_any = false;
+    if changed.contains(&element.as_node().opaque()) {
+        if let Some(mut data) = element.mutate_data() {
+            data.hint.insert(RestyleHint::restyle_subtree());
+        }
+        marked_any = true;
+    }
+
+    if let Some(shadow) = element.shadow_root() {
+        for child in style::dom::TShadowRoot::as_node(&shadow).dom_children() {
+            if let Some(child_el) = child.as_element() {
+                if mark_changed_containers_for_restyle(child_el, changed) {
+                    marked_any = true;
+                }
+            }
+        }
+    }
+
+    for child in element.traversal_children() {
+        if let Some(child_el) = child.as_element() {
+            if mark_changed_containers_for_restyle(child_el, changed) {
+                marked_any = true;
+            }
+        }
+    }
+
+    if marked_any {
+        unsafe {
+            element.set_dirty_descendants();
+        }
+    }
+    marked_any
 }
 
 /// Summarizes changes after flushing stylesheets on the `Stylist`.
