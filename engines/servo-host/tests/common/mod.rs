@@ -192,6 +192,17 @@ impl LiveServoHarness {
         }
     }
 
+    /// The tab that this harness drives.
+    pub fn tab_id(&self) -> TabId {
+        self.tab_id
+    }
+
+    /// Sends a shell message to the engine, for what the browser UI does: input, back,
+    /// forward, reload and loads of a new URL.
+    pub fn send_to_engine(&self, message: ShellToEngine) {
+        self.shell.tx.send(message).expect("send to servo-host");
+    }
+
     pub fn eval_js(&self, request_id: u64, script: &str, await_promise: bool) -> serde_json::Value {
         self.shell
             .tx

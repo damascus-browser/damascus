@@ -2519,6 +2519,8 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.dom_entries_api_enabled = true;
     preferences.dom_wakelock_enabled = true;
     preferences.dom_sanitizer_enabled = true;
+    // The Navigation API (`window.navigation`) is backed by the real session history.
+    preferences.dom_navigation_api_enabled = true;
     preferences.mathml_core_enabled = true;
     preferences.viewport_meta_enabled = true;
     preferences.largest_contentful_paint_enabled = false;
