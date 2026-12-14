@@ -1142,6 +1142,196 @@ fn pass8c2_audioworklet_closing_the_context_stops_the_worklet() {
     assert_eq!(res["bad"].as_array().unwrap().len(), 0, "rendered PCM differs: {res}");
 }
 
+/// The CPU time that the engine process, which the harness started as a child of this one, has
+/// used so far.
+#[cfg(target_os = "macos")]
+fn engine_cpu_seconds() -> f64 {
+    let output = |program: &str, args: &[&str]| {
+        let output = std::process::Command::new(program).args(args).output().expect(program);
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let pids = output("pgrep", &["-P", &std::process::id().to_string(), "servo-host"]);
+    let pid = pids.lines().next().expect("the engine process");
+    // [[hours:]minutes:]seconds.hundredths
+    output("ps", &["-o", "cputime=", "-p", pid])
+        .split(':')
+        .fold(0.0, |total, part| total * 60.0 + part.trim().parse::<f64>().expect("cputime"))
+}
+
+/// A processor which never returns from `process()`. An offline rendering gives up on it once,
+/// the script is aborted so that the other nodes of the context still render, and closing a
+/// live context whose processor spins forever stops the thread of its worklet.
+#[test]
+fn pass8c2_audioworklet_processor_which_never_returns_is_aborted() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = harness.eval_js(
+        1,
+        r#"(async () => {
+          window.foreverModule = `
+            registerProcessor("forever", class extends AudioWorkletProcessor {
+              process() { while (true) {} }
+            });
+            registerProcessor("steady", class extends AudioWorkletProcessor {
+              constructor() {
+                super();
+                this.calls = 0;
+                this.port.onmessage = () => this.port.postMessage(this.calls);
+              }
+              process(inputs, outputs) {
+                this.calls++;
+                outputs[0][0].fill(0.25);
+                return true;
+              }
+            });
+          `;
+          const ctx = new OfflineAudioContext(1, 8 * 128, 44100);
+          await addBlobModule(ctx, window.foreverModule);
+          const forever = new AudioWorkletNode(ctx, "forever");
+          const steady = new AudioWorkletNode(ctx, "steady");
+          const errors = [];
+          forever.onprocessorerror = (event) => errors.push(event.message);
+          const steadyErrors = [];
+          steady.onprocessorerror = (event) => steadyErrors.push(event.message);
+          forever.connect(ctx.destination);
+          steady.connect(ctx.destination);
+
+          const started = performance.now();
+          const rendered = await ctx.startRendering();
+          const took = performance.now() - started;
+
+          // The thread of the worklet is not stuck in the processor which never returns.
+          const reply = nextMessage(steady.port);
+          steady.port.postMessage("calls");
+          const steadyCalls = await reply;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          return {
+            took,
+            errors,
+            steadyErrors,
+            steadyCalls,
+            bad: mismatches(rendered.getChannelData(0), () => 0.25),
+          };
+        })()"#,
+        true,
+    );
+    let took = res["took"].as_f64().unwrap();
+    assert!((4900.0..8000.0).contains(&took), "one budget of 5 seconds, once: {res}");
+    assert_eq!(res["errors"].as_array().unwrap().len(), 1, "{res}");
+    assert!(
+        res["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("did not render a quantum within 5 seconds"),
+        "{res}"
+    );
+    // The healthy node of the same context rendered every quantum.
+    assert_eq!(res["steadyErrors"].as_array().unwrap().len(), 0, "{res}");
+    assert_eq!(res["steadyCalls"], 8, "{res}");
+    assert_eq!(res["bad"].as_array().unwrap().len(), 0, "rendered PCM differs: {res}");
+
+    // A live context does not give up on a processor, so that this one spins in its thread.
+    // It is not connected to the destination and writes nothing: the context is silent.
+    let res = harness.eval_js(
+        2,
+        r#"(async () => {
+          window.liveCtx = new AudioContext();
+          await addBlobModule(window.liveCtx, window.foreverModule);
+          window.liveNode = new AudioWorkletNode(window.liveCtx, "forever");
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          return window.liveCtx.state;
+        })()"#,
+        true,
+    );
+    assert_eq!(res, "running", "{res}");
+    #[cfg(target_os = "macos")]
+    let spinning = {
+        let before = engine_cpu_seconds();
+        thread::sleep(Duration::from_secs(2));
+        engine_cpu_seconds() - before
+    };
+
+    let res = harness.eval_js(
+        3,
+        r#"(async () => {
+          const started = performance.now();
+          await window.liveCtx.close();
+          return { closeTook: performance.now() - started, state: window.liveCtx.state };
+        })()"#,
+        true,
+    );
+    assert_eq!(res["state"], "closed", "{res}");
+    assert!(res["closeTook"].as_f64().unwrap() < 2000.0, "{res}");
+
+    // The thread which was spinning is gone: the engine no longer burns a core.
+    #[cfg(target_os = "macos")]
+    {
+        thread::sleep(Duration::from_millis(500));
+        let before = engine_cpu_seconds();
+        thread::sleep(Duration::from_secs(2));
+        let idle = engine_cpu_seconds() - before;
+        assert!(
+            spinning > 1.5,
+            "the processor should have kept a core busy before close(): {spinning}s of CPU in 2s"
+        );
+        assert!(
+            idle < spinning / 3.0,
+            "the worklet thread should have stopped: {idle}s of CPU in 2s after close(), \
+             {spinning}s before"
+        );
+    }
+}
+
+/// The names of the parameters are arbitrary strings, and they are the keys of the `parameters`
+/// object of `process()` as they are.
+#[test]
+fn pass8c2_audioworklet_parameter_names_are_arbitrary_strings() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = harness.eval_js(
+        1,
+        r#"(async () => {
+          const ctx = new OfflineAudioContext(1, 256, 44100);
+          await addBlobModule(ctx, `
+            registerProcessor("named", class extends AudioWorkletProcessor {
+              static get parameterDescriptors() {
+                return [
+                  { name: "音量", defaultValue: 0.5, automationRate: "k-rate" },
+                  { name: "größe \\u{1F50A}", defaultValue: 0.25, automationRate: "k-rate" },
+                  { name: "nul\\u0000inside", defaultValue: 0.125, automationRate: "k-rate" },
+                ];
+              }
+              constructor() {
+                super();
+                this.keys = null;
+                this.port.onmessage = () => this.port.postMessage(this.keys);
+              }
+              process(inputs, outputs, parameters) {
+                this.keys = Object.keys(parameters);
+                outputs[0][0].fill(
+                  parameters["音量"][0] + parameters["größe \\u{1F50A}"][0] + parameters["nul\\u0000inside"][0]);
+                return true;
+              }
+            });
+          `);
+          const node = new AudioWorkletNode(ctx, "named", { parameterData: { "音量": 1 } });
+          node.connect(ctx.destination);
+          const rendered = await ctx.startRendering();
+          const reply = nextMessage(node.port);
+          node.port.postMessage("keys");
+          return {
+            mapKeys: [...node.parameters.keys()],
+            keys: await reply,
+            expectedKeys: ["音量", "größe \u{1F50A}", "nul\u0000inside"],
+            bad: mismatches(rendered.getChannelData(0), () => 1 + 0.25 + 0.125),
+          };
+        })()"#,
+        true,
+    );
+    assert_eq!(res["mapKeys"], res["expectedKeys"], "{res}");
+    assert_eq!(res["keys"], res["expectedKeys"], "{res}");
+    assert_eq!(res["expectedKeys"][0], "音量", "{res}");
+    assert_eq!(res["bad"].as_array().unwrap().len(), 0, "rendered PCM differs: {res}");
+}
+
 /// The JavaScript of the `media.webaudio_worklet` probe of `scripts/compat_audit.py`, which can
 /// not be run from here because the audit needs a release build. Keep the two in sync.
 #[test]
