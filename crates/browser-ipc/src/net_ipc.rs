@@ -230,6 +230,24 @@ pub enum NetIpcMessage {
     },
     /// Broker → client: session-level failure (including privacy blocks).
     WtError { session_id: u64, message: String },
+    /// Either direction: the sender of a stream's data abandons it (QUIC `RESET_STREAM`).
+    ///
+    /// Client → broker resets the client's sending half; broker → client reports that the peer
+    /// reset the half the client reads from. No further `WtStreamData` follows in that direction.
+    WtStreamReset {
+        session_id: u64,
+        stream_id: u64,
+        code: u32,
+    },
+    /// Either direction: the reader of a stream's data refuses the rest (QUIC `STOP_SENDING`).
+    ///
+    /// Client → broker stops the half the client reads from; broker → client reports that the peer
+    /// stopped the client's sending half.
+    WtStreamStop {
+        session_id: u64,
+        stream_id: u64,
+        code: u32,
+    },
 }
 
 mod kind {
@@ -250,6 +268,8 @@ mod kind {
     pub const WT_STREAM_DATA: u8 = 0x35;
     pub const WT_CLOSE: u8 = 0x36;
     pub const WT_ERROR: u8 = 0x37;
+    pub const WT_STREAM_RESET: u8 = 0x38;
+    pub const WT_STREAM_STOP: u8 = 0x39;
 }
 
 /// Message fields encoded ahead of an optional trailing bulk payload.
@@ -542,6 +562,26 @@ fn encode_message(msg: &NetIpcMessage) -> Result<EncodedFrame<'_>> {
             e.str(message)?;
             (kind::WT_ERROR, None)
         }
+        NetIpcMessage::WtStreamReset {
+            session_id,
+            stream_id,
+            code,
+        } => {
+            e.u64(*session_id);
+            e.u64(*stream_id);
+            e.u32(*code);
+            (kind::WT_STREAM_RESET, None)
+        }
+        NetIpcMessage::WtStreamStop {
+            session_id,
+            stream_id,
+            code,
+        } => {
+            e.u64(*session_id);
+            e.u64(*stream_id);
+            e.u32(*code);
+            (kind::WT_STREAM_STOP, None)
+        }
     };
     Ok(EncodedFrame {
         kind,
@@ -693,6 +733,16 @@ fn decode_message(kind: u8, body: &[u8], shm_payload: Option<Vec<u8>>) -> Result
         kind::WT_ERROR => NetIpcMessage::WtError {
             session_id: d.u64()?,
             message: d.str()?,
+        },
+        kind::WT_STREAM_RESET => NetIpcMessage::WtStreamReset {
+            session_id: d.u64()?,
+            stream_id: d.u64()?,
+            code: d.u32()?,
+        },
+        kind::WT_STREAM_STOP => NetIpcMessage::WtStreamStop {
+            session_id: d.u64()?,
+            stream_id: d.u64()?,
+            code: d.u32()?,
         },
         other => bail!("unknown net-ipc frame kind 0x{other:02x}"),
     };
@@ -1398,6 +1448,16 @@ mod tests {
             NetIpcMessage::WtError {
                 session_id: 3,
                 message: "blocked".to_owned(),
+            },
+            NetIpcMessage::WtStreamReset {
+                session_id: 3,
+                stream_id: 4,
+                code: 7,
+            },
+            NetIpcMessage::WtStreamStop {
+                session_id: 3,
+                stream_id: 1 << 63,
+                code: u32::MAX,
             },
         ]
     }

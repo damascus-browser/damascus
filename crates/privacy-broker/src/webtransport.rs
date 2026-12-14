@@ -48,6 +48,46 @@ pub struct WebTransportOpenRequest {
     pub protocols: Vec<String>,
 }
 
+/// First HTTP/3 error code reserved for WebTransport stream errors.
+const WT_APPLICATION_ERROR_FIRST: u64 = 0x52e4_a40f_a8db;
+/// Last HTTP/3 error code reserved for WebTransport stream errors.
+const WT_APPLICATION_ERROR_LAST: u64 = 0x52e5_ac98_3162;
+
+/// Maps a 32-bit WebTransport stream error code to the HTTP/3 error code that carries it in
+/// `RESET_STREAM` and `STOP_SENDING` (WebTransport over HTTP/3, "Resetting Data Streams").
+/// The mapping skips the code points HTTP/3 reserves for greasing (`0x1f * N + 0x21`).
+#[must_use]
+pub fn webtransport_code_to_http3(code: u32) -> wtransport::VarInt {
+    let code = u64::from(code);
+    let mapped = WT_APPLICATION_ERROR_FIRST + code + code / 0x1e;
+    wtransport::VarInt::try_from_u64(mapped).expect("the WebTransport error range fits a varint")
+}
+
+/// The inverse of [`webtransport_code_to_http3`]: `None` for an HTTP/3 error code that is not
+/// a WebTransport stream error code.
+#[must_use]
+pub fn http3_code_to_webtransport(code: wtransport::VarInt) -> Option<u32> {
+    let code = code.into_inner();
+    if !(WT_APPLICATION_ERROR_FIRST..=WT_APPLICATION_ERROR_LAST).contains(&code)
+        || (code - 0x21).is_multiple_of(0x1f)
+    {
+        return None;
+    }
+    let shifted = code - WT_APPLICATION_ERROR_FIRST;
+    u32::try_from(shifted - shifted / 0x1f).ok()
+}
+
+/// How a WebTransport session ended, as observed by [`WebTransportSession::closed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebTransportSessionEnd {
+    /// The peer closed the session with an application code and reason.
+    ClosedByPeer { code: u32, reason: String },
+    /// This side closed the session.
+    ClosedLocally,
+    /// The connection was lost or failed at the transport level.
+    Failed(String),
+}
+
 /// Active WebTransport session backed by `wtransport::Connection` (QUIC + HTTP/3).
 pub struct WebTransportSession {
     connection: wtransport::Connection,
@@ -115,6 +155,20 @@ impl WebTransportSession {
     #[must_use]
     pub fn max_datagram_size(&self) -> Option<usize> {
         self.connection.max_datagram_size()
+    }
+
+    /// Waits for the session to end and reports how it ended.
+    pub async fn closed(&self) -> WebTransportSessionEnd {
+        use wtransport::error::ConnectionError;
+
+        match self.connection.closed().await {
+            ConnectionError::ApplicationClosed(close) => WebTransportSessionEnd::ClosedByPeer {
+                code: u32::try_from(close.code().into_inner()).unwrap_or(u32::MAX),
+                reason: String::from_utf8_lossy(close.reason()).into_owned(),
+            },
+            ConnectionError::LocallyClosed => WebTransportSessionEnd::ClosedLocally,
+            other => WebTransportSessionEnd::Failed(other.to_string()),
+        }
     }
 
     /// Cleanly closes the WebTransport session with an application error code and reason.
@@ -346,4 +400,39 @@ fn build_webtransport_tls_config(
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"h3".to_vec()];
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod error_code_tests {
+    use super::*;
+
+    #[test]
+    fn webtransport_stream_error_codes_map_to_the_reserved_http3_range_and_back() {
+        // The end points given by WebTransport over HTTP/3.
+        assert_eq!(webtransport_code_to_http3(0).into_inner(), 0x52e4_a40f_a8db);
+        assert_eq!(webtransport_code_to_http3(u32::MAX).into_inner(), 0x52e5_ac98_3162);
+        // 0x1e would land on a greasing code point, so it is moved past it.
+        assert_eq!(
+            webtransport_code_to_http3(0x1e).into_inner(),
+            webtransport_code_to_http3(0x1d).into_inner() + 2
+        );
+        for code in [0, 1, 0x1d, 0x1e, 0x1f, 0x3b, 0x3c, 255, 65_536, u32::MAX - 1, u32::MAX] {
+            let mapped = webtransport_code_to_http3(code);
+            assert!(
+                !(mapped.into_inner() - 0x21).is_multiple_of(0x1f),
+                "{code} maps to a grease code"
+            );
+            assert_eq!(http3_code_to_webtransport(mapped), Some(code));
+        }
+        // Outside the range, and the greasing code points inside it, are not WebTransport codes.
+        for raw in [0u64, 0x10c, 0x52e4_a40f_a8da, 0x52e5_ac98_3163] {
+            let raw = wtransport::VarInt::try_from_u64(raw).expect("varint");
+            assert_eq!(http3_code_to_webtransport(raw), None);
+        }
+        let grease = webtransport_code_to_http3(0x1d).into_inner() + 1;
+        assert_eq!(
+            http3_code_to_webtransport(wtransport::VarInt::try_from_u64(grease).expect("varint")),
+            None
+        );
+    }
 }

@@ -52,6 +52,7 @@ pub use sanitizer::{SanitizeResult, UrlSanitizer};
 pub use sinkhole::{DomainSinkhole, SinkholeVerdict};
 pub use webtransport::{
     WebTransportBroker, WebTransportConfig, WebTransportOpenRequest, WebTransportSession,
+    http3_code_to_webtransport, webtransport_code_to_http3,
 };
 
 use std::collections::{BTreeMap, VecDeque};
