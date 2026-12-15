@@ -3303,6 +3303,422 @@ fn pass8c2_navigation_state_budget_is_per_origin() {
     assert_eq!(res["state"], "kept", "{res}");
 }
 
+/// A page for the tests of the sandbox of frames. At the top, it keeps something in its
+/// storage and cookies, and collects what the documents in its frames report: their origin,
+/// and what they get to see of that. A document in a frame reports when it is loaded, and
+/// runs the scripts that the page at the top sends to it. `id` in the URL of a document in a
+/// frame tells which frame it is. The page at the top makes a frame by itself when the query
+/// of its URL is the sandbox of it.
+const SANDBOX_PAGE: &str = r##"<!doctype html><html><body><script>
+const FRAME_SCRIPT = `
+    const attempt = (read) => { try { return read(); } catch (e) { return e.name; } };
+    const id = window.frameId || new URLSearchParams(location.search).get("id");
+    addEventListener("message", (event) => {
+        if (event.data.run) (0, eval)(event.data.run);
+        // What a popup reports to the frame that opened it.
+        else top.postMessage(event.data, "*");
+    });
+    // Once it is loaded, so that navigating it then adds an entry instead of replacing one.
+    addEventListener("load", () => setTimeout(() => (opener || top).postMessage({
+        id,
+        path: location.href.split("?")[0].replace(/^http:..[^/]*/, ""),
+        origin: self.origin,
+        storage: attempt(() => localStorage.getItem("embedder")),
+        cookie: attempt(() => document.cookie),
+    }, "*"), 20));
+`;
+if (self !== top || opener) {
+    (0, eval)(FRAME_SCRIPT);
+} else {
+    localStorage.setItem("embedder", "EMBEDDER_STORAGE");
+    document.cookie = "sid=EMBEDDER_COOKIE";
+    window.reports = [];
+    addEventListener("message", (event) => reports.push({ source: event.source, ...event.data }));
+    const of = (id) => reports.filter((report) => report.id === id);
+    const strip = ({ source, id, ...report }) => report;
+    const count = (id, n) => new Promise((resolve, reject) => {
+        const start = performance.now();
+        const timer = setInterval(() => {
+            if (of(id).length >= n) { clearInterval(timer); resolve(strip(of(id)[n - 1])); }
+            else if (performance.now() - start > 8000) {
+                clearInterval(timer);
+                resolve("no report " + n + " of " + id + ": " + JSON.stringify(reports.map(strip)));
+            }
+        }, 20);
+    });
+    // Runs a script in the document of a frame, and waits for the next one to report.
+    window.next = (id, run) => {
+        const reported = of(id);
+        reported[reported.length - 1].source.postMessage({ run }, "*");
+        return count(id, reported.length + 1);
+    };
+    window.count = count;
+    window.first = (id) => count(id, 1);
+    window.frame = (id, sandbox, attributes = { src: "/entry?id=" + id }) => {
+        const iframe = document.createElement("iframe");
+        if (sandbox !== null) iframe.setAttribute("sandbox", sandbox);
+        for (const [name, value] of Object.entries(attributes)) iframe.setAttribute(name, value);
+        document.body.append(iframe);
+        return iframe;
+    };
+    window.srcdoc = (id) => "<script>window.frameId = '" + id + "'; " + FRAME_SCRIPT + "<\/script>";
+    // Replaces the document of an entry, so that the entry has to be loaded again, and goes
+    // back to it.
+    window.replaceDocument = (id) => next(id,
+        "history.pushState(1, ''); location.replace('" + location.origin + "/replaced?id=" + id + "')");
+    window.goBack = (id) => next(id, "history.back()");
+    if (location.search) frame("initial", decodeURIComponent(location.search.slice(1)));
+}
+</script></body></html>"##;
+
+fn assert_sandboxed(report: &serde_json::Value, path: &str, context: &serde_json::Value) {
+    assert_eq!(
+        *report,
+        serde_json::json!({
+            "path": path,
+            "origin": "null",
+            "storage": "SecurityError",
+            "cookie": "SecurityError",
+        }),
+        "{context:#}"
+    );
+}
+
+fn assert_has_the_origin_of_the_page(
+    report: &serde_json::Value,
+    path: &str,
+    context: &serde_json::Value,
+) {
+    assert_eq!(report["path"], path, "{context:#}");
+    let origin = report["origin"].as_str().unwrap_or_default();
+    assert!(origin.starts_with("http://127.0.0.1:"), "{context:#}");
+    assert_eq!(report["storage"], "EMBEDDER_STORAGE", "{context:#}");
+    assert_eq!(report["cookie"], "sid=EMBEDDER_COOKIE", "{context:#}");
+}
+
+/// A sandboxed document that goes back to an entry whose document is gone is still
+/// sandboxed after that entry was loaded again.
+#[test]
+fn pass8c2_navigation_sandbox_survives_a_traversal_that_loads_the_document_again() {
+    let harness = LiveServoHarness::start(SANDBOX_PAGE);
+    let res = run(
+        &harness,
+        1,
+        r##"
+        const out = {};
+        for (const [id, sandbox] of [["plain", "allow-scripts"], ["same", "allow-scripts allow-same-origin"], ["none", null]]) {
+            frame(id, sandbox);
+            out[id] = [await first(id), await replaceDocument(id), await goBack(id), await next(id, "location.reload()")];
+        }
+        return out;
+        "##,
+    );
+    for (index, path) in ["/entry", "/replaced", "/entry", "/entry"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_sandboxed(&res["plain"][index], path, &res);
+        // A sandbox with `allow-same-origin` leaves a document its origin.
+        assert_has_the_origin_of_the_page(&res["same"][index], path, &res);
+        assert_has_the_origin_of_the_page(&res["none"][index], path, &res);
+    }
+}
+
+/// The same for an entry whose document was discarded because it is far back.
+#[test]
+fn pass8c2_navigation_sandbox_survives_a_traversal_to_a_discarded_document() {
+    let harness = LiveServoHarness::start(SANDBOX_PAGE);
+    let res = run(
+        &harness,
+        1,
+        r##"
+        frame("many", "allow-scripts");
+        const out = { first: await first("many") };
+        for (let i = 1; i <= 23; i++) {
+            out.last = await next("many", "location.href = '/many/" + i + "?id=many'");
+        }
+        out.back = await next("many", "history.go(-23)");
+        return out;
+        "##,
+    );
+    assert_sandboxed(&res["first"], "/entry", &res);
+    assert_sandboxed(&res["last"], "/many/23", &res);
+    assert_sandboxed(&res["back"], "/entry", &res);
+}
+
+/// A frame in a sandboxed document has the sandbox of that document, also when an entry of
+/// the inner frame, or the one of the document around it, is loaded again.
+#[test]
+fn pass8c2_navigation_sandbox_of_a_nested_frame_survives_a_traversal() {
+    let harness = LiveServoHarness::start(SANDBOX_PAGE);
+    let res = run(
+        &harness,
+        1,
+        r##"
+        const out = {};
+        const addInner = `
+            const inner = document.createElement("iframe");
+            inner.src = "/inner?id=inner";
+            document.body.append(inner);
+        `;
+        frame("outer", "allow-scripts");
+        await first("outer");
+        const outer = reports.find((report) => report.id === "outer").source;
+        outer.postMessage({ run: addInner }, "*");
+        out.inner = [await first("inner"), await replaceDocument("inner"), await goBack("inner"), await next("inner", "location.reload()")];
+        out.outer = [await replaceDocument("outer"), await goBack("outer")];
+        const again = reports.filter((report) => report.id === "outer").pop().source;
+        const before = reports.filter((report) => report.id === "inner").length;
+        again.postMessage({ run: addInner }, "*");
+        while (reports.filter((report) => report.id === "inner").length === before) await sleep(20);
+        out.innerOfReloadedOuter = [await goBackAndForth()];
+        async function goBackAndForth() { await replaceDocument("inner"); return goBack("inner"); }
+        return out;
+        "##,
+    );
+    for (index, path) in ["/inner", "/replaced", "/inner", "/inner"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_sandboxed(&res["inner"][index], path, &res);
+    }
+    assert_sandboxed(&res["outer"][0], "/replaced", &res);
+    assert_sandboxed(&res["outer"][1], "/entry", &res);
+    assert_sandboxed(&res["innerOfReloadedOuter"][0], "/inner", &res);
+}
+
+/// The sandbox that counts for a document that is loaded again is the one that the `iframe`
+/// has at that time, not the one that it had when the entry was made.
+#[test]
+fn pass8c2_navigation_changed_sandbox_applies_to_documents_loaded_again() {
+    let harness = LiveServoHarness::start(SANDBOX_PAGE);
+    let res = run(
+        &harness,
+        1,
+        r##"
+        const STRICT = "allow-scripts", LOOSE = "allow-scripts allow-same-origin";
+        const out = {};
+        const cases = {
+            tightened: [LOOSE, (iframe) => { iframe.sandbox = STRICT; }],
+            added: [null, (iframe) => { iframe.setAttribute("sandbox", STRICT); }],
+            loosened: [STRICT, (iframe) => { iframe.sandbox = LOOSE; }],
+            removed: [STRICT, (iframe) => { iframe.removeAttribute("sandbox"); }],
+        };
+        for (const [name, [sandbox, change]] of Object.entries(cases)) {
+            for (const how of ["traversal", "reload", "navigation"]) {
+                const id = name + "-" + how;
+                const iframe = frame(id, sandbox);
+                const before = [await first(id)];
+                if (how === "traversal") before.push(await replaceDocument(id));
+                change(iframe);
+                const after = how === "traversal" ? await goBack(id)
+                    : how === "reload" ? await next(id, "location.reload()")
+                    : await next(id, "location.href = '/entry?id=" + id + "&again'");
+                out[id] = { before: before[0], after };
+                iframe.remove();
+            }
+        }
+        return out;
+        "##,
+    );
+    for how in ["traversal", "reload", "navigation"] {
+        for (name, sandboxed_after) in [
+            ("tightened", true),
+            ("added", true),
+            ("loosened", false),
+            ("removed", false),
+        ] {
+            let case = &res[format!("{name}-{how}")];
+            let (sandboxed, unsandboxed) = if sandboxed_after {
+                (&case["after"], &case["before"])
+            } else {
+                (&case["before"], &case["after"])
+            };
+            assert_sandboxed(sandboxed, "/entry", &res);
+            assert_has_the_origin_of_the_page(unsandboxed, "/entry", &res);
+        }
+    }
+}
+
+/// A sandboxed `srcdoc` document, which would have the origin of the page without the
+/// sandbox, is still sandboxed when it is loaded again.
+#[test]
+fn pass8c2_navigation_sandbox_of_a_srcdoc_frame_survives_a_traversal() {
+    let harness = LiveServoHarness::start(SANDBOX_PAGE);
+    let res = run(
+        &harness,
+        1,
+        r##"
+        const out = {};
+        for (const [id, sandbox] of [["plain", "allow-scripts"], ["same", "allow-scripts allow-same-origin"]]) {
+            frame(id, sandbox, { srcdoc: srcdoc(id) });
+            out[id] = [await first(id), await replaceDocument(id), await goBack(id)];
+        }
+        return out;
+        "##,
+    );
+    for (index, path) in ["about:srcdoc", "/replaced", "about:srcdoc"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut plain = res["plain"][index].clone();
+        let mut same = res["same"][index].clone();
+        if path == "about:srcdoc" {
+            // The engine gives no `srcdoc` document any cookies, sandboxed or not.
+            for (report, usual) in [
+                (&mut plain, "SecurityError"),
+                (&mut same, "sid=EMBEDDER_COOKIE"),
+            ] {
+                assert_eq!(report["cookie"], "", "{res:#}");
+                report["cookie"] = usual.into();
+            }
+        }
+        assert_sandboxed(&plain, path, &res);
+        assert_has_the_origin_of_the_page(&same, path, &res);
+    }
+}
+
+/// When the browser reloads the page, its frames are sandboxed as before, and stay so when
+/// they go back in their history.
+#[test]
+fn pass8c2_navigation_sandbox_survives_a_reload_by_the_browser() {
+    let harness = LiveServoHarness::start(SANDBOX_PAGE);
+    run(
+        &harness,
+        1,
+        r##"setTimeout(() => { location.href = "/?allow-scripts"; }, 0); return true;"##,
+    );
+    wait_until(&harness, 2, r##"location.search && reports.length"##);
+    let before = run(
+        &harness,
+        3,
+        r##"
+        window.old = true;
+        return [await first("initial"), await replaceDocument("initial"), await goBack("initial")];
+        "##,
+    );
+    harness.send_to_engine(ShellToEngine::Reload {
+        tab_id: harness.tab_id(),
+    });
+    wait_until(
+        &harness,
+        4,
+        r##"window.old === undefined && location.search && reports.length"##,
+    );
+    let after = run(
+        &harness,
+        5,
+        r##"
+        return [await first("initial"), await replaceDocument("initial"), await goBack("initial")];
+        "##,
+    );
+    for reports in [&before, &after] {
+        for (index, path) in ["/entry", "/replaced", "/entry"].into_iter().enumerate() {
+            assert_sandboxed(&reports[index], path, reports);
+        }
+    }
+}
+
+/// A popup that a sandboxed document opens has the sandbox of that document, also when it
+/// goes back to an entry whose document is gone.
+#[test]
+fn pass8c2_navigation_sandbox_of_a_popup_survives_a_traversal() {
+    let harness = LiveServoHarness::start(SANDBOX_PAGE);
+    let res = run(
+        &harness,
+        1,
+        r##"
+        frame("opener", "allow-scripts allow-popups");
+        await first("opener");
+        // The popup reports to the frame, which passes it on and sends scripts back.
+        const inFrame = (run) => reports.find((report) => report.id === "opener").source.postMessage({ run }, "*");
+        const inPopup = (run) => {
+            const n = reports.filter((report) => report.id === "popup").length;
+            inFrame("popup.postMessage({ run: " + JSON.stringify(run) + " }, '*')");
+            return count("popup", n + 1);
+        };
+        inFrame("window.popup = open('/popup?id=popup')");
+        return [
+            await first("popup"),
+            await inPopup("history.pushState(1, ''); location.replace('/replaced?id=popup')"),
+            await inPopup("history.back()"),
+            await inPopup("location.reload()"),
+        ];
+        "##,
+    );
+    for (index, path) in ["/popup", "/replaced", "/popup", "/popup"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_sandboxed(&res[index], path, &res);
+    }
+}
+
+/// All origins together keep 64 MiB of navigation API state in a tab. An origin that has
+/// more of it than another one cannot make that one lose its state.
+#[test]
+fn pass8c2_navigation_state_of_all_origins_together_is_bounded() {
+    let harness = LiveServoHarness::start(SANDBOX_PAGE);
+    let res = run(
+        &harness,
+        1,
+        r##"
+        // The page at the top has a little state. Three frames of another origin try to keep
+        // 28 MiB each.
+        navigation.updateCurrentEntry({ state: "kept" + "z".repeat(3 * 1024 * 1024) });
+        const other = "http://localhost:" + location.port;
+        const states = (id) => next(id, `
+            (async () => {
+                const kept = navigation.entries().map((entry) => entry.getState()).filter((state) => state !== undefined);
+                top.postMessage({ id: ` + JSON.stringify(id) + `, kept: kept.map((state) => state.slice(0, 2)) }, "*");
+            })()`);
+        for (const id of ["f0", "f1", "f2"]) {
+            frame(id, null, { src: other + "/entry?id=" + id });
+            await first(id);
+            await next(id, `
+                for (let i = 0; i < 8; i++) {
+                    if (i) history.pushState(null, "", "/entry?id=${id}&" + i);
+                    navigation.updateCurrentEntry({ state: "#" + i + "y".repeat(3.5 * 1024 * 1024) });
+                }
+                top.postMessage({ id: "${id}" }, "*");
+            `);
+        }
+        // New documents, which have to ask for the state.
+        const out = {};
+        for (const id of ["f0", "f1", "f2"]) {
+            await next(id, "location.reload()");
+            out[id] = (await states(id)).kept;
+        }
+        return out;
+        "##,
+    );
+    let kept = |id: &str| res[id].as_array().map_or(0, Vec::len);
+    let total = kept("f0") + kept("f1") + kept("f2");
+    // 61 MiB of 3.5 MiB each are left for the other origin.
+    assert_eq!(total, 17, "{res}");
+    // Its oldest entries lost their state, and those of the last frame did not.
+    assert_eq!(kept("f2"), 8, "{res}");
+    assert_eq!(kept("f1"), 8, "{res}");
+    assert_eq!(res["f0"], serde_json::json!(["#7"]), "{res}");
+
+    run(
+        &harness,
+        2,
+        r##"window.old = true; setTimeout(() => location.reload(), 0); return true;"##,
+    );
+    wait_until(
+        &harness,
+        3,
+        r##"window.old === undefined && document.readyState === "complete""##,
+    );
+    let state = run(
+        &harness,
+        4,
+        r##"return String(navigation.currentEntry.getState()).slice(0, 4);"##,
+    );
+    assert_eq!(state, "kept");
+}
+
 /// The entries of a frame keep 32 MiB of navigation API state between them. Past that, the
 /// entries that are farthest from the current one lose theirs: `getState()` returns
 /// `undefined` for them in every document that had not read the state yet, and the page is
