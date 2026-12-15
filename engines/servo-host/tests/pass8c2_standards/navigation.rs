@@ -2992,6 +2992,317 @@ fn pass8c2_navigation_state_size_and_entry_count_are_bounded() {
     assert_eq!(res["canGoBackAfterTraversal"], true, "{res}");
 }
 
+/// Makes the session history of the tests of a traversal whose load is redirected: three
+/// entries of 127.0.0.1, of which the second has classic and navigation API state and is
+/// loaded again when it is traversed to. `second` is its path.
+fn make_an_entry_with_state_that_is_loaded_again(harness: &LiveServoHarness, second: &str) {
+    run(
+        harness,
+        1,
+        &format!(r##"setTimeout(() => {{ location.href = "{second}"; }}, 0); return true;"##),
+    );
+    wait_until(
+        harness,
+        2,
+        r##"location.pathname.startsWith("/__") && document.readyState === "complete""##,
+    );
+    run(
+        harness,
+        3,
+        r##"
+        history.replaceState({ classic: "CLASSIC_SECRET" }, "");
+        navigation.updateCurrentEntry({ state: "NAVIGATION_SECRET" });
+        history.pushState(null, "", "/after");
+        setTimeout(() => { location.replace("/replaced"); }, 0);
+        return true;
+        "##,
+    );
+    wait_until(
+        harness,
+        4,
+        r##"location.pathname === "/replaced" && document.readyState === "complete""##,
+    );
+}
+
+/// A traversal that loads the document of an entry again can be redirected to another
+/// origin. The document that it then gets is not given the classic history API state of the
+/// entry, nor its navigation API state: both were set by a document of another origin.
+#[test]
+fn pass8c2_navigation_traversal_redirected_to_another_origin_gets_no_state() {
+    let harness = LiveServoHarness::start(PAGE);
+    let port = harness.eval_js(100, "location.port", false);
+    let port = port.as_str().unwrap();
+    make_an_entry_with_state_that_is_loaded_again(
+        &harness,
+        &format!("/__redirect_after_first__/cross?to=http://localhost:{port}/landed"),
+    );
+    run(
+        &harness,
+        5,
+        r##"setTimeout(() => history.back(), 0); return true;"##,
+    );
+    wait_until(
+        &harness,
+        6,
+        r##"location.hostname === "localhost" && document.readyState === "complete""##,
+    );
+    let landed = run(
+        &harness,
+        7,
+        r##"
+        const out = {
+            href: here(),
+            historyState: history.state,
+            urls: navigation.entries().map((entry) => path(entry.url)),
+            states: navigation.entries().map((entry) => String(entry.getState())),
+            historyLength: history.length,
+        };
+        // Nor does the state come back by way of the entries that this document makes.
+        const states = [];
+        addEventListener("popstate", (event) => states.push(event.state));
+        history.pushState(null, "", "/pushed");
+        history.back();
+        await sleep(300);
+        out.afterPushAndBack = { href: here(), historyState: history.state, states };
+        return out;
+        "##,
+    );
+    assert_eq!(landed["href"], "/landed", "{landed}");
+    assert_eq!(landed["historyState"], serde_json::Value::Null, "{landed}");
+    assert_eq!(landed["urls"], serde_json::json!(["/landed"]), "{landed}");
+    assert_eq!(
+        landed["states"],
+        serde_json::json!(["undefined"]),
+        "{landed}"
+    );
+    assert_eq!(landed["historyLength"], 3, "{landed}");
+    assert_eq!(landed["afterPushAndBack"]["href"], "/landed", "{landed}");
+    assert_eq!(
+        landed["afterPushAndBack"]["historyState"],
+        serde_json::Value::Null,
+        "{landed}"
+    );
+    assert_eq!(
+        landed["afterPushAndBack"]["states"],
+        serde_json::json!([null]),
+        "{landed}"
+    );
+    let text = landed.to_string();
+    assert!(!text.contains("SECRET"), "{text}");
+}
+
+/// When the redirect stays within the origin, the entry keeps its state.
+#[test]
+fn pass8c2_navigation_traversal_redirected_within_the_origin_keeps_its_state() {
+    let harness = LiveServoHarness::start(PAGE);
+    make_an_entry_with_state_that_is_loaded_again(
+        &harness,
+        "/__redirect_after_first__/same?to=/landed",
+    );
+    run(
+        &harness,
+        5,
+        r##"setTimeout(() => history.back(), 0); return true;"##,
+    );
+    wait_until(
+        &harness,
+        6,
+        r##"location.pathname === "/landed" && document.readyState === "complete""##,
+    );
+    let landed = run(
+        &harness,
+        7,
+        r##"
+        return {
+            historyState: history.state,
+            urls: navigation.entries().map((entry) => path(entry.url)),
+            state: navigation.currentEntry.getState(),
+            index: navigation.currentEntry.index,
+        };
+        "##,
+    );
+    assert_eq!(
+        landed["historyState"],
+        serde_json::json!({ "classic": "CLASSIC_SECRET" }),
+        "{landed}"
+    );
+    assert_eq!(landed["state"], "NAVIGATION_SECRET", "{landed}");
+    assert_eq!(
+        landed["urls"],
+        serde_json::json!(["/", "/landed", "/replaced"]),
+        "{landed}"
+    );
+    assert_eq!(landed["index"], 1, "{landed}");
+}
+
+/// A traversal that has to load a document again, and gets no document, is undone: the
+/// document that is still there keeps its place in the session history, and what it does
+/// next is recorded.
+#[test]
+fn pass8c2_navigation_traversal_without_a_document_is_undone() {
+    let harness = LiveServoHarness::start(PAGE);
+    run(
+        &harness,
+        1,
+        r##"setTimeout(() => { location.href = "/__no_content_after_first__/entry"; }, 0); return true;"##,
+    );
+    wait_until(
+        &harness,
+        2,
+        r##"location.pathname.startsWith("/__") && document.readyState === "complete""##,
+    );
+    run(
+        &harness,
+        3,
+        r##"
+        history.pushState(null, "", "/two");
+        setTimeout(() => { location.replace("/three"); }, 0);
+        return true;
+        "##,
+    );
+    wait_until(
+        &harness,
+        4,
+        r##"location.pathname === "/three" && document.readyState === "complete""##,
+    );
+    let res = run(
+        &harness,
+        5,
+        r##"
+        const out = { before: snapshot() };
+        history.back();
+        await sleep(1500);
+        out.afterBack = snapshot();
+        history.pushState({ mine: 1 }, "", "/four");
+        history.pushState({ mine: 2 }, "", "/five");
+        out.afterPushes = snapshot();
+        history.back();
+        await sleep(300);
+        out.afterSecondBack = snapshot();
+        out.state = history.state;
+        return out;
+        "##,
+    );
+    let urls = |snapshot: &serde_json::Value| snapshot["urls"].clone();
+    assert_eq!(
+        urls(&res["before"]),
+        serde_json::json!(["/", "/__no_content_after_first__/entry", "/three"]),
+        "{res}"
+    );
+    assert_eq!(res["afterBack"]["here"], "/three", "{res}");
+    assert_eq!(res["afterBack"]["index"], 2, "{res}");
+    assert_eq!(urls(&res["afterBack"]), urls(&res["before"]), "{res}");
+    assert_eq!(res["afterBack"]["historyLength"], 3, "{res}");
+    assert_eq!(res["afterPushes"]["historyLength"], 5, "{res}");
+    assert_eq!(res["afterPushes"]["index"], 4, "{res}");
+    assert_eq!(res["afterSecondBack"]["here"], "/four", "{res}");
+    assert_eq!(res["afterSecondBack"]["index"], 3, "{res}");
+    assert_eq!(res["state"], serde_json::json!({ "mine": 1 }), "{res}");
+}
+
+/// The state that `navigation.navigate()` is given is for a document of the origin that
+/// called it: a navigation that a redirect takes to another origin does not hand it over.
+#[test]
+fn pass8c2_navigation_navigate_state_does_not_follow_a_redirect_to_another_origin() {
+    let harness = LiveServoHarness::start(PAGE);
+    run(
+        &harness,
+        1,
+        r##"
+        navigation.navigate("/__redirect__?to=/same-origin", { state: "STATE" }).committed.catch(() => {});
+        return true;
+        "##,
+    );
+    wait_until(
+        &harness,
+        2,
+        r##"location.pathname === "/same-origin" && document.readyState === "complete""##,
+    );
+    let same = run(
+        &harness,
+        3,
+        r##"
+        const state = navigation.currentEntry.getState();
+        navigation.navigate("/__redirect__?to=http://localhost:" + location.port + "/other-origin", { state: "STATE" })
+            .committed.catch(() => {});
+        return { state };
+        "##,
+    );
+    assert_eq!(same["state"], "STATE", "{same}");
+    wait_until(
+        &harness,
+        4,
+        r##"location.hostname === "localhost" && document.readyState === "complete""##,
+    );
+    let other = run(
+        &harness,
+        5,
+        r##"return { here: here(), state: String(navigation.currentEntry.getState()) };"##,
+    );
+    assert_eq!(other["here"], "/other-origin", "{other}");
+    assert_eq!(other["state"], "undefined", "{other}");
+}
+
+/// The budget for navigation API state is per origin: a document that fills its own does not
+/// push out the state of the entries of another origin in the same tab.
+#[test]
+fn pass8c2_navigation_state_budget_is_per_origin() {
+    let harness = LiveServoHarness::start(PAGE);
+    run(
+        &harness,
+        1,
+        r##"
+        history.pushState(null, "", "/kept");
+        navigation.updateCurrentEntry({ state: "kept" + "z".repeat(3.5 * 1024 * 1024) });
+        setTimeout(() => { location.href = "http://localhost:" + location.port + "/other"; }, 0);
+        return true;
+        "##,
+    );
+    wait_until(
+        &harness,
+        2,
+        r##"location.hostname === "localhost" && document.readyState === "complete""##,
+    );
+    run(
+        &harness,
+        3,
+        r##"
+        const large = "y".repeat(3.5 * 1024 * 1024);
+        for (let i = 0; i < 12; i++) {
+            history.pushState(null, "", "/state/" + i);
+            navigation.updateCurrentEntry({ state: i + large });
+        }
+        setTimeout(() => history.go(-13), 0);
+        return true;
+        "##,
+    );
+    wait_until(
+        &harness,
+        4,
+        r##"location.hostname === "127.0.0.1" && location.pathname === "/kept""##,
+    );
+    // A new document of 127.0.0.1, which has to ask for the state.
+    run(
+        &harness,
+        5,
+        r##"window.__old = true; setTimeout(() => location.reload(), 0); return true;"##,
+    );
+    wait_until(
+        &harness,
+        6,
+        r##"window.__old === undefined && location.pathname === "/kept" && document.readyState === "complete""##,
+    );
+    let res = run(
+        &harness,
+        7,
+        r##"
+        const state = navigation.currentEntry.getState();
+        return { state: state === undefined ? "undefined" : state.slice(0, 4) };
+        "##,
+    );
+    assert_eq!(res["state"], "kept", "{res}");
+}
+
 /// The entries of a frame keep 32 MiB of navigation API state between them. Past that, the
 /// entries that are farthest from the current one lose theirs: `getState()` returns
 /// `undefined` for them in every document that had not read the state yet, and the page is

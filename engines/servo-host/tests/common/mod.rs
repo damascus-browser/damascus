@@ -39,7 +39,11 @@ impl TestHttpServer {
                         let path = request.split_whitespace().nth(1).unwrap_or("/");
                         // `/__redirect__?to=URL` redirects to URL, and so does
                         // `/__redirect_after_first__/NAME?to=URL` from the second request
-                        // for that path on. Every other path is answered with the page.
+                        // for that path on. `/__no_content_after_first__/NAME` is answered
+                        // with 204 No Content from the second request on. Every other path
+                        // is answered with the page.
+                        let no_content = path.starts_with("/__no_content_after_first__/")
+                            && !seen_paths.insert(path.to_owned());
                         let redirect_to = path.split_once("?to=").and_then(|(prefix, to)| {
                             if prefix == "/__redirect__" {
                                 return Some(to);
@@ -50,6 +54,7 @@ impl TestHttpServer {
                             None
                         });
                         let resp = match redirect_to {
+                            _ if no_content => "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".to_owned(),
                             Some(to) => format!(
                                 "HTTP/1.1 302 Found\r\nLocation: {to}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             ),
@@ -281,19 +286,26 @@ impl Drop for LiveServoHarness {
     }
 }
 
-
 /// Standard (RFC 4648) base64 encoding, used to embed binary media fixtures in test pages.
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16) |
-            (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) |
-            u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
         out.push(TABLE[(n >> 18) as usize & 63] as char);
         out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
