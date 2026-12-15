@@ -440,9 +440,9 @@ fn drain_pending_frames_and_events(host: &SpawnedServoHost) {
 }
 
 fn wait_for_rendered_frame(host: &SpawnedServoHost, target_tab: TabId, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
     #[cfg(target_os = "macos")]
     if let Some(ref rx) = host.surface_frames {
+        let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(frame) if frame.meta.tab_id == target_tab => return true,
