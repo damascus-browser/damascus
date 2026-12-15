@@ -2840,3 +2840,47 @@ fn pass8c2_webcodecs_inactive_codecs_are_reclaimed_for_other_globals() {
     assert_eq!(after["busy"], "configured", "{res}");
     assert_engine_alive(&harness, 2);
 }
+
+/// The implementation of a codec reports an input as processed before the outputs for it.
+/// A codec that the page did not keep, and did not flush, still delivers those outputs,
+/// whenever the garbage collector runs: it stays alive for a while after its last event.
+#[test]
+fn pass8c2_webcodecs_unreferenced_codecs_deliver_their_outputs_under_gc_pressure() {
+    let harness = LiveServoHarness::start(PAGE);
+    let body = format!(
+        r#"{GC_HELPERS}
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const errors = [];
+        const outputs = [];
+        const count = 12;
+        const pixels = new Uint8Array(1280 * 720 * 4).fill(90);
+        for (let i = 0; i < count; i++) {{
+            outputs.push(0);
+            // Nothing keeps the encoder.
+            const encoder = new VideoEncoder({{ output: () => {{ outputs[i]++; }}, error: (e) => errors.push(i + ":" + e.name) }});
+            encoder.configure({{ codec: "vp8", width: 1280, height: 720 }});
+            for (let k = 0; k < 2; k++) {{
+                const frame = new VideoFrame(pixels, {{ format: "RGBA", codedWidth: 1280, codedHeight: 720, timestamp: k * 33333 }});
+                encoder.encode(frame);
+                frame.close();
+            }}
+            // Collect while the pipeline is working, and after it took the inputs.
+            for (let n = 0; n < 8; n++) {{
+                churn(1);
+                // Enough external memory to make a full collection due.
+                let buffers = [];
+                for (let b = 0; b < 40; b++) buffers.push(new ArrayBuffer(32 << 20));
+                buffers = null;
+                await sleep(0);
+            }}
+        }}
+        for (let i = 0; i < 6; i++) {{ churn(4); await sleep(50); }}
+        await sleep(400);
+        return {{ errors, outputs }};
+        "#
+    );
+    let res = run_codec(&harness, 1, &body);
+    assert_eq!(res["errors"], serde_json::json!([]), "{res}");
+    assert_eq!(res["outputs"], serde_json::json!(vec![2; 12]), "{res}");
+    assert_engine_alive(&harness, 2);
+}
