@@ -110,6 +110,29 @@ direnv exec . cargo clippy --manifest-path engines/servo-host/Cargo.toml --all-t
 direnv exec . cargo bench -p privacy-broker
 ```
 
+### Rooting lint for the Servo fork (`crown`)
+
+Servo's `crown` lint reports DOM objects, promises and JS values that are held outside of
+storage the garbage collector traces. Upstream Servo builds with it in CI, and the fork has to
+stay clean under it too. It is a separate compiler driver, so it does not run as part of
+`cargo clippy`:
+
+```bash
+# Check the Servo fork that engines/servo-host builds; exits non-zero on any finding
+scripts/crown_check.sh
+
+# List every finding of a tree that is not clean, instead of stopping at the first crate
+scripts/crown_check.sh --warn
+```
+
+The script builds what it needs (the Rust toolchain that the fork pins, with `rustc-dev`, and
+crown itself) under `~/.cache/damascus-crown`, or under `CROWN_CACHE_DIR`. The first run
+downloads about 2.5 GiB and takes a few minutes; later runs take about a minute. It needs Nix,
+or a matching toolchain given with `CROWN_TOOLCHAIN`; `scripts/crown_check.sh --help` has the
+details. Crown only knows the types that Servo marks as needing a root: it says nothing about
+raw `*mut JSObject` or `JSVal` values, which the stress tests in
+`engines/servo-host/tests/pass8c2_standards/` cover.
+
 ---
 
 ## Licensing & Attribution Verification
