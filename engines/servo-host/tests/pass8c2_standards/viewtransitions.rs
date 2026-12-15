@@ -736,6 +736,95 @@ fn pass8c2_viewtransitions_pseudo_tree_geometry_and_default_styles() {
     assert_eq!(res["afterSkip"], "", "{res}");
 }
 
+/// Each transition has its own dynamic styles: the geometry of the groups is the one of the
+/// elements at the time, not the one of the first transition of the document.
+#[test]
+fn pass8c2_viewtransitions_later_transitions_have_their_own_dynamic_styles() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run(
+        &harness,
+        1,
+        r#"
+        document.body.insertAdjacentHTML("beforeend", '<div style="height: 2000px"></div>');
+        const box = document.getElementById("box");
+        box.style.viewTransitionName = "box";
+        addStyle("::view-transition-group(box) { animation: none }");
+        const translation = (transform) => transform.replace(/^matrix(3d)?\(|\)$/g, "")
+            .split(", ").slice(-4, -2).map(Number);
+        const out = {};
+        const attempt = async (label, change) => {
+            await nextFrame();
+            // The old state, where the group starts when it animates.
+            const transition = document.startViewTransition(change);
+            await transition.ready;
+            const group = pseudoStyle("::view-transition-group(box)");
+            const rect = box.getBoundingClientRect();
+            out[label] = {
+                group: [...translation(group.transform), group.width, group.height],
+                box: [rect.x, rect.y, rect.width + "px", rect.height + "px"],
+            };
+            transition.skipTransition();
+            await transition.finished;
+        };
+        await attempt("first", () => {});
+        await attempt("moved", () => {
+            box.style.left = "300px";
+            box.style.width = "150px";
+        });
+        window.scrollTo(0, 40);
+        await attempt("scrolled", () => {});
+        await attempt("movedDown", () => { box.style.top = "400px"; });
+        window.scrollTo(0, 700);
+        await attempt("outOfView", () => {});
+
+        // What made the second transition use the styles of the first: a style element that
+        // is removed from a shadow tree, and one that is added to it later.
+        const host = document.createElement("div");
+        document.body.appendChild(host);
+        const root = host.attachShadow({ mode: "open" });
+        const span = root.appendChild(document.createElement("span"));
+        const spacing = () => getComputedStyle(span).letterSpacing;
+        const first = document.createElement("style");
+        first.textContent = "span { letter-spacing: 3px }";
+        root.appendChild(first);
+        await nextFrame();
+        out.shadow = [spacing()];
+        first.remove();
+        await nextFrame();
+        out.shadow.push(spacing());
+        const second = root.appendChild(document.createElement("style"));
+        second.textContent = "span { letter-spacing: 5px }";
+        await nextFrame();
+        out.shadow.push(spacing());
+        second.textContent = "span { letter-spacing: 7px }";
+        out.shadow.push(spacing());
+        return out;
+        "#,
+    );
+    assert_eq!(
+        res["first"]["group"],
+        serde_json::json!([100, 50, "200px", "100px"]),
+        "{res}"
+    );
+    for (label, expected) in [
+        ("moved", serde_json::json!([300, 50, "150px", "100px"])),
+        ("scrolled", serde_json::json!([300, 10, "150px", "100px"])),
+        ("movedDown", serde_json::json!([300, 360, "150px", "100px"])),
+        (
+            "outOfView",
+            serde_json::json!([300, -300, "150px", "100px"]),
+        ),
+    ] {
+        assert_eq!(res[label]["group"], expected, "{label}: {res}");
+        assert_eq!(res[label]["box"], expected, "{label}: {res}");
+    }
+    assert_eq!(
+        res["shadow"],
+        serde_json::json!(["3px", "normal", "5px", "7px"]),
+        "{res}"
+    );
+}
+
 #[test]
 fn pass8c2_viewtransitions_author_styles_override_the_dynamic_styles() {
     let harness = LiveServoHarness::start(PAGE);
@@ -1993,6 +2082,87 @@ mod pixels {
             }
         }
         assert!(blended, "the two states are cross-faded");
+    }
+
+    /// A page whose document element is a containing block for fixed positioned boxes, and
+    /// which scrolls.
+    const TRANSFORMED_ROOT_PAGE: &str = r#"<!doctype html><html><head><style>
+      html, body { margin: 0; }
+      html { transform: translateX(20px); }
+      body { background: rgb(255, 0, 0); }
+      #box { position: absolute; left: 50px; top: 100px; width: 100px; height: 100px;
+             background: rgb(0, 0, 255); view-transition-name: box; }
+      ::view-transition-group(*) { animation-duration: 0.3s; }
+    </style></head><body><div id="box"></div><div style="height: 2000px"></div></body></html>"#;
+
+    /// The pseudo-element tree covers the snapshot containing block, wherever the document
+    /// element is and however far the page is scrolled: a transition between two equal
+    /// states of a scrolled page with a transformed document element changes no pixel.
+    #[test]
+    fn pass8c2_viewtransitions_tree_is_placed_in_the_viewport_of_a_transformed_scrolled_root() {
+        // The strip that the document element moved away from, which the canvas background
+        // covers. Three points of the page, the last two below what the first screen of the
+        // document shows once it is scrolled. And the named box: at 70 to 170 by 100 to 200,
+        // and by 60 to 160 once the page is scrolled by 40.
+        let harness = PixelHarness::start(
+            TRANSFORMED_ROOT_PAGE,
+            &[(5, 50), (400, 50), (400, 570), (780, 590), (120, 110)],
+        );
+        let expected = [RED, RED, RED, RED, BLUE];
+        for (request_id, scroll_y) in [(1, 0), (2, 40), (3, 700)] {
+            let res = harness.run(
+                request_id,
+                &format!(
+                    "window.scrollTo(0, {scroll_y}); await nextFrame(); await nextFrame(); \
+                     return {{ y: scrollY }};"
+                ),
+            );
+            assert_eq!(res["y"], scroll_y, "{res}");
+            // The box is out of view once the page is scrolled by 700.
+            let expected = if scroll_y != 700 {
+                expected.to_vec()
+            } else {
+                vec![RED; 5]
+            };
+            assert_eq!(harness.settled_colors(), expected, "scrolled by {scroll_y}");
+
+            let before = harness.frames().len();
+            let res = harness.run(
+                request_id + 10,
+                r#"
+                const results = [];
+                for (let i = 0; i < 2; i++) {
+                    const transition = document.startViewTransition(() => {});
+                    await transition.ready;
+                    const tree = pseudoStyle("::view-transition");
+                    results.push([tree.width, tree.height, await settled(transition.finished)]);
+                    await sleep(100);
+                }
+                return { results };
+                "#,
+            );
+            assert_eq!(
+                res["results"],
+                serde_json::json!([
+                    ["800px", "600px", "fulfilled"],
+                    ["800px", "600px", "fulfilled"]
+                ]),
+                "{res}"
+            );
+            harness.settled_colors();
+            let frames = harness.frames().split_off(before);
+            assert!(frames.len() >= 20, "only {} frames", frames.len());
+            for frame in &frames {
+                for (color, expected) in frame.colors.iter().zip(&expected) {
+                    assert!(
+                        close(*color, *expected, 2),
+                        "scrolled by {scroll_y}, a frame of a transition between equal states \
+                         shows {:?}, not {expected:?}",
+                        frame.colors
+                    );
+                }
+            }
+        }
     }
 
     /// The memory that the process accounts for, textures included, in megabytes.
