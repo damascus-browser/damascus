@@ -34,6 +34,12 @@ const HELPERS: &str = r#"
         return style;
     };
     const pseudoStyle = (pseudo) => getComputedStyle(document.documentElement, pseudo);
+    const addStyleTo = (parent, css) => {
+        const style = document.createElement("style");
+        style.textContent = css;
+        parent.appendChild(style);
+        return style;
+    };
 "#;
 
 fn run(harness: &LiveServoHarness, request_id: u64, body: &str) -> serde_json::Value {
@@ -859,6 +865,387 @@ fn pass8c2_viewtransitions_compat_audit_probe_passes() {
     assert_eq!(res["status"], "pass", "{res}");
 }
 
+/// A page for the tests with frames: every path gives this page, and it is one with named
+/// elements at `/named`.
+const FRAMES_PAGE: &str = r#"<!doctype html><html><head><style>
+  html, body { margin: 0; }
+  body { background: rgb(255, 0, 0); }
+  .named { float: left; width: 20px; height: 20px; background: rgb(0, 0, 255); }
+</style></head><body><script>
+  if (location.pathname === "/named") {
+    for (let i = 0; i < 40; i++) {
+      const div = document.createElement("div");
+      div.className = "named";
+      div.style.viewTransitionName = "n" + i;
+      document.body.appendChild(div);
+    }
+  }
+</script></body></html>"#;
+
+/// JS that adds an iframe with the page at the given path, and waits for it to load.
+const ADD_FRAME: &str = r#"
+    const addFrame = async (path) => {
+        const frame = document.createElement("iframe");
+        frame.style.cssText = "width: 600px; height: 400px; border: 0";
+        frame.src = path;
+        await new Promise((resolve) => { frame.onload = resolve; document.body.appendChild(frame); });
+        await nextFrame();
+        await nextFrame();
+        return frame;
+    };
+"#;
+
+#[test]
+fn pass8c2_viewtransitions_transition_in_an_iframe() {
+    let harness = LiveServoHarness::start(FRAMES_PAGE);
+    let res = run(
+        &harness,
+        1,
+        &format!(
+            r#"{ADD_FRAME}
+        const frame = await addFrame("/named");
+        const win = frame.contentWindow;
+        const doc = frame.contentDocument;
+        const transition = doc.startViewTransition(() => {{
+            doc.body.style.background = "rgb(0, 255, 0)";
+        }});
+        const ready = await settled(transition.ready);
+        const inFrame = win.getComputedStyle(doc.documentElement, "::view-transition-group(n3)");
+        const inParent = getComputedStyle(document.documentElement, "::view-transition");
+        const groupWidth = inFrame.width;
+        const parentTree = inParent.position;
+        const finished = await settled(transition.finished);
+        return {{
+            named: doc.querySelectorAll(".named").length,
+            ready, groupWidth, parentTree, finished,
+            after: win.getComputedStyle(doc.documentElement, "::view-transition").position,
+        }};
+        "#
+        ),
+    );
+    assert_eq!(res["named"], 40, "{res}");
+    assert_eq!(res["ready"], "fulfilled", "{res}");
+    assert_eq!(res["groupWidth"], "20px", "{res}");
+    // The transition of the frame is not one of its parent.
+    assert_eq!(res["parentTree"], "", "{res}");
+    assert_eq!(res["finished"], "fulfilled", "{res}");
+    assert_eq!(res["after"], "", "{res}");
+}
+
+/// The update callback of a transition in an iframe waits for a promise of the parent. The
+/// iframe is removed, its named elements are removed and collected, and then the promise is
+/// resolved. The transition must not go on to read a layout that no longer is one: this used
+/// to read through the addresses of the collected nodes.
+#[test]
+fn pass8c2_viewtransitions_frame_removed_during_the_update_callback() {
+    let harness = LiveServoHarness::start(FRAMES_PAGE);
+    let res = run(
+        &harness,
+        1,
+        &format!(
+            r#"{ADD_FRAME}
+        const frame = await addFrame("/named");
+        let doc = frame.contentDocument;
+        let release;
+        const gate = new Promise((resolve) => {{ release = resolve; }});
+        let callbackCalled = false;
+        const transition = doc.startViewTransition(() => {{ callbackCalled = true; return gate; }});
+        const log = [];
+        transition.ready.then(() => log.push("ready"), (e) => log.push("ready:" + (e && e.name)));
+        transition.finished.then(
+            () => log.push("finished"), (e) => log.push("finished:" + (e && e.name)));
+        for (let i = 0; i < 100 && !callbackCalled; i++) await sleep(20);
+
+        frame.remove();
+        await sleep(200);
+        doc.body.textContent = "";
+        doc = null;
+        for (let round = 0; round < 20; round++) {{
+            const junk = [];
+            for (let i = 0; i < 100000; i++) junk.push({{ i, a: [i] }});
+            await sleep(10);
+        }}
+        release();
+        await sleep(500);
+
+        // The engine is still there, and so are the transitions of the parent.
+        const later = document.startViewTransition(() => {{
+            document.body.style.background = "rgb(0, 255, 0)";
+        }});
+        return {{ callbackCalled, log, later: await settled(later.finished) }};
+        "#
+        ),
+    );
+    assert_eq!(res["callbackCalled"], true, "{res}");
+    assert_eq!(strings(&res["log"])[0], "ready:InvalidStateError", "{res}");
+    assert_eq!(res["later"], "fulfilled", "{res}");
+}
+
+#[test]
+fn pass8c2_viewtransitions_frame_removed_while_animating() {
+    let harness = LiveServoHarness::start(FRAMES_PAGE);
+    let res = run(
+        &harness,
+        1,
+        &format!(
+            r#"{ADD_FRAME}
+        const frame = await addFrame("/named");
+        const win = frame.contentWindow;
+        let doc = frame.contentDocument;
+        const style = doc.createElement("style");
+        style.textContent = `::view-transition-group(*), ::view-transition-old(*),
+            ::view-transition-new(*) {{ animation-duration: 600s; animation-play-state: paused }}`;
+        doc.head.appendChild(style);
+        const transition = doc.startViewTransition(() => {{}});
+        const ready = await settled(transition.ready);
+        await nextFrame();
+        const groupWidth =
+            win.getComputedStyle(doc.documentElement, "::view-transition-group(n0)").width;
+
+        frame.remove();
+        await sleep(200);
+        // A document that is not fully active does not start a transition either.
+        const inactive = doc.startViewTransition(() => {{}});
+        const inactiveReady = await settled(inactive.ready);
+        doc = null;
+        for (let round = 0; round < 10; round++) {{
+            const junk = [];
+            for (let i = 0; i < 100000; i++) junk.push({{ i, a: [i] }});
+            await sleep(10);
+        }}
+
+        const later = document.startViewTransition(() => {{
+            document.body.style.background = "rgb(0, 255, 0)";
+        }});
+        return {{ ready, groupWidth, inactiveReady, later: await settled(later.finished) }};
+        "#
+        ),
+    );
+    assert_eq!(res["ready"], "fulfilled", "{res}");
+    assert_eq!(res["groupWidth"], "20px", "{res}");
+    assert_eq!(res["inactiveReady"], "rejected:InvalidStateError", "{res}");
+    assert_eq!(res["later"], "fulfilled", "{res}");
+}
+
+/// The pseudo-element tree is in a shadow tree of the document element that the page has no
+/// way to, including when the document element is a custom element with `ElementInternals`.
+#[test]
+fn pass8c2_viewtransitions_custom_element_root_does_not_expose_the_tree() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run(
+        &harness,
+        1,
+        r#"
+        class XRoot extends HTMLElement {
+            constructor() { super(); this.internals = this.attachInternals(); }
+        }
+        customElements.define("x-root", XRoot);
+        const root = document.createElement("x-root");
+        const body = document.createElement("body");
+        body.textContent = "hello";
+        root.appendChild(body);
+        document.replaceChild(root, document.documentElement);
+        await nextFrame();
+
+        addStyleTo(body, `::view-transition-group(*) { animation-duration: 20s }`);
+        const transition = document.startViewTransition(() => { body.textContent = "bye"; });
+        const ready = await settled(transition.ready);
+        const out = {
+            ready,
+            isCustom: document.documentElement === root && root.internals instanceof ElementInternals,
+            internalsShadowRoot: String(root.internals.shadowRoot),
+            shadowRoot: String(root.shadowRoot),
+            oldAnimation: pseudoStyle("::view-transition-old(root)").animationName,
+            bodySlot: String(body.assignedSlot),
+            childNodes: Array.from(root.childNodes).map((node) => node.nodeName),
+        };
+        transition.skipTransition();
+        out.finished = await settled(transition.finished);
+        out.internalsShadowRootAfter = String(root.internals.shadowRoot);
+        return out;
+        "#,
+    );
+    assert_eq!(res["ready"], "fulfilled", "{res}");
+    assert_eq!(res["isCustom"], true, "{res}");
+    assert_eq!(res["internalsShadowRoot"], "null", "{res}");
+    assert_eq!(res["shadowRoot"], "null", "{res}");
+    assert_eq!(res["bodySlot"], "null", "{res}");
+    assert_eq!(res["childNodes"], serde_json::json!(["BODY"]), "{res}");
+    assert!(
+        res["oldAnimation"].as_str().unwrap().contains("fade-out"),
+        "the transition has its tree: {res}"
+    );
+    assert_eq!(res["finished"], "fulfilled", "{res}");
+    assert_eq!(res["internalsShadowRootAfter"], "null", "{res}");
+}
+
+/// The style sheet that the engine makes for a transition is not the page's, so the policy of
+/// the page for its inline styles does not stop it, while it still stops those of the page.
+#[test]
+fn pass8c2_viewtransitions_work_under_a_content_security_policy_for_styles() {
+    const CSP_PAGE: &str = r#"<!doctype html><html><head>
+      <meta http-equiv="Content-Security-Policy" content="style-src 'none'">
+    </head><body><div id="box" style="width: 100px"></div></body></html>"#;
+    let harness = LiveServoHarness::start(CSP_PAGE);
+    let res = run(
+        &harness,
+        1,
+        r#"
+        const blocked = addStyle(`body { color: rgb(1, 2, 3) }`);
+        const transition = document.startViewTransition(() => {});
+        const ready = await settled(transition.ready);
+        const out = {
+            ready,
+            pageSheet: String(blocked.sheet),
+            bodyColor: getComputedStyle(document.body).color,
+            groupWidth: pseudoStyle("::view-transition-group(root)").width,
+            oldAnimation: pseudoStyle("::view-transition-old(root)").animationName,
+        };
+        // A style element that the page makes during the transition is the page's as well.
+        const during = addStyle(`body { color: rgb(4, 5, 6) }`);
+        out.pageSheetDuring = String(during.sheet);
+        out.finished = await settled(transition.finished);
+        return out;
+        "#,
+    );
+    assert_eq!(res["ready"], "fulfilled", "{res}");
+    assert_eq!(
+        res["pageSheet"], "null",
+        "the policy applies to the page: {res}"
+    );
+    assert_eq!(res["pageSheetDuring"], "null", "{res}");
+    assert_eq!(res["bodyColor"], "rgb(0, 0, 0)", "{res}");
+    assert_eq!(res["groupWidth"], "800px", "{res}");
+    assert_eq!(
+        res["oldAnimation"], "-ua-view-transition-fade-out, -ua-mix-blend-mode-plus-lighter",
+        "{res}"
+    );
+    assert_eq!(res["finished"], "fulfilled", "{res}");
+}
+
+/// The images of a transition are textures that the renderer keeps for as long as the
+/// transition lasts. A transition that would need too many of them is skipped.
+#[test]
+fn pass8c2_viewtransitions_image_memory_is_capped() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run(
+        &harness,
+        1,
+        r#"
+        const add = (count, size) => {
+            const divs = [];
+            for (let i = 0; i < count; i++) {
+                const div = document.createElement("div");
+                div.style.cssText = `position: absolute; left: 0; top: 0; width: ${size}px;
+                    height: ${size}px; view-transition-name: big${i}`;
+                document.body.appendChild(div);
+                divs.push(div);
+            }
+            return divs;
+        };
+        const attempt = async () => {
+            let callbackCalled = false;
+            const transition = document.startViewTransition(() => { callbackCalled = true; });
+            const ready = await settled(transition.ready);
+            if (ready === "fulfilled") transition.skipTransition();
+            return {
+                ready,
+                updateCallbackDone: await settled(transition.updateCallbackDone),
+                finished: await settled(transition.finished),
+                callbackCalled,
+            };
+        };
+
+        // One element much larger than the viewport is fine.
+        let divs = add(1, 3000);
+        const one = await attempt();
+        divs.forEach((div) => div.remove());
+
+        // Eight of 4000 by 4000 would be a gigabyte of textures.
+        divs = add(8, 4000);
+        const many = await attempt();
+        divs.forEach((div) => div.remove());
+
+        // Too much in the new state only is too much as well.
+        const transition = document.startViewTransition(() => { divs = add(8, 4000); });
+        const grown = {
+            ready: await settled(transition.ready),
+            finished: await settled(transition.finished),
+        };
+        divs.forEach((div) => div.remove());
+
+        return { one, many, grown, after: await attempt() };
+        "#,
+    );
+    assert_eq!(res["one"]["ready"], "fulfilled", "{res}");
+    assert_eq!(res["many"]["ready"], "rejected:InvalidStateError", "{res}");
+    // A transition that is skipped still updates the page.
+    assert_eq!(res["many"]["callbackCalled"], true, "{res}");
+    assert_eq!(res["many"]["updateCallbackDone"], "fulfilled", "{res}");
+    assert_eq!(res["many"]["finished"], "fulfilled", "{res}");
+    assert_eq!(res["grown"]["ready"], "rejected:InvalidStateError", "{res}");
+    assert_eq!(res["grown"]["finished"], "fulfilled", "{res}");
+    assert_eq!(res["after"]["ready"], "fulfilled", "{res}");
+}
+
+/// What is not implemented is not there: `view-transition-class` and the selectors for it
+/// are of Level 2. And the names in selectors serialize as they were written.
+#[test]
+fn pass8c2_viewtransitions_class_is_not_supported_and_names_serialize() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run(
+        &harness,
+        1,
+        r#"
+        const style = addStyle(`
+            ::view-transition-group(card) { color: red }
+            ::view-transition-old(*) { color: red }
+            ::view-transition-new(\\31 23) { color: red }
+            ::view-transition-group(*.wide) { color: red }
+            ::view-transition-group(root) { letter-spacing: 3px }
+        `);
+        const selectors = Array.from(style.sheet.cssRules).map((rule) => rule.selectorText);
+        // More names than there is room for in the table that selectors are serialized from.
+        let parsed = 0;
+        for (let i = 0; i < 6000; i++) {
+            if (CSS.supports(`selector(::view-transition-group(spam-${i}))`)) parsed++;
+        }
+        const transition = document.startViewTransition(() => {});
+        await transition.ready;
+        const out = {
+            selectors,
+            parsed,
+            classProperty: CSS.supports("view-transition-class", "card"),
+            classStyle: "viewTransitionClass" in document.body.style,
+            classSelector: CSS.supports("selector(::view-transition-group(*.wide))"),
+            // Rules still match by name after that.
+            cardBefore: pseudoStyle("::view-transition-group(root)").color,
+            rootRule: pseudoStyle("::view-transition-group(root)").letterSpacing,
+        };
+        transition.skipTransition();
+        await transition.finished;
+        return out;
+        "#,
+    );
+    assert_eq!(
+        res["selectors"],
+        serde_json::json!([
+            "::view-transition-group(card)",
+            "::view-transition-old(*)",
+            "::view-transition-new(\\31 23)",
+            "::view-transition-group(root)"
+        ]),
+        "{res}"
+    );
+    assert_eq!(res["parsed"], 6000, "{res}");
+    assert_eq!(res["classProperty"], false, "{res}");
+    assert_eq!(res["classStyle"], false, "{res}");
+    assert_eq!(res["classSelector"], false, "{res}");
+    // `::view-transition-group(card)` is not a rule for the group of the root.
+    assert_eq!(res["cardBefore"], "rgb(0, 0, 0)", "{res}");
+    assert_eq!(res["rootRule"], "3px", "{res}");
+}
+
 #[cfg(target_os = "macos")]
 mod pixels {
     //! What a view transition really puts on screen: these tests read the pixels of the frames
@@ -1362,5 +1749,196 @@ mod pixels {
         );
         assert_eq!(res["stillThere"], "paused", "{res}");
         assert_eq!(harness.settled_colors(), [BLUE]);
+    }
+
+    /// A dark page, whose transitions take long enough to be seen in a few frames.
+    const DARK_PAGE: &str = r#"<!doctype html><html><head><style>
+      html, body { margin: 0; }
+      html { background: rgb(0, 0, 0); }
+      #box { position: absolute; left: 100px; top: 100px; width: 200px; height: 200px;
+             background: rgb(0, 0, 0); view-transition-name: box; }
+      ::view-transition-group(*) { animation-duration: 0.2s; animation-timing-function: linear; }
+    </style></head><body><div id="box"></div></body></html>"#;
+
+    /// The pseudo-element tree is only shown once the images of the new state exist. Without
+    /// them the old images fade out over nothing, which shows as a flash of whatever is
+    /// behind the page: no frame of a transition between two dark states is any brighter
+    /// than the brighter of the two.
+    #[test]
+    fn pass8c2_viewtransitions_no_frame_is_brighter_than_the_old_and_new_states() {
+        // The page, the named box, and a point near a corner.
+        let harness = PixelHarness::start(DARK_PAGE, &[(400, 400), (200, 200), (790, 10)]);
+        assert_eq!(harness.settled_colors(), [[0, 0, 0]; 3]);
+
+        let before = harness.frames().len();
+        let res = harness.run(
+            1,
+            r#"
+            const results = [];
+            for (let i = 0; i < 4; i++) {
+                const transition = document.startViewTransition(() => {});
+                results.push(await settled(transition.finished));
+                await sleep(100);
+            }
+            return { results };
+            "#,
+        );
+        assert_eq!(
+            res["results"],
+            serde_json::json!(["fulfilled", "fulfilled", "fulfilled", "fulfilled"])
+        );
+        harness.settled_colors();
+        let frames = harness.frames().split_off(before);
+        assert!(frames.len() >= 20, "only {} frames", frames.len());
+        for frame in &frames {
+            for color in &frame.colors {
+                assert!(
+                    close(*color, [0, 0, 0], 2),
+                    "a frame of a transition from black to black shows {color:?}: {:?}",
+                    frames
+                        .iter()
+                        .map(|frame| frame.colors.clone())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+
+        // From black to a dark gray: nothing is brighter than the gray, at any time.
+        let before = harness.frames().len();
+        let res = harness.run(
+            2,
+            r#"
+            const transition = document.startViewTransition(() => {
+                document.documentElement.style.background = "rgb(40, 40, 40)";
+                document.getElementById("box").style.background = "rgb(40, 40, 40)";
+            });
+            return { finished: await settled(transition.finished) };
+            "#,
+        );
+        assert_eq!(res["finished"], "fulfilled");
+        assert_eq!(harness.settled_colors(), [[40, 40, 40]; 3]);
+        let frames = harness.frames().split_off(before);
+        let mut blended = false;
+        for frame in &frames {
+            for color in &frame.colors {
+                assert!(
+                    color.iter().all(|channel| *channel <= 42),
+                    "a frame of a transition from black to rgb(40, 40, 40) shows {color:?}: {:?}",
+                    frames
+                        .iter()
+                        .map(|frame| frame.colors.clone())
+                        .collect::<Vec<_>>()
+                );
+                blended |= color[0] > 5 && color[0] < 35;
+            }
+        }
+        assert!(blended, "the two states are cross-faded");
+    }
+
+    /// The memory that the process accounts for, textures included, in megabytes.
+    fn footprint_mb(pid: u32) -> f64 {
+        let output = Command::new("/usr/bin/footprint")
+            .arg(pid.to_string())
+            .output()
+            .expect("run footprint");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let line = text
+            .lines()
+            .find(|line| line.contains("Footprint:"))
+            .unwrap_or_else(|| panic!("no footprint in `{text}`"));
+        let mut words = line.split("Footprint:").nth(1).unwrap().split_whitespace();
+        let value: f64 = words.next().unwrap().parse().unwrap();
+        match words.next().unwrap() {
+            "KB" => value / 1024.,
+            "MB" => value,
+            "GB" => value * 1024.,
+            unit => panic!("unexpected unit {unit} in `{line}`"),
+        }
+    }
+
+    /// Every path gives this page. At `/child` it has four large named elements, and starts
+    /// a transition that it holds, then tells its parent.
+    const TEARDOWN_PAGE: &str = r#"<!doctype html><html><head><style>
+      html, body { margin: 0; }
+      ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) {
+        animation-duration: 600s; animation-play-state: paused;
+      }
+    </style></head><body><script>
+      if (location.pathname === "/child") {
+        for (let i = 0; i < 4; i++) {
+          const div = document.createElement("div");
+          div.style.cssText = `position: absolute; left: 0; top: 0; width: 2000px; height: 2000px;
+            background: rgb(${i}, 200, 255); view-transition-name: big${i}`;
+          document.body.appendChild(div);
+        }
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          const transition = document.startViewTransition(() => {});
+          transition.ready.then(
+            () => requestAnimationFrame(() => requestAnimationFrame(
+              () => parent.postMessage("ready", "*"))),
+            (e) => parent.postMessage("failed:" + e.name, "*"));
+        }));
+      }
+    </script></body></html>"#;
+
+    /// The images of a transition are deleted when its document goes away in the middle of
+    /// it. Each of these teardowns used to leave 128 MB of textures in the renderer for good.
+    #[test]
+    fn pass8c2_viewtransitions_images_are_deleted_when_the_document_goes_away() {
+        let harness = PixelHarness::start(TEARDOWN_PAGE, &[(400, 300)]);
+        harness.settled_colors();
+        let teardowns = r#"
+            const results = [];
+            for (let i = 0; i < 3; i++) {
+                const frame = document.createElement("iframe");
+                frame.style.cssText = "width: 700px; height: 500px; border: 0";
+                frame.src = "/child";
+                const message = new Promise((resolve) => {
+                    const listener = (event) => {
+                        removeEventListener("message", listener);
+                        resolve(event.data);
+                    };
+                    addEventListener("message", listener);
+                });
+                document.body.appendChild(frame);
+                results.push(await Promise.race([message, sleep(8000).then(() => "no message")]));
+                await sleep(200);
+                frame.remove();
+                await sleep(300);
+            }
+            for (let i = 0; i < 6; i++) {
+                document.body.style.outline = (i % 2) + "px solid red";
+                await sleep(100);
+            }
+            return { results };
+        "#;
+
+        // The first round also pays for whatever the engine sets up once.
+        let res = harness.run(1, teardowns);
+        assert_eq!(
+            res["results"],
+            serde_json::json!(["ready", "ready", "ready"])
+        );
+        let pid = harness.child.id();
+        let after_first_round = footprint_mb(pid);
+
+        let res = harness.run(2, teardowns);
+        assert_eq!(
+            res["results"],
+            serde_json::json!(["ready", "ready", "ready"])
+        );
+        let res = harness.run(3, teardowns);
+        assert_eq!(
+            res["results"],
+            serde_json::json!(["ready", "ready", "ready"])
+        );
+        let after_third_round = footprint_mb(pid);
+
+        // Six more teardowns, of 128 MB of images each.
+        let growth = after_third_round - after_first_round;
+        assert!(
+            growth < 150.,
+            "the footprint went from {after_first_round} MB to {after_third_round} MB"
+        );
     }
 }
