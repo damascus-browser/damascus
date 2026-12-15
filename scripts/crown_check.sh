@@ -77,6 +77,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# The script may have been called from any directory, and changes it below.
+case "$SERVO_DIR" in ""|/*) ;; *) SERVO_DIR="$PWD/$SERVO_DIR" ;; esac
+case "$JSON_OUT" in ""|/*) ;; *) JSON_OUT="$PWD/$JSON_OUT" ;; esac
+
 # The check needs the same native libraries as a normal build of servo-host, which the
 # repository's Nix shell provides.
 if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null 2>&1; then
@@ -85,7 +89,7 @@ if [ -z "${IN_NIX_SHELL:-}" ] && command -v nix >/dev/null 2>&1; then
   [ "$WARN" = 1 ] && ARGS+=(--warn)
   [ -n "$JSON_OUT" ] && ARGS+=(--json "$JSON_OUT")
   cd "$REPO_ROOT"
-  exec nix develop --command "${BASH_SOURCE[0]}" ${ARGS[@]+"${ARGS[@]}"}
+  exec nix develop --command "$REPO_ROOT/scripts/crown_check.sh" ${ARGS[@]+"${ARGS[@]}"}
 fi
 
 command -v cargo >/dev/null 2>&1 || die "cargo is not on PATH; run this from the repository's 'nix develop' shell"
