@@ -880,7 +880,11 @@ fn pass8c2_navigation_navigate_without_intercept_loads_a_new_document() {
     assert_eq!(reloaded["now"]["ids"], back["now"]["ids"], "{reloaded}");
     assert_eq!(reloaded["now"]["index"], 0, "{reloaded}");
     assert_eq!(reloaded["now"]["historyLength"], 2, "{reloaded}");
-    assert_eq!(reloaded["state"], serde_json::json!({ "reloaded": true }), "{reloaded}");
+    assert_eq!(
+        reloaded["state"],
+        serde_json::json!({ "reloaded": true }),
+        "{reloaded}"
+    );
 
     // The reload button of the browser is not announced, and keeps the entry too.
     run(
@@ -892,7 +896,9 @@ fn pass8c2_navigation_navigate_without_intercept_loads_a_new_document() {
         return true;
         "##,
     );
-    harness.send_to_engine(ShellToEngine::Reload { tab_id: harness.tab_id() });
+    harness.send_to_engine(ShellToEngine::Reload {
+        tab_id: harness.tab_id(),
+    });
     wait_until(
         &harness,
         11,
@@ -904,8 +910,16 @@ fn pass8c2_navigation_navigate_without_intercept_loads_a_new_document() {
         r##"return { now: snapshot(), state: navigation.currentEntry.getState(), announced: sessionStorage.getItem("uiReload") };"##,
     );
     assert_eq!(reloaded_again["now"], reloaded["now"], "{reloaded_again}");
-    assert_eq!(reloaded_again["state"], serde_json::json!({ "reloaded": true }), "{reloaded_again}");
-    assert_eq!(reloaded_again["announced"], serde_json::Value::Null, "{reloaded_again}");
+    assert_eq!(
+        reloaded_again["state"],
+        serde_json::json!({ "reloaded": true }),
+        "{reloaded_again}"
+    );
+    assert_eq!(
+        reloaded_again["announced"],
+        serde_json::Value::Null,
+        "{reloaded_again}"
+    );
 }
 
 #[test]
@@ -1728,6 +1742,113 @@ fn pass8c2_navigation_child_navigables_and_opaque_origins() {
     assert_eq!(res["opaque"]["update"], "InvalidStateError", "{res}");
     assert_eq!(res["opaque"]["back"], "InvalidStateError", "{res}");
     assert_eq!(res["opaque"]["traverseTo"], "InvalidStateError", "{res}");
+}
+
+/// The entries of another origin in the same tab are not exposed, and neither are traversals
+/// to them.
+#[test]
+fn pass8c2_navigation_entries_of_other_origins_are_hidden() {
+    let harness = LiveServoHarness::start(PAGE);
+    let first = run(
+        &harness,
+        1,
+        r##"
+        history.pushState({ secret: 1 }, "", "/private/one");
+        navigation.updateCurrentEntry({ state: "secret state" });
+        history.pushState(null, "", "/private/two");
+        window.__firstOrigin = true;
+        navigation.addEventListener("navigate", (event) => {
+            if (event.navigationType === "traverse") sessionStorage.setItem("traverse", event.destination.url);
+        });
+        const first = snapshot();
+        // The same server, under another host name: another origin.
+        const other = "http://localhost:" + location.port + "/other-origin";
+        setTimeout(() => { location.href = other; }, 0);
+        return first;
+        "##,
+    );
+    assert_eq!(first["length"], 3, "{first}");
+    wait_until(
+        &harness,
+        2,
+        r##"location.hostname === "localhost" && document.readyState === "complete""##,
+    );
+    let other = run(
+        &harness,
+        3,
+        r##"
+        navigation.addEventListener("navigate", (event) => {
+            if (event.navigationType === "traverse") sessionStorage.setItem("traverse", event.destination.url);
+        });
+        const other = {
+            now: snapshot(),
+            back: await settled(navigation.back().finished),
+        };
+        setTimeout(() => history.back(), 0);
+        return other;
+        "##,
+    );
+    // The joint session history has four entries, of which this origin sees its own.
+    assert_eq!(
+        other["now"]["urls"],
+        serde_json::json!(["/other-origin"]),
+        "{other}"
+    );
+    assert_eq!(other["now"]["index"], 0, "{other}");
+    assert_eq!(other["now"]["canGoBack"], false, "{other}");
+    assert_eq!(other["now"]["historyLength"], 4, "{other}");
+    assert_eq!(other["back"]["name"], "InvalidStateError", "{other}");
+
+    wait_until(
+        &harness,
+        4,
+        r##"location.hostname === "127.0.0.1" && navigation.currentEntry !== null"##,
+    );
+    let back = run(
+        &harness,
+        5,
+        r##"
+        return {
+            now: snapshot(), traverse: sessionStorage.getItem("traverse"),
+            state: navigation.entries()[1].getState(),
+        };
+        "##,
+    );
+    assert_eq!(back["now"]["urls"], first["urls"], "{back}");
+    assert_eq!(back["now"]["keys"], first["keys"], "{back}");
+    assert_eq!(back["now"]["index"], 2, "{back}");
+    assert_eq!(back["now"]["canGoForward"], false, "{back}");
+    assert_eq!(back["now"]["historyLength"], 4, "{back}");
+    assert_eq!(back["state"], "secret state", "{back}");
+    // Neither document was told about the traversal between the origins.
+    assert_eq!(back["traverse"], serde_json::Value::Null, "{back}");
+
+    // Session storage is per origin: look at what the other origin recorded as well.
+    run(
+        &harness,
+        6,
+        r##"setTimeout(() => history.forward(), 0); return true;"##,
+    );
+    wait_until(
+        &harness,
+        7,
+        r##"location.hostname === "localhost" && navigation.currentEntry !== null"##,
+    );
+    let other_again = run(
+        &harness,
+        8,
+        r##"return { now: snapshot(), traverse: sessionStorage.getItem("traverse") };"##,
+    );
+    assert_eq!(
+        other_again["now"]["urls"],
+        serde_json::json!(["/other-origin"]),
+        "{other_again}"
+    );
+    assert_eq!(
+        other_again["traverse"],
+        serde_json::Value::Null,
+        "{other_again}"
+    );
 }
 
 /// A site that only feature-detects the API, and keeps using the history API, behaves as it
