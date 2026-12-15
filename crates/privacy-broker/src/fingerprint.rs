@@ -444,7 +444,7 @@ impl FingerprintDefense {
                  } catch (_) {}\n",
             );
 
-            // AudioBuffer.getChannelData & AnalyserNode deterministic noise
+            // AudioBuffer.getChannelData / copyFromChannel & AnalyserNode deterministic noise
             js.push_str(
                 "try {\n\
                    const __fpFarbledAudio = typeof WeakSet !== 'undefined' ? new WeakSet() : null;\n\
@@ -461,6 +461,17 @@ impl FingerprintDefense {
                        }\n\
                        return buf;\n\
                      };\n\
+                     // copyFromChannel reads the same samples without going through\n\
+                     // getChannelData, so farble the channel in place first: both calls\n\
+                     // then return identical, perturbed data.\n\
+                     if (AudioBuffer.prototype.copyFromChannel) {\n\
+                       const __origCopyFromChannel = AudioBuffer.prototype.copyFromChannel;\n\
+                       const __farbledGetChannelData = AudioBuffer.prototype.getChannelData;\n\
+                       AudioBuffer.prototype.copyFromChannel = function(destination, channelNumber, startInChannel) {\n\
+                         try { __farbledGetChannelData.call(this, channelNumber >>> 0); } catch (_) {}\n\
+                         return __origCopyFromChannel.apply(this, arguments);\n\
+                       };\n\
+                     }\n\
                    }\n\
                    if (typeof AnalyserNode !== 'undefined') {\n\
                      if (AnalyserNode.prototype.getFloatFrequencyData) {\n\
