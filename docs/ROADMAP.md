@@ -262,6 +262,19 @@ The last three probes, plus a memory-safety and hardening round over Pass 8C-2A.
 - *Not covered by the reviews:* multiprocess mode, service workers, `window.open()`/opener.
 - *Intermittent tests, at the same rate before this pass:* `pass2_integration` (about 1 run in 6, a different test each time) and `m3_devtools` (about 1 in 20, "Error loading page").
 
+### Completed: Pass 8C-3, step 1 — navigating other windows (security fix)
+`damascus-browser/servo` `damascus-main` rev `7a98383cac`. Reviewed twice by someone other than its author. `157/157` on two audit runs, `586` tests (`297` workspace + `289` `servo-host`, 1 ignored measurement test), 16 of them new; 12 of those fail on the engine before the fix.
+- **The bug:** `window.open(url, name)` on a window that already existed navigated it as if that window had asked for it. A page could run a `javascript:` URL in a window of another origin on the same site. The navigation now carries the origin, policy, referrer and user activation of the document that asks for it.
+- **Sandboxing:** a sandboxed document can only navigate the windows that "allowed by sandboxing to navigate" lets it, also by links, forms and `location`.
+- **Content Security Policy:** `about:blank` and `about:srcdoc` documents in an existing window inherit the policy of the document that navigates them. They had none before.
+- **Secure contexts:** a document made by a `javascript:` URL in a top-level window keeps the secure context state of the one it replaces. An insecure page could gain a secure context before.
+- **Links:** a middle click on a `javascript:` link no longer stops the script thread, and the `Referer` follows `referrerpolicy` and the policy of the document.
+
+**Known gaps:**
+- *Content Security Policy:* `blob:` documents do not inherit the policy of their creator. `form-action` is not enforced, and `frame-src` is not applied when a script navigates an existing frame (both found by reading the code, not tested).
+- *Navigation:* step 2, cross-origin `location.replace()` and the other cross-site cases, is not started. A document at `about:blank#x` gets an opaque origin when it is reloaded. A POST form to a `blob:` URL does not load. `otherWindow.open()` resolves its target from `otherWindow`.
+- *Not covered by the reviews:* multiprocess mode, `https` pages, and `history.back()` and `window.close()` from sandboxed frames.
+
 - **Upstreamable Servo/Stylo Fork Migration (DONE 2026-12-13):** `patches/servo/` is removed; `engines/servo-host/Cargo.toml` pinned `damascus-browser/servo` rev `30ee316dceb9` (since moved on by Passes 8C-2A and 8C-2B) and `damascus-browser/stylo` rev `65a6e42acce8` (`damascus-main`: 20 + 5 topic commits on `servo/main` `f16003e2be` / Stylo `f8f9c17694db`; the v0.9.0 / v0.25.0 splits are kept on `damascus-0.9` / `damascus-0.25`). Original goal: migrate `patches/servo/` out of the monorepo into dedicated **`damascus-browser/servo`** and **`damascus-browser/stylo`** git repositories tracking upstream `servo/main` via pinned `damascus-main` revs so monthly rebases and upstream `servo/servo` PRs are cleanly automated.
 
 ---
@@ -287,6 +300,6 @@ To keep the codebase crisp, auditable, and fast to iterate on for a 1–2 engine
 1. **Per-File Modularity Budget (`~1,200 LOC` target / `1,500 LOC` hard ceiling):** Keep `browser-shell` and new subsystem files cohesive and under `~1,200 LOC` (`main.rs` stays a slim coordinator `< 1,500 LOC`, currently `1,483 LOC`; `copilot_ui.rs` = `987 LOC`); split proactively before any file crosses the ceiling.
 2. **Non-Regression Watermark Gates (Enforced Every Pass):**
    - **Web Standards:** `157/157 (100.0%)` PASS (behavioral probes) and **`0` P0 blockers** (`scripts/compat_audit.py --browsers rust_browser`).
-   - **Quality & Safety:** `0` Clippy warnings (`-D warnings` across workspace + `servo-host`), `100%` passing unit/integration tests (`570/570` [`297` workspace + `273` `servo-host`]), `0` findings from `scripts/crown_check.sh`, `0/58` WCAG 2.1 AA contrast failures, and `scripts/check_licenses.py` PASS (`12/12` `AGPL-3.0-only` first-party crates + `MPL-2.0` preserved in the Servo/Stylo forks).
+   - **Quality & Safety:** `0` Clippy warnings (`-D warnings` across workspace + `servo-host`), `100%` passing unit/integration tests (`586/586` [`297` workspace + `289` `servo-host`]), `0` findings from `scripts/crown_check.sh`, `0/58` WCAG 2.1 AA contrast failures, and `scripts/check_licenses.py` PASS (`12/12` `AGPL-3.0-only` first-party crates + `MPL-2.0` preserved in the Servo/Stylo forks).
    - **Performance & Zero-Copy:** `cpu_readback_count == 0`, `dropped_frames == 0`, `>= 119.5 FPS` on 120Hz scrolling, and non-regression across Startup / Warm Load (`<= 8.77 ms` 3-run) / 5-workload `WL Geomean` (`<= 17.99 ms`) / RSS.
    - **Patchset Hygiene & Zero-Fake-Stub Policy:** Preserve `MPL-2.0` / `BSD-3-Clause` headers on all Servo/Stylo fork files (`scripts/check_licenses.py` PASS), keep changes clean and upstreamable to `servo/servo`, and require real W3C/WHATWG behavior + automated integration tests for every flipped probe in `compat_audit.py` (never empty JS stubs).
