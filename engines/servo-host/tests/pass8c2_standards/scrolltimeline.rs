@@ -1499,7 +1499,9 @@ fn pass8c2_scrolltimeline_keyframes_argument_survives_gc_during_iteration() {
           get() { getterCalls++; churn(); return undefined; },
         });
         const boxes = [];
+        const rejected = [];
         let proxyGets = 0;
+        let optionGets = 0;
         try {
           for (let i = 0; i < 12; i++) {
             const box = document.createElement("div");
@@ -1518,6 +1520,41 @@ fn pass8c2_scrolltimeline_keyframes_argument_survives_gc_during_iteration() {
             get(target, key, receiver) { proxyGets++; churn(); return Reflect.get(target, key, receiver); },
           }), { timeline, fill: "both" });
           boxes.push(proxied);
+          // The options dictionary is converted after the keyframes argument was read, and
+          // its getters can allocate too.
+          const churningOptions = (options) => {
+            const result = {};
+            for (const [key, value] of Object.entries(options)) {
+              Object.defineProperty(result, key, {
+                enumerable: true,
+                get() { optionGets++; churn(); return value; },
+              });
+            }
+            return result;
+          };
+          for (let i = 0; i < 6; i++) {
+            const box = document.createElement("div");
+            box.className = "box";
+            content.appendChild(box);
+            box.animate({ opacity: [0, 1] }, churningOptions({ timeline, fill: "both", duration: "auto", easing: "linear" }));
+            boxes.push(box);
+            const constructed = document.createElement("div");
+            constructed.className = "box";
+            content.appendChild(constructed);
+            const constructedEffect = new KeyframeEffect(
+              constructed, { opacity: [0, 1] }, churningOptions({ fill: "both", iterations: 1 }));
+            new Animation(constructedEffect, timeline).play();
+            boxes.push(constructed);
+          }
+          // Values that are not an object, null or undefined are rejected.
+          for (const bad of [5, "opacity", true]) {
+            try { boxes[0].animate(bad, { timeline }); rejected.push("no error"); }
+            catch (error) { rejected.push(error.name); }
+            try { new KeyframeEffect(null, bad); rejected.push("no error"); }
+            catch (error) { rejected.push(error.name); }
+          }
+          boxes[0].animate(null, { timeline }).cancel();
+          boxes[0].animate(undefined, { timeline }).cancel();
           // The effect constructor and setKeyframes() take the same path.
           const effect = new KeyframeEffect(null, { opacity: [0.2, 0.6] }, { fill: "both" });
           effect.setKeyframes({ opacity: [0.1, 0.9], offset: [0, 1] });
@@ -1528,7 +1565,7 @@ fn pass8c2_scrolltimeline_keyframes_argument_survives_gc_during_iteration() {
         await scrollTo(scroller, 100);
         return {
           expected: 100 / (scroller.scrollHeight - scroller.clientHeight),
-          getterCalls, proxyGets, effectKeyframes,
+          getterCalls, proxyGets, optionGets, rejected, effectKeyframes,
           opacities: boxes.map(opacity),
           widths: boxes.slice(0, 12).map((box) => parseFloat(getComputedStyle(box).width)),
         };
@@ -1539,7 +1576,13 @@ fn pass8c2_scrolltimeline_keyframes_argument_survives_gc_during_iteration() {
     assert!(number(&result["getterCalls"]) >= 12.0, "{result}");
     assert!(number(&result["proxyGets"]) >= 1.0, "{result}");
     let opacities = result["opacities"].as_array().expect("opacities");
-    assert_eq!(opacities.len(), 13, "{result}");
+    assert_eq!(opacities.len(), 25, "{result}");
+    assert!(number(&result["optionGets"]) >= 36.0, "{result}");
+    assert_eq!(
+        result["rejected"],
+        serde_json::json!(vec!["TypeError"; 6]),
+        "{result}"
+    );
     let expected = number(&result["expected"]);
     assert!(expected > 0.1 && expected < 0.3, "{result}");
     for (index, value) in opacities.iter().enumerate() {
@@ -1738,10 +1781,11 @@ fn pass8c2_scrolltimeline_cross_document_sources_are_inactive() {
     assert_close(&result["adopted"], 50.0, "adopted source");
 }
 
-/// Calling `animate()` over and over on one target does not accumulate animations: the ones
-/// that a later animation fully overrides are removed and say so.
+/// Animations on a progress timeline are never replaced, as the specification says: all of
+/// them stay in effect, the last one wins by composite order, and an earlier one shows again
+/// when a later one is cancelled.
 #[test]
-fn pass8c2_scrolltimeline_overridden_script_animations_are_removed() {
+fn pass8c2_scrolltimeline_many_script_animations_stay_active_in_composite_order() {
     let harness = LiveServoHarness::start(PAGE);
     let result = harness.eval_js(
         1,
@@ -1753,64 +1797,243 @@ fn pass8c2_scrolltimeline_overridden_script_animations_are_removed() {
         const animations = [];
         for (let i = 0; i < 200; i++) {
           animations.push(box.animate({ opacity: [0, (i + 1) / 200] }, { timeline, fill: "both" }));
-          if (i % 50 === 49) await scrollTo(scroller, 400);
         }
-        const count = (state) => animations.filter((animation) => animation.replaceState === state).length;
-        samples.removed = count("removed");
-        samples.active = count("active");
-        samples.lastIsActive = animations[animations.length - 1].replaceState;
-        samples.opacity = opacity(box);
-
-        // Animations that a later one does not fully override stay: another property, no
-        // fill, another timeline, or persisted ones.
-        const other = makeScroller("");
-        const keep = [
-          other.box.animate({ opacity: [0, 1], width: ["100px", "300px"] }, { timeline, fill: "both" }),
-          other.box.animate({ opacity: [0, 1] }, { timeline, fill: "both" }),
-          other.box.animate({ opacity: [0, 1] }, { timeline }),
-          other.box.animate({ opacity: [0, 1] }, { timeline: new ScrollTimeline({ source: scroller }), fill: "both" }),
-        ];
-        const persisted = other.box.animate({ height: ["10px", "20px"] }, { timeline, fill: "both" });
-        persisted.persist();
-        other.box.animate({ height: ["30px", "50px"] }, { timeline, fill: "both" });
-        samples.kept = keep.map((animation) => animation.replaceState);
-        samples.persisted = persisted.replaceState;
-
-        // A removed animation no longer has an effect, even when the one that replaced it
-        // is cancelled; persisting it brings the effect back.
-        const first = other.content.appendChild(document.createElement("div"));
-        first.className = "box";
-        const replacedAnimation = first.animate({ opacity: [0.2, 0.2] }, { timeline, fill: "both" });
-        const replacing = first.animate({ opacity: [0.6, 0.6] }, { timeline, fill: "both" });
+        await scrollTo(scroller, 400);
+        samples.playStates = Array.from(new Set(animations.map((animation) => animation.playState)));
+        samples.times = Array.from(new Set(animations.map((animation) => animation.currentTime.value)));
+        samples.replaceState = "replaceState" in animations[0];
+        samples.persist = "persist" in animations[0];
+        samples.all = opacity(box);
+        // Cancelling from the top of the stack reveals the animation below each time.
+        animations[199].cancel();
         await nextFrame();
-        samples.replacedState = replacedAnimation.replaceState;
-        samples.replacing = opacity(first);
-        replacing.cancel();
+        samples.without199 = opacity(box);
+        for (let i = 198; i >= 100; i--) animations[i].cancel();
         await nextFrame();
-        samples.afterCancel = opacity(first);
-        replacedAnimation.persist();
+        samples.first100 = opacity(box);
+        await scrollTo(scroller, 200);
+        samples.first100Scrolled = opacity(box);
+        // Cancelling one in the middle changes nothing.
+        animations[50].cancel();
         await nextFrame();
-        samples.afterPersist = [replacedAnimation.replaceState, opacity(first)];
+        samples.withoutMiddle = opacity(box);
+        for (let i = 99; i >= 0; i--) animations[i].cancel();
+        await nextFrame();
+        samples.none = opacity(box);
         return samples;
         "##,
         ),
         true,
     );
-    assert_eq!(result["removed"], 199, "{result}");
-    assert_eq!(result["active"], 1, "{result}");
-    assert_eq!(result["lastIsActive"], "active", "{result}");
-    assert_close(&result["opacity"], 1.0, "the last animation applies");
     assert_eq!(
-        result["kept"],
-        serde_json::json!(["active", "active", "active", "active"]),
+        result["playStates"],
+        serde_json::json!(["finished"]),
         "{result}"
     );
-    assert_eq!(result["persisted"], "persisted", "{result}");
-    assert_eq!(result["replacedState"], "removed", "{result}");
-    assert_close(&result["replacing"], 0.6, "replacing animation");
-    assert_close(&result["afterCancel"], 1.0, "replacing animation cancelled");
-    assert_eq!(result["afterPersist"][0], "persisted", "{result}");
-    assert_close(&result["afterPersist"][1], 0.2, "persisted animation");
+    assert_eq!(result["times"], serde_json::json!([100]), "{result}");
+    assert_eq!(result["replaceState"], false, "{result}");
+    assert_eq!(result["persist"], false, "{result}");
+    assert_close(&result["all"], 1.0, "all 200: the last one wins");
+    assert_close(&result["without199"], 199.0 / 200.0, "last one cancelled");
+    assert_close(&result["first100"], 0.5, "first 100");
+    assert_close(&result["first100Scrolled"], 0.25, "first 100, scrolled");
+    assert_close(
+        &result["withoutMiddle"],
+        0.25,
+        "one in the middle cancelled",
+    );
+    assert_close(&result["none"], 1.0, "all cancelled");
+}
+
+/// A style change that only changes which timeline a name refers to damages no layout. The
+/// animation still follows the new timeline in the rendering update that applies the change.
+#[test]
+fn pass8c2_scrolltimeline_named_timeline_change_without_layout_damage_applies_at_once() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        &script(
+            r##"
+        const { scroller, content } = makeScroller("", "scroll-timeline: --shared block;");
+        const nested = document.createElement("div");
+        nested.style.cssText = "height:50px;overflow:scroll;";
+        const nestedContent = document.createElement("div");
+        nestedContent.style.cssText = "height:250px;";
+        const box = document.createElement("div");
+        box.className = "box";
+        box.style.cssText = "animation: fade linear both; animation-timeline: --shared;";
+        nestedContent.appendChild(box);
+        nested.appendChild(nestedContent);
+        content.appendChild(nested);
+        await scrollTo(scroller, 100);
+        await scrollTo(nested, 150);
+        const samples = { outer: opacity(box) };
+        // The callbacks of the second frame run after the rendering update of the first
+        // one and before that of the second one: this reads what the first one produced.
+        const afterOneRenderingUpdate = () => new Promise((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve(opacity(box))));
+        });
+        nested.style.setProperty("scroll-timeline-name", "--shared");
+        samples.nearer = await afterOneRenderingUpdate();
+        nested.style.setProperty("scroll-timeline-axis", "inline");
+        samples.inactiveAxis = await afterOneRenderingUpdate();
+        nested.style.removeProperty("scroll-timeline-axis");
+        samples.blockAxis = await afterOneRenderingUpdate();
+        nested.style.removeProperty("scroll-timeline-name");
+        samples.outerAgain = await afterOneRenderingUpdate();
+        return samples;
+        "##,
+        ),
+        true,
+    );
+    assert_close(&result["outer"], 0.25, "the outer scroller");
+    assert_close(&result["nearer"], 0.75, "a nearer scroller takes the name");
+    assert_close(&result["blockAxis"], 0.75, "back on the block axis");
+    assert_close(&result["outerAgain"], 0.25, "the outer scroller again");
+    // The nested scroller cannot scroll on the inline axis, so that timeline is inactive
+    // and the animation, which fills both ways, has no effect.
+    assert_close(&result["inactiveAxis"], 1.0, "inactive on the inline axis");
+}
+
+/// An animation whose target is out of the document is registered at most once, whatever is
+/// called on it meanwhile, and nothing is left behind when it is cancelled.
+#[test]
+fn pass8c2_scrolltimeline_detached_target_animation_is_registered_once() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        &script(
+            r##"
+        const { scroller, content, box } = makeScroller("opacity: 0.4;");
+        const timeline = new ScrollTimeline({ source: scroller });
+        const samples = {};
+        for (const [name, options] of [["noFill", { timeline }], ["fillBoth", { timeline, fill: "both" }]]) {
+          const sample = {};
+          const animation = box.animate({ opacity: [0, 1] }, options);
+          await scrollTo(scroller, 100);
+          sample.attached = opacity(box);
+          box.remove();
+          await nextFrame();
+          // Everything that touches the registration, while the target is detached.
+          animation.pause();
+          animation.play();
+          await nextFrame();
+          animation.finish();
+          animation.play();
+          animation.effect = animation.effect;
+          animation.timeline = timeline;
+          await nextFrame();
+          sample.detachedState = animation.playState;
+          content.appendChild(box);
+          await nextFrame();
+          sample.reinserted = opacity(box);
+          await scrollTo(scroller, 200);
+          sample.reinsertedScrolled = opacity(box);
+          // Detach and re-insert within one task, and across two frames.
+          box.remove();
+          content.appendChild(box);
+          await nextFrame();
+          sample.movedInOneTask = opacity(box);
+          animation.cancel();
+          await nextFrame();
+          sample.cancelled = opacity(box);
+          await scrollTo(scroller, 300);
+          sample.cancelledScrolled = opacity(box);
+          // Cancelled while detached: nothing comes back.
+          const other = box.animate({ opacity: [0, 1] }, options);
+          box.remove();
+          await nextFrame();
+          other.cancel();
+          content.appendChild(box);
+          await nextFrame();
+          sample.cancelledWhileDetached = opacity(box);
+          await scrollTo(scroller, 0);
+          samples[name] = sample;
+        }
+        return samples;
+        "##,
+        ),
+        true,
+    );
+    for name in ["noFill", "fillBoth"] {
+        let sample = &result[name];
+        assert_close(&sample["attached"], 0.25, &format!("{name}: attached"));
+        assert_eq!(sample["detachedState"], "running", "{name}: {result}");
+        assert_close(&sample["reinserted"], 0.25, &format!("{name}: reinserted"));
+        assert_close(
+            &sample["reinsertedScrolled"],
+            0.5,
+            &format!("{name}: reinserted and scrolled"),
+        );
+        assert_close(
+            &sample["movedInOneTask"],
+            0.5,
+            &format!("{name}: moved in one task"),
+        );
+        assert_close(&sample["cancelled"], 0.4, &format!("{name}: cancelled"));
+        assert_close(
+            &sample["cancelledScrolled"],
+            0.4,
+            &format!("{name}: cancelled, then scrolled"),
+        );
+        assert_close(
+            &sample["cancelledWhileDetached"],
+            0.4,
+            &format!("{name}: cancelled while detached"),
+        );
+    }
+}
+
+/// The target owns its animations on progress timelines: an animation that script keeps no
+/// reference to survives garbage collection while its target is out of the document, and
+/// applies again when the target returns.
+#[test]
+fn pass8c2_scrolltimeline_unreferenced_animation_survives_gc_with_detached_target() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        &script(
+            r##"
+        const { scroller, content } = makeScroller("");
+        // Nothing but the elements themselves refers to the animations or the timeline.
+        const make = () => {
+          const box = document.createElement("div");
+          box.className = "box";
+          content.appendChild(box);
+          box.animate({ opacity: [0, 1] }, { timeline: new ScrollTimeline({ source: scroller }), fill: "both" });
+          return box;
+        };
+        const boxes = [make(), make(), make()];
+        await scrollTo(scroller, 100);
+        const expected = () => scroller.scrollTop / (scroller.scrollHeight - scroller.clientHeight);
+        const samples = { before: boxes.map(opacity), expectedBefore: expected() };
+        for (const box of boxes) box.remove();
+        await nextFrame();
+        // There is no way to force a collection from here, so allocate enough garbage,
+        // with large and long-lived-then-dropped objects, for the engine to run full ones.
+        for (let round = 0; round < 6; round++) {
+          let hold = [];
+          for (let i = 0; i < 60; i++) hold.push(new Array(200000).fill(i));
+          for (let i = 0; i < 200000; i++) hold.push({ index: i, text: "x" + i });
+          hold = null;
+          await nextFrame();
+        }
+        for (const box of boxes) content.appendChild(box);
+        await scrollTo(scroller, 200);
+        samples.after = boxes.map(opacity);
+        samples.expectedAfter = expected();
+        return samples;
+        "##,
+        ),
+        true,
+    );
+    for (step, expected) in [("before", "expectedBefore"), ("after", "expectedAfter")] {
+        let expected = number(&result[expected]);
+        assert!(expected > 0.1 && expected < 0.9, "{result}");
+        for (index, value) in result[step].as_array().expect(step).iter().enumerate() {
+            assert_close(value, expected, &format!("{step}: box {index}"));
+        }
+    }
 }
 
 /// What is not implemented for progress timelines is rejected or reported, not accepted
@@ -1881,6 +2104,17 @@ fn pass8c2_scrolltimeline_animation_controls_and_unsupported_parts() {
         animation.updatePlaybackRate(1);
         await nextFrame();
         samples.normalRate = read();
+        // A new playback rate shows without scrolling and without the page asking for a
+        // frame: the change requests the rendering update itself.
+        animation.playbackRate = 0.5;
+        await sleep(300);
+        samples.halfRateWithoutFrame = opacity(box);
+        animation.reverse();
+        await sleep(300);
+        samples.reversedWithoutFrame = opacity(box);
+        // Making the current time unresolved is an error while it is resolved.
+        try { animation.currentTime = null; samples.seekNull = "no error"; }
+        catch (error) { samples.seekNull = error.name; }
 
         // Options that are not implemented are not there to be detected as supported.
         samples.rangeStart = "rangeStart" in animation;
@@ -1924,6 +2158,17 @@ fn pass8c2_scrolltimeline_animation_controls_and_unsupported_parts() {
     check("doubleRate", 0.5, 50.0, "running");
     check("doubleRatePastEnd", 1.0, 150.0, "finished");
     check("normalRate", 0.75, 75.0, "running");
+    assert_close(
+        &result["halfRateWithoutFrame"],
+        0.375,
+        "half rate, no frame requested",
+    );
+    assert_close(
+        &result["reversedWithoutFrame"],
+        0.125,
+        "reversed at half rate, no frame requested",
+    );
+    assert_eq!(result["seekNull"], "TypeError", "{result}");
     assert_eq!(result["rangeStart"], false, "{result}");
     assert_eq!(result["rangeEnd"], false, "{result}");
 }
