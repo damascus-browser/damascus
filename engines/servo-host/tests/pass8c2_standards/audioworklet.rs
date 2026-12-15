@@ -1405,6 +1405,81 @@ fn pass8c2_audioworklet_parameter_names_are_arbitrary_strings() {
     assert_eq!(res["bad"].as_array().unwrap().len(), 0, "rendered PCM differs: {res}");
 }
 
+/// Dynamic `import()` is not available in a worklet: the promise is rejected with a
+/// `TypeError`, whatever the specifier, and neither the worklet nor the engine suffers.
+#[test]
+fn pass8c2_audioworklet_dynamic_import_is_rejected_with_a_type_error() {
+    let server = ModuleServer::start("export default 7;");
+    let harness = LiveServoHarness::start(PAGE);
+    let script = r#"(async () => {
+          const ctx = new OfflineAudioContext(1, 256, 44100);
+          const dependency = URL.createObjectURL(new Blob(["export default 5;"], { type: "text/javascript" }));
+          await addBlobModule(ctx, `
+            const outcomes = {};
+            const attempt = (key, specifier) => {
+              try {
+                import(specifier).then(
+                  (module) => { outcomes[key] = "resolved " + module.default; },
+                  (error) => { outcomes[key] = error.name; });
+              } catch (error) {
+                outcomes[key] = "threw " + error.name;
+              }
+            };
+            attempt("data", "data:text/javascript,export default 1");
+            attempt("blob", ${JSON.stringify(dependency)});
+            attempt("http", "http://127.0.0.1:MODULE_PORT/dependency.js");
+            attempt("bare", "nope");
+            registerProcessor("reporter", class extends AudioWorkletProcessor {
+              constructor() {
+                super();
+                this.port.onmessage = () => this.port.postMessage(outcomes);
+              }
+              process(inputs, outputs) { outputs[0][0].fill(0.5); return true; }
+            });
+          `);
+          const node = new AudioWorkletNode(ctx, "reporter");
+          node.connect(ctx.destination);
+          node.port.postMessage("report");
+          const outcomes = await nextMessage(node.port);
+
+          // A module that waits for its import: adding it settles one way or the other.
+          const other = new OfflineAudioContext(1, 256, 44100);
+          const awaited = await Promise.race([
+            addBlobModule(other, `await import("data:text/javascript,export default 1");`)
+              .then(() => "settled", () => "settled"),
+            new Promise((resolve) => setTimeout(() => resolve("pending"), 5000)),
+          ]);
+
+          // Static imports still work, and so does the worklet that refused the dynamic ones.
+          const third = new OfflineAudioContext(1, 256, 44100);
+          await addBlobModule(third, `
+            import value from "http://127.0.0.1:MODULE_PORT/dependency.js";
+            registerProcessor("static", class extends AudioWorkletProcessor {
+              process(inputs, outputs) { outputs[0][0].fill(value / 8); return true; }
+            });
+          `);
+          new AudioWorkletNode(third, "static").connect(third.destination);
+          const staticRender = (await third.startRendering()).getChannelData(0);
+          const render = (await ctx.startRendering()).getChannelData(0);
+          return {
+            outcomes,
+            awaited,
+            static: mismatches(staticRender, () => 7 / 8),
+            render: mismatches(render, () => 0.5),
+          };
+        })()"#
+        .replace("MODULE_PORT", &server.port.to_string());
+    let res = harness.eval_js(1, &script, true);
+    assert_eq!(
+        res["outcomes"],
+        serde_json::json!({ "data": "TypeError", "blob": "TypeError", "http": "TypeError", "bare": "TypeError" }),
+        "{res}"
+    );
+    assert_eq!(res["awaited"], "settled", "{res}");
+    assert_eq!(res["static"].as_array().unwrap().len(), 0, "{res}");
+    assert_eq!(res["render"].as_array().unwrap().len(), 0, "{res}");
+}
+
 /// The JavaScript of the `media.webaudio_worklet` probe of `scripts/compat_audit.py`, which can
 /// not be run from here because the audit needs a release build. Keep the two in sync.
 #[test]
