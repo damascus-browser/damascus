@@ -1123,6 +1123,88 @@ fn pass8c2_viewtransitions_work_under_a_content_security_policy_for_styles() {
     assert_eq!(res["finished"], "fulfilled", "{res}");
 }
 
+/// A selector owns the view transition names it was written with: it serializes the way it
+/// was written whatever other documents, or this one, do with other names, and a rule that
+/// is copied through its serialization still matches.
+#[test]
+fn pass8c2_viewtransitions_names_in_selectors_survive_other_names() {
+    let harness = LiveServoHarness::start(FRAMES_PAGE);
+    let res = run(
+        &harness,
+        1,
+        &format!(
+            r#"{ADD_FRAME}
+        const style = addStyle(`::view-transition-group(card) {{ letter-spacing: 3px }}
+            ::view-transition-old(hero), ::view-transition-new(\\31 23) {{ color: red }}`);
+        const rules = style.sheet.cssRules;
+        const read = () => [rules[0].selectorText, rules[1].selectorText, rules[0].cssText];
+        const before = read();
+
+        // Another document of the same process parses many more names, and has as many
+        // elements with names captured in transitions.
+        const frame = await addFrame("/other");
+        const other = frame.contentWindow;
+        let parsed = 0;
+        for (let i = 0; i < 6000; i++) {{
+            if (other.CSS.supports(`selector(::view-transition-group(evict-${{i}}))`)) parsed++;
+        }}
+        const div = other.document.createElement("div");
+        div.style.cssText = "width: 10px; height: 10px";
+        other.document.body.appendChild(div);
+        for (let i = 0; i < 40; i++) {{
+            div.style.viewTransitionName = "element-" + i;
+            const transition = other.document.startViewTransition(() => {{}});
+            await transition.ready;
+            transition.skipTransition();
+            await transition.finished;
+        }}
+        // And so does this one, in one selector list.
+        const names = Array.from({{ length: 5000 }}, (_, i) => `::view-transition-group(list-${{i}})`);
+        const list = names.join(", ");
+        const long = addStyle(list + " {{ color: blue }}");
+        const after = read();
+
+        // The round trip that a library copying style sheets does.
+        const copy = addStyle("");
+        for (const rule of rules) copy.sheet.insertRule(rule.cssText, copy.sheet.cssRules.length);
+        const copied = Array.from(copy.sheet.cssRules).map((rule) => rule.cssText);
+        const longRoundTrips = long.sheet.cssRules[0].selectorText === list;
+        style.remove();
+        long.remove();
+
+        document.documentElement.style.viewTransitionName = "card";
+        const transition = document.startViewTransition(() => {{}});
+        await transition.ready;
+        const copiedRuleMatches = pseudoStyle("::view-transition-group(card)").letterSpacing;
+        const otherNameDoesNotMatch = pseudoStyle("::view-transition-old(card)").color;
+        transition.skipTransition();
+        await transition.finished;
+        return {{ before, parsed, after, copied, longRoundTrips, copiedRuleMatches,
+            otherNameDoesNotMatch }};
+        "#
+        ),
+    );
+    let expected = serde_json::json!([
+        "::view-transition-group(card)",
+        "::view-transition-old(hero), ::view-transition-new(\\31 23)",
+        "::view-transition-group(card) { letter-spacing: 3px; }"
+    ]);
+    assert_eq!(res["before"], expected, "{res}");
+    assert_eq!(res["parsed"], 6000, "{res}");
+    assert_eq!(res["after"], expected, "{res}");
+    assert_eq!(
+        res["copied"],
+        serde_json::json!([
+            "::view-transition-group(card) { letter-spacing: 3px; }",
+            "::view-transition-old(hero), ::view-transition-new(\\31 23) { color: red; }"
+        ]),
+        "{res}"
+    );
+    assert_eq!(res["longRoundTrips"], true, "{res}");
+    assert_eq!(res["copiedRuleMatches"], "3px", "{res}");
+    assert_eq!(res["otherNameDoesNotMatch"], "rgb(0, 0, 0)", "{res}");
+}
+
 /// The images of a transition are textures that the renderer keeps for as long as the
 /// transition lasts. A transition that would need too many of them is skipped.
 #[test]
@@ -1267,7 +1349,7 @@ fn pass8c2_viewtransitions_class_is_not_supported_and_names_serialize() {
             ::view-transition-group(root) { letter-spacing: 3px }
         `);
         const selectors = Array.from(style.sheet.cssRules).map((rule) => rule.selectorText);
-        // More names than there is room for in the table that selectors are serialized from.
+        // Nothing is kept for a name that no selector is left of.
         let parsed = 0;
         for (let i = 0; i < 6000; i++) {
             if (CSS.supports(`selector(::view-transition-group(spam-${i}))`)) parsed++;
