@@ -1449,6 +1449,94 @@ fn webtransport_pending_stream_requests_settle_under_gc_pressure() {
     assert!(res["worked"]["resolved"].as_u64().expect("resolved") > 0, "{res}");
 }
 
+/// The pending `createBidirectionalStream()` requests, none of which the page kept, are
+/// resolved one after the other once the session is established. Resolving one with its
+/// stream reads the stream's `then`, where a getter on `Object.prototype` runs page script
+/// that allocates until the collector has run a full collection. Every promise has to stay
+/// alive until its turn.
+#[test]
+fn webtransport_pending_stream_requests_resolve_while_page_script_collects() {
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        r#"
+        let thenHits = 0;
+        Object.defineProperty(Object.prototype, "then", {
+          configurable: true,
+          get() {
+            if (thenHits++ < 3) {
+              let keep = [];
+              for (let k = 0; k < 40; k++) keep.push(new ArrayBuffer(32 * 1024 * 1024));
+              keep = null;
+              let garbage = [];
+              for (let i = 0; i < 200000; i++) garbage.push({ i, s: "x" + i, b: new Uint8Array(64) });
+            }
+            return undefined;
+          },
+        });
+        try {
+          const wt = connect();
+          // Nothing keeps the promises.
+          for (let i = 0; i < 50; i++) wt.createBidirectionalStream();
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          delete Object.prototype.then;
+          await wt.ready;
+          // The session still works afterwards.
+          const stream = await wt.createBidirectionalStream();
+          const usable = stream.writable instanceof WritableStream && stream.readable instanceof ReadableStream;
+          wt.close();
+          return { thenHits, usable };
+        } finally {
+          delete Object.prototype.then;
+        }
+        "#,
+    );
+    // Each of the 50 streams is an object, so that `then` was read for each.
+    assert!(res["thenHits"].as_u64().expect("thenHits") >= 50, "{res}");
+    assert_eq!(res["usable"], true, "{res}");
+}
+
+/// The cleanup of a session rejects a very long list of pending stream requests that the
+/// page kept no reference to: once for a session that the server refuses, once for a
+/// session that the page closes while it is connecting. The rejections allocate enough for
+/// the collector to run in the middle of the list.
+#[test]
+fn webtransport_cleanup_rejects_400000_unreferenced_stream_requests() {
+    // A UDP port nothing listens on: the connection attempt times out in the broker.
+    let dead_port = {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        socket.local_addr().expect("address").port()
+    };
+    for case in ["refused", "closed"] {
+        let fixture = Fixture::start(10);
+        let res = fixture.eval(
+            1,
+            &r#"
+            addEventListener("unhandledrejection", (event) => event.preventDefault());
+            const wt = "__CASE__" === "refused"
+              ? new WebTransport("https://127.0.0.1:__DEAD_PORT__/wt", {
+                  serverCertificateHashes: [{ algorithm: "sha-256", value: HASH }],
+                })
+              : connect();
+            wt.ready.catch(() => {});
+            // Nothing keeps the promises.
+            for (let i = 0; i < 400000; i++) wt.createUnidirectionalStream();
+            if ("__CASE__" === "closed") wt.close();
+            const closed = await wt.closed.then(() => "closed", (error) => error.name);
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            // A request that the page does watch is rejected as usual afterwards.
+            const late = await wt.createUnidirectionalStream().then(() => "resolved", (error) => error.name);
+            return { closed, late };
+            "#
+            .replace("__DEAD_PORT__", &dead_port.to_string())
+            .replace("__CASE__", case),
+        );
+        // A session that is closed before it is established fails as well.
+        assert_eq!(res["closed"], "WebTransportError", "{case}: {res}");
+        assert_eq!(res["late"], "InvalidStateError", "{case}: {res}");
+    }
+}
+
 #[test]
 fn webtransport_is_not_exposed_without_a_net_ipc_socket() {
     // Without the network process there is no transport, and the interface is not offered.

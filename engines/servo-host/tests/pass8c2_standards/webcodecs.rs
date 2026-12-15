@@ -2580,3 +2580,90 @@ fn pass8c2_webcodecs_image_decoder_promises_survive_gc_pressure() {
     assert_eq!(result["aborted"], 4000, "{result}");
     assert_eq!(result["settledOtherwise"], 0, "{result}");
 }
+
+/// Page script that runs while a result is being resolved: resolving a promise with an
+/// object reads the object's `then`, and a getter on `Object.prototype` allocates there
+/// until the collector has run a full collection.
+const THEN_GETTER: &str = r##"
+    let thenHits = 0;
+    Object.defineProperty(Object.prototype, "then", {
+        configurable: true,
+        get() {
+            if (thenHits++ < 3) {
+                let keep = [];
+                for (let k = 0; k < 40; k++) keep.push(new ArrayBuffer(32 * 1024 * 1024));
+                keep = null;
+                let garbage = [];
+                for (let i = 0; i < 200000; i++) garbage.push({ i, s: "x" + i, b: new Uint8Array(64) });
+            }
+            return undefined;
+        },
+    });
+"##;
+
+/// The pending `decode()` promises of an `ImageDecoder`, none of which the page kept, are
+/// resolved one after the other, and page script runs while each of them is resolved.
+/// Every promise has to stay alive until its turn.
+#[test]
+fn pass8c2_webcodecs_image_decoder_resolves_unreferenced_decodes_while_page_script_collects() {
+    let harness = LiveServoHarness::start(PAGE);
+    let body = format!(
+        r#"{GC_HELPERS}
+        const png = fromBase64("{PNG_2X2_BASE64}");
+        addEventListener("unhandledrejection", (event) => event.preventDefault());
+        {THEN_GETTER}
+        try {{
+            const decoder = new ImageDecoder({{ data: png, type: "image/png" }});
+            for (let i = 0; i < 50; i++) decoder.decode({{ frameIndex: 0 }});
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            delete Object.prototype.then;
+            churn(4);
+            // The decoder still works afterwards.
+            const result = await withTimeout(decoder.decode({{ frameIndex: 0 }}), "decode");
+            const width = result.image.displayWidth;
+            result.image.close();
+            return {{ thenHits, width, complete: decoder.complete }};
+        }} finally {{
+            delete Object.prototype.then;
+        }}
+        "#
+    );
+    let result = run(&harness, 1, &body);
+    // Each of the 50 results is an object, so that `then` was read for each.
+    assert!(result["thenHits"].as_u64().expect("thenHits") >= 50, "{result}");
+    assert_eq!(result["width"], 2, "{result}");
+    assert_eq!(result["complete"], true, "{result}");
+}
+
+/// `reset()` and `close()` reject a very long list of pending flush promises that the page
+/// kept no reference to. The rejections allocate enough for the collector to run in the
+/// middle of the list.
+#[test]
+fn pass8c2_webcodecs_reset_and_close_reject_400000_unreferenced_flush_promises() {
+    for operation in ["reset", "close"] {
+        let harness = LiveServoHarness::start(PAGE);
+        let body = format!(
+            r#"{GC_HELPERS}
+            addEventListener("unhandledrejection", (event) => event.preventDefault());
+            const decoder = new VideoDecoder({{ output() {{}}, error() {{}} }});
+            decoder.configure({{ codec: "vp8" }});
+            for (let i = 0; i < 400000; i++) decoder.flush();
+            decoder.{operation}();
+            churn(4);
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            // A promise that the page does watch is settled as usual afterwards.
+            const probe = new VideoDecoder({{ output() {{}}, error() {{}} }});
+            probe.configure({{ codec: "vp8" }});
+            const flushed = probe.flush().then(() => "resolved", (error) => error.name);
+            probe.reset();
+            const probeResult = await withTimeout(flushed, "flush");
+            probe.close();
+            return {{ state: decoder.state, probeResult }};
+            "#
+        );
+        let result = run(&harness, 1, &body);
+        let state = if operation == "reset" { "unconfigured" } else { "closed" };
+        assert_eq!(result["state"], state, "{operation}: {result}");
+        assert_eq!(result["probeResult"], "AbortError", "{operation}: {result}");
+    }
+}
