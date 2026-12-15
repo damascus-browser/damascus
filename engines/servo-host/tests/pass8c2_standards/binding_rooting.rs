@@ -486,3 +486,105 @@ fn pass8c2_binding_rooting_transfer_dictionary_members_survive_gc_during_convers
         assert_eq!(sample["rejected"], "DataCloneError", "{sender}: {result}");
     }
 }
+
+/// A buffer member of a dictionary stays valid while the members after it are read. Here
+/// the getter of the next member removes the only reference that the page has to the buffer
+/// and allocates until the collector has run, so that only the binding keeps the buffer.
+#[test]
+fn pass8c2_binding_rooting_buffer_dictionary_members_survive_gc_during_conversion() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        r##"(async () => {
+        let heavy = 0;
+        const churn = () => {
+          // A few times, enough large buffers for a full collection.
+          if (heavy++ < 3) {
+            let big = [];
+            for (let k = 0; k < 40; k++) big.push(new ArrayBuffer(32 * 1024 * 1024));
+            big = null;
+          }
+          // Always, enough objects for minor collections and to reuse freed cells.
+          let keep = [];
+          for (let i = 0; i < 100000; i++) {
+            keep.push({ index: i, text: "x" + i, bytes: new Uint8Array(64) });
+            if (keep.length > 4000) keep = [];
+          }
+          return keep.length;
+        };
+        const filled = (length, value) => {
+          const buffer = new ArrayBuffer(length);
+          new Uint8Array(buffer).fill(value);
+          return buffer;
+        };
+        const check = (buffer, length, value) => {
+          if (!(buffer instanceof ArrayBuffer)) return "not a buffer: " + Object.prototype.toString.call(buffer);
+          if (buffer.byteLength !== length) return "length " + buffer.byteLength;
+          const bytes = new Uint8Array(buffer);
+          for (let i = 0; i < length; i++) if (bytes[i] !== value) return "byte " + i + " is " + bytes[i];
+          return "ok";
+        };
+        const cases = {
+          encrypted(length, value) {
+            const init = {
+              initData: filled(length, value),
+              get initDataType() { delete init.initData; churn(); return "cenc"; },
+            };
+            const event = new MediaEncryptedEvent("encrypted", init);
+            return [event.initDataType === "cenc", check(event.initData, length, value)];
+          },
+          message(length, value) {
+            const init = {
+              message: filled(length, value),
+              get messageType() { delete init.message; churn(); return "license-request"; },
+            };
+            const event = new MediaKeyMessageEvent("message", init);
+            return [event.messageType === "license-request", check(event.message, length, value)];
+          },
+        };
+        const results = {};
+        for (const [name, run] of Object.entries(cases)) {
+          const failures = [];
+          let rounds = 0;
+          // Small buffers keep their bytes inside the object, large ones outside of it.
+          for (const length of [64, 96, 4096, 70000]) {
+            for (let round = 0; round < 6; round++) {
+              const value = 1 + ((rounds * 37) % 250);
+              const [typeOk, verdict] = run(length, value);
+              if (!typeOk || verdict !== "ok") failures.push(length + "/" + round + ": " + typeOk + " " + verdict);
+              rounds++;
+            }
+          }
+          results[name] = { rounds, failures };
+        }
+        // A member that is not a buffer is still refused.
+        const refused = [];
+        for (const make of [
+          () => new MediaEncryptedEvent("encrypted", { initData: {} }),
+          () => new MediaEncryptedEvent("encrypted", { initData: new Uint8Array(4) }),
+          () => new MediaKeyMessageEvent("message", { message: 5, messageType: "license-request" }),
+          () => new MediaKeyMessageEvent("message", { messageType: "license-request" }),
+        ]) {
+          try { make(); refused.push("no error"); } catch (error) { refused.push(error.name); }
+        }
+        const absent = new MediaEncryptedEvent("encrypted", {}).initData;
+        return { results, refused, absent, secure: isSecureContext };
+        })()"##,
+        true,
+    );
+    for name in ["encrypted", "message"] {
+        let sample = &result["results"][name];
+        assert_eq!(sample["rounds"], 24, "{name}: {result}");
+        assert_eq!(
+            sample["failures"],
+            serde_json::json!([]),
+            "{name}: {result}"
+        );
+    }
+    assert_eq!(
+        result["refused"],
+        serde_json::json!(vec!["TypeError"; 4]),
+        "{result}"
+    );
+    assert_eq!(result["absent"], serde_json::Value::Null, "{result}");
+}
