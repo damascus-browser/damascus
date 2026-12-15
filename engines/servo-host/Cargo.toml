@@ -18,6 +18,12 @@ edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.100"
 
+# Line tables keep file and line in backtraces. Full debug info makes the build
+# directory several times larger, most of all on macOS, where it stays in object files.
+# For a debugger session: CARGO_PROFILE_DEV_DEBUG=full cargo build
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
