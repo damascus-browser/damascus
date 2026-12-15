@@ -3719,6 +3719,65 @@ fn pass8c2_navigation_state_of_all_origins_together_is_bounded() {
     assert_eq!(state, "kept");
 }
 
+/// What a page sees of the limit for a whole tab does not tell it whether another origin
+/// keeps a little navigation API state or none.
+#[test]
+fn pass8c2_navigation_state_limit_does_not_tell_what_other_origins_keep() {
+    // How many bytes the other origin keeps, and how many are left below the limit.
+    for (other, gap, oldest_is_kept) in [
+        (0, 2000, true),
+        (60 * 1024, 2000, true),
+        (0, -2000, false),
+        (60 * 1024, -2000, false),
+    ] {
+        let harness = LiveServoHarness::start(SANDBOX_PAGE);
+        let res = run(
+            &harness,
+            1,
+            &format!(
+                r##"
+                const OTHER = {other}, GAP = {gap};
+                if (OTHER) navigation.updateCurrentEntry({{ state: "o".repeat(OTHER) }});
+                const MiB = 1024 * 1024, LARGE = 3.5 * MiB;
+                // 64 KiB of an origin do not count.
+                const LAST = 64 * MiB + 64 * 1024 - 18 * LARGE - GAP;
+                const sizes = {{ f0: Array(8).fill(LARGE), f1: Array(8).fill(LARGE), f2: [LARGE, LARGE, LAST] }};
+                for (const id in sizes) {{
+                    frame(id, null, {{ src: "http://localhost:" + location.port + "/entry?id=" + id }});
+                    await first(id);
+                    await next(id, `
+                        ${{JSON.stringify(sizes[id])}}.forEach((size, i) => {{
+                            if (i) history.pushState(null, "", "/entry?id=${{id}}&" + i);
+                            navigation.updateCurrentEntry({{ state: i + "y".repeat(size) }});
+                        }});
+                        top.postMessage({{ id: "${{id}}" }}, "*");
+                    `);
+                }}
+                // New documents, which have to ask for the state.
+                const kept = {{}};
+                for (const id in sizes) {{
+                    await next(id, "location.reload()");
+                    kept[id] = (await next(id, `
+                        const kept = navigation.entries().map((entry) => entry.getState()).map((state) => state && state[0]);
+                        top.postMessage({{ id: "${{id}}", kept: kept.join() }}, "*");
+                    `)).kept;
+                }}
+                return kept;
+                "##
+            ),
+        );
+        let context = format!("other: {other}, gap: {gap}: {res}");
+        let f0 = if oldest_is_kept {
+            "0,1,2,3,4,5,6,7"
+        } else {
+            ",1,2,3,4,5,6,7"
+        };
+        assert_eq!(res["f0"], f0, "{context}");
+        assert_eq!(res["f1"], "0,1,2,3,4,5,6,7", "{context}");
+        assert_eq!(res["f2"], "0,1,2", "{context}");
+    }
+}
+
 /// The entries of a frame keep 32 MiB of navigation API state between them. Past that, the
 /// entries that are farthest from the current one lose theirs: `getState()` returns
 /// `undefined` for them in every document that had not read the state yet, and the page is
