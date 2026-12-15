@@ -246,12 +246,16 @@ struct DecodedAudio {
     samples: usize,
     peak: i16,
     zero_crossings: usize,
+    /// Loud half-waves of 1 kHz and above, apart from the first 50 ms, where a codec can
+    /// click. A 440 Hz tone has none, a 1760 Hz tone has 3520 in a second.
+    loud_fast_half_waves: usize,
     rate: i32,
 }
 
 /// Demux a recording and decode its audio track to mono 16-bit PCM.
 fn decode_audio(bytes: &[u8], demux_and_decode: &str) -> DecodedAudio {
-    let audio = Arc::new(Mutex::new((DecodedAudio::default(), 0i16)));
+    // The result, the previous sample, and the start and the peak of the current half-wave.
+    let audio = Arc::new(Mutex::new((DecodedAudio::default(), 0i16, 0usize, 0i16)));
     let sink = audio.clone();
     run_decode_pipeline(
         bytes,
@@ -261,7 +265,7 @@ fn decode_audio(bytes: &[u8], demux_and_decode: &str) -> DecodedAudio {
         move |caps, buffer| {
             let map = buffer.map_readable().unwrap();
             let mut guard = sink.lock().unwrap();
-            let (ref mut audio, ref mut previous) = *guard;
+            let (ref mut audio, ref mut previous, ref mut start, ref mut peak) = *guard;
             audio.rate = caps.structure(0).unwrap().get::<i32>("rate").unwrap();
             for sample in map.as_slice().as_chunks::<2>().0 {
                 let sample = i16::from_le_bytes(*sample);
@@ -269,7 +273,14 @@ fn decode_audio(bytes: &[u8], demux_and_decode: &str) -> DecodedAudio {
                 audio.peak = audio.peak.max(sample.saturating_abs());
                 if (*previous < 0) != (sample < 0) {
                     audio.zero_crossings += 1;
+                    let rate = audio.rate as usize;
+                    if audio.samples - *start <= rate / 2000 && *peak > 1000 && *start > rate / 20 {
+                        audio.loud_fast_half_waves += 1;
+                    }
+                    *start = audio.samples;
+                    *peak = 0;
                 }
+                *peak = (*peak).max(sample.saturating_abs());
                 *previous = sample;
             }
         },
@@ -2132,10 +2143,13 @@ fn pass8c2_mediarecorder_ended_audio_track_is_not_recorded_while_video_goes_on()
         "decoded only {seconds} s of audio: {audio:?}"
     );
     assert!(
-        seconds < stopped_at + 0.35,
+        seconds < stopped_at + 0.8,
         "{seconds} s of audio were recorded but the track was stopped after {stopped_at} s"
     );
-    // ... and holds the 440 Hz tone only, not the 1760 Hz one produced after the stop.
+    // ... give or take how late the page learns that the recording started, and holds the
+    // 440 Hz tone only. Not even a few milliseconds are of the 1760 Hz one, which the source
+    // produces after the stop.
+    assert_eq!(audio.loud_fast_half_waves, 0, "{audio:?}");
     let frequency = audio.zero_crossings as f64 / 2.0 / seconds;
     assert!(
         (frequency - 440.0).abs() < 40.0,
@@ -2176,8 +2190,9 @@ fn pass8c2_mediarecorder_ended_video_track_is_not_recorded_while_audio_goes_on()
         assert_colour(frame.right, BLUE, "frame of a track which was stopped");
     }
     let last_pts = frames.last().unwrap().pts_ms as f64 / 1000.0;
+    // Give or take how late the page learns that the recording started.
     assert!(
-        last_pts < stopped_at + 0.35,
+        last_pts < stopped_at + 0.8,
         "a frame at {last_pts} s was recorded but the track was stopped after {stopped_at} s"
     );
 
@@ -2189,6 +2204,9 @@ fn pass8c2_mediarecorder_ended_video_track_is_not_recorded_while_audio_goes_on()
         "only {seconds} s of audio although only the video track ended at {stopped_at} s"
     );
     assert!(audio.peak > 3000, "the audio track is silent: {audio:?}");
+    // It has the 1760 Hz tone. This also shows that the test for an ended audio track, which
+    // expects none of it, would notice it.
+    assert!(audio.loud_fast_half_waves > 1000, "{audio:?}");
 }
 
 /// Resident memory, in KiB, of the `servo-host` processes started by this test process.

@@ -239,7 +239,9 @@ impl LiveServoHarness {
             })
             .expect("send EvalJs");
 
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // Generous: some tests queue hundreds of thousands of operations on purpose, and the
+        // machine can be busy. A passing test never waits for it.
+        let deadline = Instant::now() + Duration::from_secs(90);
         while Instant::now() < deadline {
             match self.shell.rx.try_recv() {
                 Ok(EngineToShell::JsEvalResult {
