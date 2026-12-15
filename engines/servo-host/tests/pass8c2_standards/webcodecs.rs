@@ -3017,3 +3017,111 @@ fn pass8c2_webcodecs_unreferenced_codecs_survive_a_collection_before_their_outpu
     }
     assert_engine_alive(&harness, 2);
 }
+
+/// Codecs that are in use are not reclaimed because some page kept their thread busy for ten
+/// seconds: work that is not finished makes a codec active, and time in which the thread did
+/// not get to run does not make one inactive.
+#[test]
+fn pass8c2_webcodecs_blocking_the_thread_does_not_make_codecs_inactive() {
+    let harness = LiveServoHarness::start(PAGE);
+    let after_block = run_codec(
+        &harness,
+        1,
+        r#"
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const newFrame = async () => {
+            const frame = document.createElement("iframe");
+            frame.srcdoc = "<!doctype html><title>codecs</title>";
+            const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, { once: true }));
+            document.body.appendChild(frame);
+            await loaded;
+            return frame.contentWindow;
+        };
+        const newEncoder = (inner, log) => {
+            const encoder = new inner.VideoEncoder({ output: () => { log.outputs++; }, error: (e) => log.errors.push(e.name) });
+            encoder.configure({ codec: "vp8", width: 64, height: 48 });
+            return encoder;
+        };
+        const feed = (inner, encoder, timestamp) => {
+            const frame = new inner.VideoFrame(new Uint8Array(64 * 48 * 4).fill(77), { format: "RGBA", codedWidth: 64, codedHeight: 48, timestamp });
+            if (encoder.state === "configured") encoder.encode(frame);
+            frame.close();
+        };
+        const group = async (count) => {
+            const inner = await newFrame();
+            const log = { outputs: 0, errors: [] };
+            const encoders = [];
+            for (let i = 0; i < count; i++) {
+                const encoder = newEncoder(inner, log);
+                feed(inner, encoder, 0);
+                encoders.push(encoder);
+            }
+            return { inner, log, encoders };
+        };
+        const closed = (encoders) => encoders.filter((encoder) => encoder.state === "closed").length;
+        const block = (ms) => { const until = performance.now() + ms; while (performance.now() < until) {} };
+
+        // A page with thirty-two encoders that are fed all the time, and four pages with
+        // twenty-four each that were used once: all that the thread can have.
+        const victim = await group(32);
+        let timestamp = 1;
+        const feeding = setInterval(() => {
+            for (const encoder of victim.encoders) feed(victim.inner, encoder, (timestamp++) * 33000);
+        }, 300);
+        const others = [];
+        for (let g = 0; g < 4; g++) others.push(await group(24));
+        const late = await newFrame();
+        await sleep(1000);
+
+        // The thread is blocked for longer than it takes to be inactive, and then, before
+        // anything else runs, another page asks for codecs.
+        const ask = (count) => {
+            const log = { outputs: 0, errors: [] };
+            const encoders = [];
+            for (let i = 0; i < count; i++) {
+                const encoder = newEncoder(late, log);
+                feed(late, encoder, 0);
+                encoders.push(encoder);
+            }
+            return { log, encoders };
+        };
+        block(10500);
+        const first = ask(8);
+        await sleep(500);
+        const afterBlock = { refused: closed(first.encoders), victim: closed(victim.encoders), others: others.map((other) => closed(other.encoders)) };
+
+        window.codecTest = { victim, others, feeding, ask, closed, block };
+        return afterBlock;
+        "#,
+    );
+    assert_eq!(
+        after_block,
+        serde_json::json!({ "refused": 8, "victim": 0, "others": [0, 0, 0, 0] }),
+    );
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    let res = run_codec(
+        &harness,
+        2,
+        r#"
+        const { victim, others, feeding, ask, closed, block } = window.codecTest;
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        // Now that the thread has run for long enough, the codecs that were used once are
+        // inactive, and make way. The ones that are fed are not touched, although their
+        // page has most of them, and neither after the thread was blocked once more.
+        block(3000);
+        const second = ask(8);
+        await sleep(500);
+        clearInterval(feeding);
+        const afterWait = { refused: closed(second.encoders), victim: closed(victim.encoders), others: others.map((other) => closed(other.encoders)).reduce((sum, count) => sum + count, 0) };
+        for (const encoder of [...victim.encoders, ...second.encoders, ...others.flatMap((other) => other.encoders)]) if (encoder.state !== "closed") encoder.close();
+        return { afterWait, victimErrors: victim.log.errors };
+        "#,
+    );
+    assert_eq!(
+        res["afterWait"],
+        serde_json::json!({ "refused": 0, "victim": 0, "others": 8 }),
+        "{res}"
+    );
+    assert_eq!(res["victimErrors"], serde_json::json!([]), "{res}");
+    assert_engine_alive(&harness, 3);
+}
