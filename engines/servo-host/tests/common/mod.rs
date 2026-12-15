@@ -28,17 +28,37 @@ impl TestHttpServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let handle = thread::spawn(move || {
+            let mut seen_paths = std::collections::HashSet::new();
             while !stop_flag.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
                         let _ = sock.set_nonblocking(false);
                         let mut buf = [0u8; 4096];
-                        let _ = sock.read(&mut buf);
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            html.len(),
-                            html
-                        );
+                        let read = sock.read(&mut buf).unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..read]);
+                        let path = request.split_whitespace().nth(1).unwrap_or("/");
+                        // `/__redirect__?to=URL` redirects to URL, and so does
+                        // `/__redirect_after_first__/NAME?to=URL` from the second request
+                        // for that path on. Every other path is answered with the page.
+                        let redirect_to = path.split_once("?to=").and_then(|(prefix, to)| {
+                            if prefix == "/__redirect__" {
+                                return Some(to);
+                            }
+                            if prefix.starts_with("/__redirect_after_first__/") {
+                                return (!seen_paths.insert(prefix.to_owned())).then_some(to);
+                            }
+                            None
+                        });
+                        let resp = match redirect_to {
+                            Some(to) => format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {to}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            ),
+                            None => format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                html.len(),
+                                html
+                            ),
+                        };
                         let _ = sock.write_all(resp.as_bytes());
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
