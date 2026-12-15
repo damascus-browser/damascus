@@ -6,18 +6,19 @@ use browser_ipc::{EngineControlServer, EngineToShell, ShellToEngine};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::process::{Child, Command};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 use browser_ipc::mach_surface::MachSurfaceReceiver;
 
-struct TestHttpServer {
+pub struct TestHttpServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestHttpServer {
@@ -27,6 +28,8 @@ impl TestHttpServer {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen_requests = Arc::clone(&requests);
         let handle = thread::spawn(move || {
             let mut seen_paths = std::collections::HashSet::new();
             while !stop_flag.load(Ordering::Acquire) {
@@ -36,6 +39,7 @@ impl TestHttpServer {
                         let mut buf = [0u8; 4096];
                         let read = sock.read(&mut buf).unwrap_or(0);
                         let request = String::from_utf8_lossy(&buf[..read]);
+                        seen_requests.lock().unwrap().push(request.to_string());
                         let path = request.split_whitespace().nth(1).unwrap_or("/");
                         // `/__redirect__?to=URL` redirects to URL, and so does
                         // `/__redirect_after_first__/NAME?to=URL` from the second request
@@ -77,7 +81,23 @@ impl TestHttpServer {
             addr,
             stop,
             handle: Some(handle),
+            requests,
         }
+    }
+
+    /// The first request for `path`, with its headers.
+    pub fn request_for(&self, path: &str) -> Option<String> {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .find(|request| request.split_whitespace().nth(1) == Some(path))
+            .cloned()
+    }
+
+    /// The origin of this server. Two of these servers are two origins of one site, since
+    /// they only differ in their ports.
+    pub fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
     }
 }
 
@@ -215,6 +235,11 @@ impl LiveServoHarness {
             #[cfg(target_os = "macos")]
             surface_handle,
         }
+    }
+
+    /// The server of the test page.
+    pub fn server(&self) -> &TestHttpServer {
+        &self._server
     }
 
     /// The tab that this harness drives.

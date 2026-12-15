@@ -28,3 +28,5 @@ mod viewtransitions;
 mod webcodecs;
 #[path = "pass8c2_standards/webtransport.rs"]
 mod webtransport;
+#[path = "pass8c2_standards/window_open.rs"]
+mod window_open;

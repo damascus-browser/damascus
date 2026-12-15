@@ -89,7 +89,7 @@ fn run(harness: &LiveServoHarness, request_id: u64, body: &str) -> serde_json::V
 }
 
 /// Evaluates `expression` until it is true, for navigations that load a new document.
-fn wait_until(harness: &LiveServoHarness, request_id: u64, expression: &str) {
+pub(crate) fn wait_until(harness: &LiveServoHarness, request_id: u64, expression: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut attempt = 0;
     loop {
@@ -109,7 +109,7 @@ fn wait_until(harness: &LiveServoHarness, request_id: u64, expression: &str) {
     }
 }
 
-fn click_at(harness: &LiveServoHarness, x: f32, y: f32) {
+pub(crate) fn click_at(harness: &LiveServoHarness, x: f32, y: f32) {
     let tab_id = harness.tab_id();
     let modifiers = Modifiers::default();
     for event in [
