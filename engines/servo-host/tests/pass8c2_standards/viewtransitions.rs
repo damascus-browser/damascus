@@ -1188,6 +1188,68 @@ fn pass8c2_viewtransitions_image_memory_is_capped() {
     assert_eq!(res["after"]["ready"], "fulfilled", "{res}");
 }
 
+/// The images of the new state are made again in every frame, at the size the elements have
+/// by then. Elements that were small when the states were captured and grow past the budget
+/// while the transition animates end the transition.
+#[test]
+fn pass8c2_viewtransitions_image_memory_is_capped_while_animating() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run(
+        &harness,
+        1,
+        r#"
+        addStyle(`::view-transition-group(*), ::view-transition-old(*),
+            ::view-transition-new(*) { animation-duration: 600s; animation-play-state: paused }`);
+        const add = (count) => {
+            const divs = [];
+            for (let i = 0; i < count; i++) {
+                const div = document.createElement("div");
+                div.style.cssText = `position: absolute; left: 0; top: 0; width: 10px;
+                    height: 10px; view-transition-name: grow${i}`;
+                document.body.appendChild(div);
+                divs.push(div);
+            }
+            return divs;
+        };
+        const attempt = async (count, size) => {
+            const divs = add(count);
+            await nextFrame();
+            const transition = document.startViewTransition(() => {});
+            const ready = await settled(transition.ready);
+            let finished = "pending";
+            settled(transition.finished).then((state) => finished = state);
+            await nextFrame();
+            divs.forEach((div) => { div.style.width = div.style.height = size + "px"; });
+            for (let i = 0; i < 5; i++) await nextFrame();
+            const result = {
+                ready,
+                finished,
+                root: pseudoStyle("::view-transition").display,
+            };
+            transition.skipTransition();
+            await transition.finished;
+            divs.forEach((div) => div.remove());
+            return result;
+        };
+        // Growing within the budget goes on.
+        const within = await attempt(2, 1000);
+        // 24 of 4000 by 4000 would be a gigabyte and a half.
+        const beyond = await attempt(24, 4000);
+        return { within, beyond, after: await attempt(2, 1000) };
+        "#,
+    );
+    assert_eq!(res["within"]["ready"], "fulfilled", "{res}");
+    assert_eq!(res["within"]["finished"], "pending", "{res}");
+    assert_eq!(res["within"]["root"], "block", "{res}");
+    assert_eq!(res["beyond"]["ready"], "fulfilled", "{res}");
+    // The transition was already animating: it is skipped, which fulfils `finished` and
+    // removes the pseudo-elements, and with them the images.
+    assert_eq!(res["beyond"]["finished"], "fulfilled", "{res}");
+    assert_eq!(res["beyond"]["root"], "", "{res}");
+    assert_eq!(res["after"]["finished"], "pending", "{res}");
+    assert_eq!(res["after"]["root"], "block", "{res}");
+}
+
 /// What is not implemented is not there: `view-transition-class` and the selectors for it
 /// are of Level 2. And the names in selectors serialize as they were written.
 #[test]
