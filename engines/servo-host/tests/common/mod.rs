@@ -45,7 +45,23 @@ impl TestHttpServer {
                         // `/__redirect_after_first__/NAME?to=URL` from the second request
                         // for that path on. `/__no_content_after_first__/NAME` is answered
                         // with 204 No Content from the second request on. Every other path
-                        // is answered with the page.
+                        // is answered with the page. If it starts with `/csp/NAME/`, the page
+                        // has the Content Security Policy of that name, if there is one.
+                        let policy = match path
+                            .strip_prefix("/csp/")
+                            .and_then(|path| path.split('/').next())
+                        {
+                            Some("default-none") => {
+                                "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'\r\n"
+                            }
+                            Some("default-self") => {
+                                "Content-Security-Policy: default-src 'self' 'unsafe-inline' 'unsafe-eval'\r\n"
+                            }
+                            Some("connect-self") => {
+                                "Content-Security-Policy: connect-src 'self'\r\n"
+                            }
+                            _ => "",
+                        };
                         let no_content = path.starts_with("/__no_content_after_first__/")
                             && !seen_paths.insert(path.to_owned());
                         let redirect_to = path.split_once("?to=").and_then(|(prefix, to)| {
@@ -63,7 +79,7 @@ impl TestHttpServer {
                                 "HTTP/1.1 302 Found\r\nLocation: {to}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             ),
                             None => format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{policy}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                                 html.len(),
                                 html
                             ),

@@ -8,6 +8,9 @@
 //!
 //! The documents are of two origins of one site, so they are in one script thread.
 
+use browser_core::{InputEvent, Modifiers, MouseButton};
+use browser_ipc::ShellToEngine;
+
 use crate::common;
 use crate::navigation::{click_at, wait_until};
 
@@ -527,6 +530,9 @@ fn pass8c2_window_open_sandbox_decides_where_forms_go() {
 
 /// A sandboxed frame that may open popups loads pages in them, with and without an opener,
 /// and may navigate those that it opened.
+///
+/// This guards what worked before the sandbox was checked. It does not show a defect of the
+/// engine from before that.
 #[test]
 fn pass8c2_window_open_sandboxed_frames_navigate_their_own_popups() {
     let pages = Pages::start();
@@ -734,6 +740,8 @@ fn pass8c2_window_open_popups_without_an_opener_are_not_navigated_again() {
 }
 
 /// A new window runs a `javascript:` URL as the document that opened it.
+///
+/// This guards what worked before navigations got a source document.
 #[test]
 fn pass8c2_window_open_javascript_urls_in_new_windows() {
     let pages = Pages::start();
@@ -754,4 +762,394 @@ fn pass8c2_window_open_javascript_urls_in_new_windows() {
         "##,
     );
     assert_eq!(res, serde_json::json!({ "other": true, "same": true }));
+}
+
+/// The policies that the server gives to a document whose path starts with `/csp/NAME/`,
+/// and one that it does not know. They let the scripts of the page itself run.
+const POLICIES: [&str; 4] = ["default-none", "default-self", "connect-self", "nothing"];
+
+/// The directives of a Content Security Policy about fetches do not stop the navigations of
+/// its document. This is the same before and after navigations got a source document.
+#[test]
+fn pass8c2_window_open_fetch_directives_do_not_block_navigations() {
+    let pages = Pages::start();
+    const WAYS: [&str; 9] = [
+        "link", "form", "post", "href", "replace", "self", "existing", "new", "refresh",
+    ];
+    for (index, policy) in POLICIES.into_iter().enumerate() {
+        let res = pages.run(
+            index as u64 + 1,
+            &format!(
+                r##"
+                const out = {{}};
+                for (const [who, origin] of [["same", HERE], ["other", OTHER]]) {{
+                    for (const way of {WAYS:?}) {{
+                        const id = `{policy}-${{who}}-${{way}}`;
+                        const caller = await frame("caller-" + id, HERE, null, `/csp/{policy}/${{id}}`);
+                        await frame("existing-" + id, HERE);
+                        const url = JSON.stringify(origin + "/went/" + id);
+                        // The answer does not always arrive, since the caller may be gone.
+                        await Promise.race([sleep(150), ask(caller, {{
+                            link: `byLink("_self", ${{url}})`,
+                            form: `byForm("_self", ${{url}})`,
+                            post: `byForm("_self", ${{url}}, "post")`,
+                            href: `location.href = ${{url}}`,
+                            replace: `location.replace(${{url}})`,
+                            self: `open(${{url}}, "_self")`,
+                            existing: `open(${{url}}, "existing-${{id}}")`,
+                            new: `open(${{url}}, "new-${{id}}")`,
+                            refresh: `
+                                const meta = document.createElement("meta");
+                                meta.httpEquiv = "refresh";
+                                meta.content = "0;url=" + ${{url}};
+                                document.head.append(meta);
+                            `,
+                        }}[way])]);
+                        if (way !== "new") {{
+                            out[id] = await until(() => loads.some((load) =>
+                                load.path.startsWith("/went/" + id) && load.origin === origin));
+                        }} else {{
+                            out[id] = await ask(caller, `return loaded("/went/${{id}}")`);
+                        }}
+                    }}
+                }}
+                // A reload, and a redirect to the other origin.
+                const path = "/csp/{policy}/reload";
+                const caller = await frame("reload", HERE, null, path);
+                await Promise.race([sleep(150), ask(caller, "location.reload()")]);
+                out.reload = await until(() => loads.filter((load) => load.path === path).length === 2);
+                const id = "/went/{policy}-redirect";
+                caller.location.href = HERE + "/csp/{policy}/redirecting";
+                await loaded("/csp/{policy}/redirecting");
+                await Promise.race([sleep(150), ask(caller, `location.href = "/__redirect__?to=${{OTHER}}${{id}}"`)]);
+                out.redirect = await loaded(id);
+                return out;
+                "##
+            ),
+        );
+        let results = res.as_object().unwrap_or_else(|| panic!("{policy}: {res}"));
+        assert_eq!(results.len(), 2 * WAYS.len() + 2, "{policy}: {res:#}");
+        let blocked: Vec<_> = results
+            .iter()
+            .filter(|(_, went)| **went != serde_json::Value::Bool(true))
+            .collect();
+        assert!(blocked.is_empty(), "{policy}: {blocked:#?}");
+    }
+}
+
+/// The same policies do stop the fetches and the frames of their document.
+#[test]
+fn pass8c2_window_open_fetch_directives_still_block_fetches_and_frames() {
+    let pages = Pages::start();
+    for (index, (policy, expected)) in POLICIES
+        .into_iter()
+        .zip([
+            // fetch() of the same and of the other origin, and the same for frames.
+            [false, false, false, false],
+            [true, false, true, false],
+            [true, false, true, true],
+            [true, true, true, true],
+        ])
+        .enumerate()
+    {
+        let res = pages.run(
+            index as u64 + 1,
+            &format!(
+                r##"
+                const caller = await frame("{policy}", HERE, null, "/csp/{policy}/caller");
+                await ask(caller, `
+                    for (const [who, origin] of [["same", "${{HERE}}"], ["other", "${{OTHER}}"]]) {{
+                        await fetch(origin + "/fetch/{policy}/" + who, {{ mode: "no-cors" }}).catch(() => {{}});
+                        const iframe = document.createElement("iframe");
+                        iframe.src = origin + "/iframe/{policy}/" + who;
+                        document.body.append(iframe);
+                    }}
+                `);
+                await sleep(1000);
+                return true;
+                "##
+            ),
+        );
+        assert_eq!(res, true, "{policy}");
+        let mut seen = Vec::new();
+        for what in ["fetch", "iframe"] {
+            for (who, server) in [("same", pages.harness.server()), ("other", &pages.other)] {
+                let path = format!("/{what}/{policy}/{who}");
+                seen.push(server.request_for(&path).is_some());
+            }
+        }
+        assert_eq!(seen, expected, "{policy}");
+    }
+}
+
+/// Documents for `about:blank`, `about:srcdoc` and `javascript:` URLs have the policy of the
+/// document that asked for them, and a policy that blocks every fetch does not block them.
+#[test]
+fn pass8c2_window_open_local_documents_inherit_fetch_directives() {
+    let pages = Pages::start();
+    let res = pages.run(
+        1,
+        r##"
+        const out = {};
+        for (const policy of ["default-none", "nothing"]) {
+            const caller = await frame(policy, HERE, null, `/csp/${policy}/caller`);
+            for (const [what, url] of [
+                ["blank", "about:blank"], ["srcdoc", "about:srcdoc"], ["javascript", "javascript:'<p>made</p>'"],
+            ]) {
+                for (const where of ["existing", "new"]) {
+                    // Only frames have `about:srcdoc`.
+                    if (what === "srcdoc" && where === "new") continue;
+                    const id = [policy, what, where].join("-");
+                    if (where === "existing") {
+                        // A `javascript:` URL leaves its target with the policy that it has.
+                        const path = what === "javascript" ? `/csp/${policy}/${id}` : "/" + id;
+                        await frame(id, HERE, null, path);
+                    }
+                    out[id] = await ask(caller, `
+                        const target = open(${JSON.stringify(url)}, "${id}");
+                        const there = await until(() => target.document.readyState === "complete" &&
+                            (${what !== "javascript"} ? target.document.URL === "${url}" : target.document.querySelector("p")));
+                        if (!there) return "no document";
+                        return target.fetch("${HERE}/fetched").then(() => "fetched", (error) => error.name);
+                    `);
+                }
+            }
+        }
+        return out;
+        "##,
+    );
+    let results = res.as_object().expect("results");
+    assert_eq!(results.len(), 10, "{res:#}");
+    for (id, result) in results {
+        let expected = if id.starts_with("nothing") {
+            "fetched"
+        } else {
+            "TypeError"
+        };
+        assert_eq!(result, expected, "{id}: {res:#}");
+    }
+}
+
+/// A page that is not a secure context does not get a window that is one by navigating it to
+/// a URL without a host of its own.
+#[test]
+fn pass8c2_window_open_local_documents_inherit_the_secure_context() {
+    let pages = Pages::start();
+    let res = pages.run(
+        1,
+        r##"
+        // 0.0.0.0 reaches the same server, but it is not potentially trustworthy.
+        const insecure = HERE.replace("127.0.0.1", "0.0.0.0");
+        const out = {};
+        for (const [who, origin] of [["secure", HERE], ["insecure", insecure]]) {
+            const opener = await popup(who, origin);
+            out[who] = await ask(opener, `
+                const out = { page: isSecureContext };
+                const target = open("about:blank", "${who}-target");
+                out.initial = target.isSecureContext;
+                const step = async (name, act) => {
+                    // Not on the window, which the initial document leaves to the next one.
+                    target.document.mark = true;
+                    act();
+                    const changed = await until(() => !target.document.mark && target.document.readyState === "complete");
+                    out[name] = changed ? target.isSecureContext : "no new document";
+                };
+                await step("blank", () => { target.location.href = "about:blank"; });
+                await step("javascript", () => { target.location.href = "javascript:'<p>made</p>'"; });
+                await step("javascript again", () => void open("javascript:'<p>again</p>'", "${who}-target"));
+                await step("reload", () => target.location.reload());
+                const other = open("javascript:'<p>new</p>'", "${who}-other");
+                await until(() => other.document.querySelector("p"));
+                out["new javascript"] = other.isSecureContext;
+                return out;
+            `);
+        }
+        return out;
+        "##,
+    );
+    for (who, secure) in [("secure", true), ("insecure", false)] {
+        assert_eq!(
+            res[who],
+            serde_json::json!({
+                "page": secure,
+                "initial": secure,
+                "blank": secure,
+                "javascript": secure,
+                "javascript again": secure,
+                "reload": secure,
+                "new javascript": secure,
+            }),
+            "{who}: {res:#}"
+        );
+    }
+}
+
+/// A link to a `javascript:` URL that is opened in a new window without an opener neither
+/// runs its script there nor in the page, and the page goes on.
+#[test]
+fn pass8c2_window_open_javascript_links_in_new_windows_do_not_run() {
+    let pages = Pages::start();
+    let click = |button, modifiers| {
+        let tab_id = pages.harness.tab_id();
+        let (x, y) = (50.0, 50.0);
+        let key = || "x".to_owned();
+        for event in [
+            // The engine takes the modifiers of a click from the last event of the keyboard.
+            InputEvent::KeyDown {
+                key: key(),
+                modifiers,
+            },
+            InputEvent::PointerMove { x, y },
+            InputEvent::PointerDown {
+                x,
+                y,
+                button,
+                modifiers,
+            },
+            InputEvent::PointerUp {
+                x,
+                y,
+                button,
+                modifiers,
+            },
+            InputEvent::KeyUp {
+                key: key(),
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            pages
+                .harness
+                .send_to_engine(ShellToEngine::Input { tab_id, event });
+        }
+    };
+    // What opens links in a new tab. Both are set, for macOS and for the others.
+    let new_tab = Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    let plain = Modifiers::default();
+    let mut request_id = 1;
+    for (name, attributes, button, modifiers, runs) in [
+        ("click", "", MouseButton::Left, plain, true),
+        ("middle", "", MouseButton::Middle, plain, false),
+        (
+            "middle-blank",
+            "target=_blank",
+            MouseButton::Middle,
+            plain,
+            false,
+        ),
+        ("modifier", "", MouseButton::Left, new_tab, false),
+        ("blank", "target=_blank", MouseButton::Left, plain, false),
+        (
+            "noreferrer",
+            "target=other rel=noreferrer",
+            MouseButton::Left,
+            plain,
+            false,
+        ),
+        // With an opener, the new window belongs to this page.
+        (
+            "opener",
+            "target=_blank rel=opener",
+            MouseButton::Left,
+            plain,
+            true,
+        ),
+    ] {
+        // The script tells the server that it ran, from whatever window that is in.
+        for (kind, href) in [
+            (
+                "script",
+                format!("javascript:void (new Image().src = '/ran/{name}')"),
+            ),
+            ("page", format!("/opened/{name}")),
+        ] {
+            if kind == "page" && name == "click" {
+                // This one navigates the page itself.
+                continue;
+            }
+            let href = href.replace(
+                "'/ran/",
+                &format!("'{}/ran/", pages.harness.server().origin()),
+            );
+            let set = pages.run(
+                request_id,
+                &format!(
+                    r##"
+                    document.body.innerHTML = "";
+                    const link = document.createElement("a");
+                    link.style = "position:fixed;inset:0;display:block";
+                    link.href = {};
+                    for (const attribute of {}.split(" ").filter(Boolean)) link.setAttribute(...attribute.split("="));
+                    window.clicks = 0;
+                    for (const type of ["click", "auxclick"]) link.addEventListener(type, () => clicks++);
+                    document.body.append(link);
+                    await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 50)));
+                    return true;
+                    "##,
+                    serde_json::to_string(&href).unwrap(),
+                    serde_json::to_string(attributes).unwrap(),
+                ),
+            );
+            assert_eq!(set, true);
+            click(button, modifiers);
+            let clicked = pages.run(
+                request_id + 1,
+                "const clicked = await until(() => clicks); await sleep(700); return clicked;",
+            );
+            request_id += 2;
+            assert_eq!(clicked, true, "{name} {kind}");
+            let server = pages.harness.server();
+            if kind == "script" {
+                let ran = server.request_for(&format!("/ran/{name}")).is_some();
+                assert_eq!(ran, runs, "{name}");
+            } else {
+                // The control: the same click does open a page.
+                assert!(server.request_for(&href).is_some(), "{name}");
+            }
+        }
+    }
+}
+
+/// Whether a `javascript:` URL may run is up to the policy of the document that asked for it,
+/// and not to that of the window that it runs in.
+#[test]
+fn pass8c2_window_open_javascript_urls_follow_the_policy_of_the_source() {
+    let pages = Pages::start();
+    let res = pages.run(
+        1,
+        r##"
+        const out = {};
+        // Allows `eval()`, which these tests need, but no inline scripts.
+        const restrict = (win) => ask(win, `
+            const meta = document.createElement("meta");
+            meta.httpEquiv = "Content-Security-Policy";
+            meta.content = "script-src 'unsafe-eval'";
+            document.head.append(meta);
+        `);
+        for (const who of ["neither", "source", "target"]) {
+            const source = await frame("source-" + who, HERE);
+            const target = await frame("target-" + who, HERE);
+            if (who === "source") await restrict(source);
+            if (who === "target") await restrict(target);
+            for (const way of ["byOpen", "byLink", "byForm"]) {
+                await ask(source, `${way}("target-${who}", "javascript:void (window.ran_${way} = 1)")`);
+                await sleep(300);
+                out[who + " " + way] = target["ran_" + way] === 1;
+            }
+        }
+        return out;
+        "##,
+    );
+    assert_eq!(
+        res,
+        serde_json::json!({
+            "neither byOpen": true, "neither byLink": true, "neither byForm": true,
+            "source byOpen": false, "source byLink": false, "source byForm": false,
+            "target byOpen": true, "target byLink": true, "target byForm": true,
+        }),
+        "{res:#}"
+    );
 }
