@@ -7184,7 +7184,7 @@ dependencies = [
 [[package]]
 name = "selectors"
 version = "0.44.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "bitflags 2.13.2",
  "cssparser 0.38.0",
@@ -7340,7 +7340,7 @@ dependencies = [
 [[package]]
 name = "servo"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "accesskit",
  "arboard",
@@ -7411,7 +7411,7 @@ dependencies = [
 [[package]]
 name = "servo-allocator"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "libc",
  "windows-sys 0.101.0",
@@ -7420,7 +7420,7 @@ dependencies = [
 [[package]]
 name = "servo-background-hang-monitor"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "backtrace",
  "crossbeam-channel",
@@ -7435,7 +7435,7 @@ dependencies = [
 [[package]]
 name = "servo-background-hang-monitor-api"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "serde",
  "servo-base",
@@ -7444,7 +7444,7 @@ dependencies = [
 [[package]]
 name = "servo-base"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "accesskit",
  "crossbeam-channel",
@@ -7471,7 +7471,7 @@ dependencies = [
 [[package]]
 name = "servo-canvas"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "bytemuck",
  "crossbeam-channel",
@@ -7497,7 +7497,7 @@ dependencies = [
 [[package]]
 name = "servo-canvas-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "crossbeam-channel",
  "euclid",
@@ -7520,7 +7520,7 @@ dependencies = [
 [[package]]
 name = "servo-config"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "num_enum",
  "serde",
@@ -7533,7 +7533,7 @@ dependencies = [
 [[package]]
 name = "servo-config-macro"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7544,7 +7544,7 @@ dependencies = [
 [[package]]
 name = "servo-constellation"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "accesskit",
  "backtrace",
@@ -7589,7 +7589,7 @@ dependencies = [
 [[package]]
 name = "servo-constellation-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "accesskit",
  "base64 0.23.1",
@@ -7625,7 +7625,7 @@ dependencies = [
 [[package]]
 name = "servo-default-resources"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "servo-embedder-traits",
 ]
@@ -7633,7 +7633,7 @@ dependencies = [
 [[package]]
 name = "servo-deny-public-fields"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
@@ -7643,7 +7643,7 @@ dependencies = [
 [[package]]
 name = "servo-devtools"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "atomic_refcell",
  "base64 0.23.1",
@@ -7673,7 +7673,7 @@ dependencies = [
 [[package]]
 name = "servo-devtools-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "bytes",
  "http",
@@ -7691,7 +7691,7 @@ dependencies = [
 [[package]]
 name = "servo-dom-struct"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "prettyplease",
  "proc-macro2",
@@ -7702,7 +7702,7 @@ dependencies = [
 [[package]]
 name = "servo-embedder-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "accesskit",
  "bitflags 2.13.2",
@@ -7737,7 +7737,7 @@ dependencies = [
 [[package]]
 name = "servo-fonts"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "app_units",
  "atomic_refcell",
@@ -7796,7 +7796,7 @@ dependencies = [
 [[package]]
 name = "servo-fonts-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "atomic_refcell",
  "dwrote",
@@ -7824,7 +7824,7 @@ dependencies = [
 [[package]]
 name = "servo-geometry"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "app_units",
  "euclid",
@@ -7878,7 +7878,7 @@ dependencies = [
 [[package]]
 name = "servo-hyper-serde"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "cookie 0.18.4",
  "headers",
@@ -7892,7 +7892,7 @@ dependencies = [
 [[package]]
 name = "servo-jstraceable-derive"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
@@ -7902,7 +7902,7 @@ dependencies = [
 [[package]]
 name = "servo-layout"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "accesskit",
  "app_units",
@@ -7966,7 +7966,7 @@ dependencies = [
 [[package]]
 name = "servo-layout-api"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "accesskit",
  "app_units",
@@ -8003,7 +8003,7 @@ dependencies = [
 [[package]]
 name = "servo-malloc-size-of"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "app_units",
  "atomic_refcell",
@@ -8056,7 +8056,7 @@ dependencies = [
 [[package]]
 name = "servo-media"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "servo-base",
  "servo-media-audio",
@@ -8069,7 +8069,7 @@ dependencies = [
 [[package]]
 name = "servo-media-audio"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "byte-slice-cast",
  "euclid",
@@ -8096,7 +8096,7 @@ dependencies = [
 [[package]]
 name = "servo-media-derive"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8106,7 +8106,7 @@ dependencies = [
 [[package]]
 name = "servo-media-dummy"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "malloc_size_of_derive",
  "servo-base",
@@ -8122,7 +8122,7 @@ dependencies = [
 [[package]]
 name = "servo-media-gstreamer"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "byte-slice-cast",
  "data-url",
@@ -8157,7 +8157,7 @@ dependencies = [
 [[package]]
 name = "servo-media-gstreamer-render"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "gstreamer",
  "servo-media-player",
@@ -8166,7 +8166,7 @@ dependencies = [
 [[package]]
 name = "servo-media-gstreamer-render-android"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "glib",
  "gstreamer",
@@ -8180,7 +8180,7 @@ dependencies = [
 [[package]]
 name = "servo-media-gstreamer-render-unix"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "glib",
  "gstreamer",
@@ -8196,7 +8196,7 @@ dependencies = [
 [[package]]
 name = "servo-media-ohos"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -8221,7 +8221,7 @@ dependencies = [
 [[package]]
 name = "servo-media-player"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "malloc_size_of_derive",
  "serde",
@@ -8234,7 +8234,7 @@ dependencies = [
 [[package]]
 name = "servo-media-streams"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "malloc_size_of_derive",
  "servo-malloc-size-of",
@@ -8244,7 +8244,7 @@ dependencies = [
 [[package]]
 name = "servo-media-thread"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "euclid",
  "ipc-channel",
@@ -8263,7 +8263,7 @@ dependencies = [
 [[package]]
 name = "servo-media-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "malloc_size_of_derive",
  "servo-malloc-size-of",
@@ -8272,7 +8272,7 @@ dependencies = [
 [[package]]
 name = "servo-media-webrtc"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "log",
  "malloc_size_of_derive",
@@ -8284,7 +8284,7 @@ dependencies = [
 [[package]]
 name = "servo-metrics"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "malloc_size_of_derive",
  "servo-base",
@@ -8299,7 +8299,7 @@ dependencies = [
 [[package]]
 name = "servo-net"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "async-compression",
  "async-recursion",
@@ -8379,7 +8379,7 @@ dependencies = [
 [[package]]
 name = "servo-net-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "bytes",
  "content-security-policy",
@@ -8424,7 +8424,7 @@ dependencies = [
 [[package]]
 name = "servo-paint"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
@@ -8463,7 +8463,7 @@ dependencies = [
 [[package]]
 name = "servo-paint-api"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
@@ -8497,7 +8497,7 @@ dependencies = [
 [[package]]
 name = "servo-pixels"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "euclid",
  "ico",
@@ -8513,7 +8513,7 @@ dependencies = [
 [[package]]
 name = "servo-profile"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "libc",
  "log",
@@ -8531,7 +8531,7 @@ dependencies = [
 [[package]]
 name = "servo-profile-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "crossbeam-channel",
  "ipc-channel",
@@ -8547,7 +8547,7 @@ dependencies = [
 [[package]]
 name = "servo-script"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "accesskit",
  "app_units",
@@ -8664,7 +8664,7 @@ dependencies = [
 [[package]]
 name = "servo-script-bindings"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "atomic_refcell",
  "bitflags 2.13.2",
@@ -8712,7 +8712,7 @@ dependencies = [
 [[package]]
 name = "servo-script-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "accesskit",
  "bitflags 2.13.2",
@@ -8748,7 +8748,7 @@ dependencies = [
 [[package]]
 name = "servo-script-webcrypto"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -8806,7 +8806,7 @@ dependencies = [
 [[package]]
 name = "servo-script-webgpu"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "arrayvec",
  "euclid",
@@ -8834,7 +8834,7 @@ dependencies = [
 [[package]]
 name = "servo-speech-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "malloc_size_of_derive",
  "servo-malloc-size-of",
@@ -8843,7 +8843,7 @@ dependencies = [
 [[package]]
 name = "servo-storage"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "indexmap 2.15.0",
  "libc",
@@ -8870,7 +8870,7 @@ dependencies = [
 [[package]]
 name = "servo-storage-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "malloc_size_of_derive",
  "serde",
@@ -8885,7 +8885,7 @@ dependencies = [
 [[package]]
 name = "servo-timers"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "crossbeam-channel",
  "malloc_size_of_derive",
@@ -8895,7 +8895,7 @@ dependencies = [
 [[package]]
 name = "servo-tracing"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8905,7 +8905,7 @@ dependencies = [
 [[package]]
 name = "servo-url"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "encoding_rs",
  "malloc_size_of_derive",
@@ -8919,7 +8919,7 @@ dependencies = [
 [[package]]
 name = "servo-wakelock"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "serde",
  "servo-embedder-traits",
@@ -8928,7 +8928,7 @@ dependencies = [
 [[package]]
 name = "servo-webgl"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",
@@ -8954,7 +8954,7 @@ dependencies = [
 [[package]]
 name = "servo-webgpu"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "arrayvec",
  "euclid",
@@ -8975,7 +8975,7 @@ dependencies = [
 [[package]]
 name = "servo-webgpu-traits"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "arrayvec",
  "malloc_size_of_derive",
@@ -8991,7 +8991,7 @@ dependencies = [
 [[package]]
 name = "servo-webrtc"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "servo-media-streams",
  "servo-media-webrtc",
@@ -9000,7 +9000,7 @@ dependencies = [
 [[package]]
 name = "servo-webvtt"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "html5ever",
  "markup5ever",
@@ -9010,7 +9010,7 @@ dependencies = [
 [[package]]
 name = "servo-webxr"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "crossbeam-channel",
  "euclid",
@@ -9029,7 +9029,7 @@ dependencies = [
 [[package]]
 name = "servo-webxr-api"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "euclid",
  "ipc-channel",
@@ -9045,7 +9045,7 @@ dependencies = [
 [[package]]
 name = "servo-xpath"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "log",
  "malloc_size_of_derive",
@@ -9065,7 +9065,7 @@ dependencies = [
 [[package]]
 name = "servo_arc"
 version = "0.7.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "serde",
  "stable_deref_trait",
@@ -9426,7 +9426,7 @@ dependencies = [
 [[package]]
 name = "stylo"
 version = "0.26.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "app_units",
  "arrayvec",
@@ -9485,7 +9485,7 @@ dependencies = [
 [[package]]
 name = "stylo_atoms"
 version = "0.26.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "string_cache",
  "string_cache_codegen",
@@ -9494,7 +9494,7 @@ dependencies = [
 [[package]]
 name = "stylo_derive"
 version = "0.26.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -9506,7 +9506,7 @@ dependencies = [
 [[package]]
 name = "stylo_dom"
 version = "0.26.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "bitflags 2.13.2",
  "stylo_malloc_size_of",
@@ -9515,7 +9515,7 @@ dependencies = [
 [[package]]
 name = "stylo_malloc_size_of"
 version = "0.26.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "app_units",
  "cssparser 0.38.0",
@@ -9534,7 +9534,7 @@ dependencies = [
 [[package]]
 name = "stylo_static_prefs"
 version = "0.26.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "toml 1.2.3+spec-1.1.0",
 ]
@@ -9542,7 +9542,7 @@ dependencies = [
 [[package]]
 name = "stylo_traits"
 version = "0.26.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "app_units",
  "bitflags 2.13.2",
@@ -9924,7 +9924,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 [[package]]
 name = "to_shmem"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "cssparser 0.38.0",
  "hashbrown 0.17.2",
@@ -9938,7 +9938,7 @@ dependencies = [
 [[package]]
 name = "to_shmem_derive"
 version = "0.3.0"
-source = "git+https://github.com/damascus-browser/stylo?rev=65a6e42acce8568944127988aee1cc9d65aa28bc#65a6e42acce8568944127988aee1cc9d65aa28bc"
+source = "git+https://github.com/damascus-browser/stylo?rev=2d59ccb043213e286f0a0d0758f9a791581ccb5d#2d59ccb043213e286f0a0d0758f9a791581ccb5d"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -10531,7 +10531,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "vedro"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "rusqlite",
  "uuid",
@@ -10541,7 +10541,7 @@ dependencies = [
 [[package]]
 name = "vedro-types"
 version = "0.9.0"
-source = "git+https://github.com/damascus-browser/servo?rev=fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0#fa93f487ff29ca00c16d513f6fb8a55a9fddf3c0"
+source = "git+https://github.com/damascus-browser/servo?rev=e40b094c1c33aaf80e60454fb8587184129817aa#e40b094c1c33aaf80e60454fb8587184129817aa"
 dependencies = [
  "serde",
 ]
