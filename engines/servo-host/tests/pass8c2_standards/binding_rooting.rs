@@ -331,3 +331,158 @@ fn pass8c2_binding_rooting_post_message_transfer_lists_survive_gc_during_iterati
         "{result}"
     );
 }
+
+/// The `transfer` member of the options dictionary of `postMessage()` and
+/// `structuredClone()` is a sequence too. Its objects stay alive and valid while the rest of
+/// the sequence and the other members of the dictionary are read, even when nothing else
+/// refers to them and the page allocates enough for full collections in between.
+#[test]
+fn pass8c2_binding_rooting_transfer_dictionary_members_survive_gc_during_conversion() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        r##"(async () => {
+        // Enough allocation, with large buffers and with objects that live long enough to be
+        // tenured before they are dropped, for both minor and full collections.
+        const churn = () => {
+          let keep = [];
+          for (let i = 0; i < 300000; i++) {
+            keep.push({ index: i, text: "x" + i, list: [i, i + 1] });
+            if (keep.length > 60000) keep = [];
+          }
+          for (let i = 0; i < 12; i++) keep.push(new ArrayBuffer(8 << 20));
+          return keep.length;
+        };
+        const withTimeout = (promise, what) => Promise.race([
+          promise,
+          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout: " + what)), 8000)),
+        ]);
+        const count = 6;
+        // An iterable whose buffers are also put into the message, so that the receiver can
+        // tell which buffers arrived.
+        const referenced = (message, created) => ({
+          *[Symbol.iterator]() {
+            for (let i = 0; i < count; i++) {
+              const buffer = new ArrayBuffer(16 + i);
+              message.buffers.push(buffer);
+              created.push(buffer);
+              churn();
+              yield buffer;
+            }
+          },
+        });
+        // An iterable whose objects nothing else refers to.
+        const unreferenced = (make) => ({
+          *[Symbol.iterator]() {
+            for (let i = 0; i < 10; i++) {
+              yield make(i);
+              churn();
+            }
+          },
+        });
+
+        const workerSource = `onmessage = (event) => {
+          postMessage({ kind: event.data.kind, lengths: (event.data.buffers || []).map((buffer) => buffer.byteLength) });
+        };`;
+        const worker = new Worker(URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" })));
+        const channel = new MessageChannel();
+        channel.port2.start();
+        const lengths = (data) => (data.buffers || []).map((buffer) => buffer.byteLength);
+        const senders = {
+          window(message, transfer) {
+            const received = new Promise((resolve) => {
+              const listener = (event) => {
+                if (!event.data || event.data.kind !== message.kind) return;
+                removeEventListener("message", listener);
+                resolve(lengths(event.data));
+              };
+              addEventListener("message", listener);
+            });
+            // The target origin is read after the transfer list.
+            window.postMessage(message, { transfer, get targetOrigin() { churn(); return "*"; } });
+            return received;
+          },
+          port(message, transfer) {
+            const received = new Promise((resolve) => {
+              const listener = (event) => {
+                if (event.data.kind !== message.kind) return;
+                channel.port2.removeEventListener("message", listener);
+                resolve(lengths(event.data));
+              };
+              channel.port2.addEventListener("message", listener);
+            });
+            channel.port1.postMessage(message, { transfer });
+            return received;
+          },
+          worker(message, transfer) {
+            const received = new Promise((resolve) => {
+              const listener = (event) => {
+                if (event.data.kind !== message.kind) return;
+                worker.removeEventListener("message", listener);
+                resolve(event.data.lengths);
+              };
+              worker.addEventListener("message", listener);
+            });
+            worker.postMessage(message, { transfer });
+            return received;
+          },
+          structuredClone(message, transfer) {
+            return Promise.resolve(lengths(structuredClone(message, { transfer })));
+          },
+        };
+
+        const results = {};
+        for (const [name, send] of Object.entries(senders)) {
+          const result = {};
+          // Buffers that the message refers to arrive, and are detached here.
+          const message = { kind: name + "/referenced", buffers: [] };
+          const created = [];
+          try {
+            result.received = await withTimeout(send(message, referenced(message, created)), message.kind);
+          } catch (error) {
+            result.received = String(error);
+          }
+          result.detached = created.map((buffer) => buffer.byteLength);
+          // Buffers that nothing refers to are transferred without any trouble.
+          for (let round = 0; round < 3; round++) {
+            try {
+              await withTimeout(
+                send({ kind: name + "/unreferenced" + round }, unreferenced((i) => new ArrayBuffer(4096 + i))),
+                name + "/unreferenced");
+              result["unreferenced" + round] = "ok";
+            } catch (error) {
+              result["unreferenced" + round] = String(error);
+            }
+          }
+          // Objects that cannot be transferred and that nothing refers to are rejected.
+          try {
+            await withTimeout(
+              send({ kind: name + "/rejected" }, unreferenced((i) => ({ index: i, payload: [i, "x" + i] }))),
+              name + "/rejected");
+            result.rejected = "no error";
+          } catch (error) {
+            result.rejected = error.name;
+          }
+          results[name] = result;
+        }
+        worker.terminate();
+        return results;
+        })()"##,
+        true,
+    );
+    let lengths = serde_json::json!([16, 17, 18, 19, 20, 21]);
+    let detached = serde_json::json!([0, 0, 0, 0, 0, 0]);
+    for sender in ["window", "port", "worker", "structuredClone"] {
+        let sample = &result[sender];
+        assert_eq!(sample["received"], lengths, "{sender}: {result}");
+        assert_eq!(sample["detached"], detached, "{sender}: {result}");
+        for round in 0..3 {
+            assert_eq!(
+                sample[format!("unreferenced{round}")],
+                "ok",
+                "{sender}: {result}"
+            );
+        }
+        assert_eq!(sample["rejected"], "DataCloneError", "{sender}: {result}");
+    }
+}
