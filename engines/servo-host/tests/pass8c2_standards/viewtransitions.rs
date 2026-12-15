@@ -762,7 +762,18 @@ fn pass8c2_viewtransitions_author_styles_override_the_dynamic_styles() {
             imagePairIsolation: pseudoStyle("::view-transition-image-pair(root)").isolation,
         };
         await transition.finished;
-        return { styles, duration: performance.now() - start };
+        const duration = performance.now() - start;
+
+        // The animations start when the transition is ready, however long it took to get
+        // there since the last frame.
+        const slow = document.startViewTransition(() => {
+            const until = performance.now() + 120;
+            while (performance.now() < until) {}
+        });
+        await slow.ready;
+        const slowStart = performance.now();
+        await slow.finished;
+        return { styles, duration, slowDuration: performance.now() - slowStart };
         "#,
     );
     let styles = &res["styles"];
@@ -776,6 +787,11 @@ fn pass8c2_viewtransitions_author_styles_override_the_dynamic_styles() {
     assert!(
         (100.0..240.0).contains(&duration),
         "finished after {duration} ms: {res}"
+    );
+    let slow_duration = res["slowDuration"].as_f64().unwrap();
+    assert!(
+        (100.0..240.0).contains(&slow_duration),
+        "finished after {slow_duration} ms: {res}"
     );
 }
 
