@@ -2925,3 +2925,72 @@ fn pass8c2_mediarecorder_limits_the_recordings_in_progress_of_the_process() {
     }
     assert_eq!(result["afterStop"], "started", "{result}");
 }
+
+/// The parent of a frame can keep the recorders of the frame and start them after it removed
+/// the frame. Nothing about such a recording would ever be reported. They do not start, and
+/// take nothing from the allowance of a frame that comes later, which can end up at the same
+/// address as a window that is gone, or from that of the process.
+#[test]
+fn pass8c2_mediarecorder_recorders_of_removed_frames_do_not_start() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        &script(
+            r##"
+            const painter = paintedCanvas(32, 32, "#ff0000", "#0000ff");
+            const stream = painter.canvas.captureStream(30);
+            const ownStream = () => new MediaStream(stream.getTracks().map((track) => track.clone()));
+            const newFrame = async () => {
+              const frame = document.createElement("iframe");
+              frame.srcdoc = "<!doctype html><title>recorders</title>";
+              const loaded = once(frame, "load");
+              document.body.appendChild(frame);
+              await loaded;
+              return frame;
+            };
+            const attempt = (recorder) => {
+              try { recorder.start(); return "started"; } catch (error) { return error.name; }
+            };
+            // More recorders than the process can have recordings.
+            const orphans = [];
+            for (let f = 0; f < 17; f++) {
+              const frame = await newFrame();
+              const { MediaRecorder } = frame.contentWindow;
+              for (let i = 0; i < 8; i++) orphans.push(new MediaRecorder(ownStream()));
+              frame.remove();
+            }
+            await sleep(500);
+            const refused = {};
+            for (const recorder of orphans) {
+              const outcome = attempt(recorder) + "/" + recorder.state;
+              refused[outcome] = (refused[outcome] || 0) + 1;
+            }
+
+            const frame = await newFrame();
+            const inner = frame.contentWindow;
+            const recorders = [];
+            for (let i = 0; i < 9; i++) recorders.push(new inner.MediaRecorder(ownStream()));
+            const fresh = recorders.map(attempt);
+            // They do record.
+            const data = once(recorders[0], "dataavailable");
+            await waitForFrames(painter, 5);
+            await sleep(300);
+            recorders[0].stop();
+            const size = (await data).data.size;
+            for (const recorder of recorders) if (recorder.state !== "inactive") recorder.stop();
+            painter.running = false;
+            return { refused, fresh, size };
+            "##,
+        ),
+        true,
+    );
+    assert_eq!(
+        result["refused"],
+        serde_json::json!({ "InvalidStateError/inactive": 136 }),
+        "{result}"
+    );
+    let mut fresh = vec!["started"; 8];
+    fresh.push("NotSupportedError");
+    assert_eq!(result["fresh"], serde_json::json!(fresh), "{result}");
+    assert!(result["size"].as_u64().unwrap() > 0, "{result}");
+}
