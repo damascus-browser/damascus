@@ -1480,6 +1480,153 @@ fn pass8c2_audioworklet_dynamic_import_is_rejected_with_a_type_error() {
     assert_eq!(res["render"].as_array().unwrap().len(), 0, "{res}");
 }
 
+/// What a worklet module could do with strings as code, reported by its processor.
+const CODE_FROM_STRINGS_MODULE: &str = r#"
+  const results = {};
+  const attempt = (key, fn) => {
+    try { results[key] = String(fn()); } catch (error) { results[key] = error.name; }
+  };
+  attempt("eval", () => eval("1 + 1"));
+  attempt("indirectEval", () => (0, eval)("2 + 2"));
+  attempt("function", () => new Function("return 3")());
+  attempt("wasm", () => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) instanceof WebAssembly.Module);
+  registerProcessor("reporter", class extends AudioWorkletProcessor {
+    constructor() {
+      super();
+      this.port.onmessage = () => this.port.postMessage(results);
+    }
+    process() { return true; }
+  });
+"#;
+
+/// Runs [`CODE_FROM_STRINGS_MODULE`] in a worklet of a page, and the same attempts in the
+/// page itself. Also returns the violation events that the document received.
+const CODE_FROM_STRINGS_SCRIPT: &str = r#"(async () => {
+      const violations = [];
+      document.addEventListener("securitypolicyviolation", (event) => {
+        violations.push(event.effectiveDirective + " " + event.blockedURI);
+      });
+      const page = {};
+      const attempt = (key, fn) => {
+        try { page[key] = String(fn()); } catch (error) { page[key] = error.name; }
+      };
+      attempt("eval", () => eval("1 + 1"));
+      attempt("indirectEval", () => (0, eval)("2 + 2"));
+      attempt("function", () => new Function("return 3")());
+      attempt("wasm", () => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) instanceof WebAssembly.Module);
+      // Violations are reported in a task.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const pageViolations = violations.length;
+
+      const ctx = new OfflineAudioContext(1, 256, 44100);
+      await addBlobModule(ctx, MODULE_SOURCE);
+      const node = new AudioWorkletNode(ctx, "reporter");
+      node.port.postMessage("report");
+      const worklet = await nextMessage(node.port);
+      // The violations of the worklet are reported by the document, in a task.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return { page, worklet, pageViolations, workletViolations: violations.slice(pageViolations) };
+    })()"#;
+
+fn code_from_strings(page: &'static str) -> serde_json::Value {
+    let harness = LiveServoHarness::start(page);
+    let module = serde_json::to_string(CODE_FROM_STRINGS_MODULE).expect("module source");
+    // The harness awaits a promise with the help of `eval()`, which the policy of these
+    // pages forbids. Start the script and poll for its result instead.
+    let started = harness.eval_js(
+        1,
+        &format!(
+            "{}.then((result) => {{ window.__result = JSON.stringify(result); }}, \
+             (error) => {{ window.__result = JSON.stringify({{ failed: String(error) }}); }}); 'started'",
+            CODE_FROM_STRINGS_SCRIPT.replace("MODULE_SOURCE", &module)
+        ),
+        false,
+    );
+    assert_eq!(started, "started");
+    for request_id in 2..200 {
+        let result = harness.eval_js(request_id, "window.__result || null", false);
+        if let Some(result) = result.as_str() {
+            let res: serde_json::Value = serde_json::from_str(result).expect("result");
+            assert!(res.get("failed").is_none(), "{res}");
+            // The engine is still there and still evaluates script.
+            assert_eq!(harness.eval_js(1000, "6 * 7", false).as_f64(), Some(42.0), "{res}");
+            return res;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the script did not finish");
+}
+
+/// The helpers of [`PAGE`] that these pages need, as a literal for `concat!`.
+macro_rules! add_blob_module_and_next_message {
+    () => {
+        r#"
+  async function addBlobModule(ctx, source) {
+    const url = URL.createObjectURL(new Blob([source], { type: "application/javascript" }));
+    try { await ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+  }
+  function nextMessage(port) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("no message on the port")), 2000);
+      port.onmessage = (event) => { clearTimeout(timer); resolve(event.data); };
+    });
+  }
+"#
+    };
+}
+
+/// The worklet global enforces the Content Security Policy of the document that owns it:
+/// without `'unsafe-eval'` neither `eval()` nor `new Function()` nor WebAssembly compilation
+/// work in a worklet module, exactly as in the page, and the document reports the violations.
+#[test]
+fn pass8c2_audioworklet_enforces_the_content_security_policy_of_its_document() {
+    const STRICT: &str = concat!(
+        r#"<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline' blob:"></head><body><script>"#,
+        add_blob_module_and_next_message!(),
+        "</script></body></html>"
+    );
+    let res = code_from_strings(STRICT);
+    let blocked = serde_json::json!({
+        "eval": "EvalError", "indirectEval": "EvalError", "function": "EvalError", "wasm": "CompileError",
+    });
+    assert_eq!(res["page"], blocked, "{res}");
+    assert_eq!(res["worklet"], blocked, "{res}");
+    assert_eq!(res["pageViolations"], 4, "{res}");
+    assert_eq!(
+        res["workletViolations"],
+        serde_json::json!(["script-src eval", "script-src eval", "script-src eval", "script-src wasm-eval"]),
+        "{res}"
+    );
+
+    // With 'unsafe-eval' in the policy, and without any policy, all of it works in both.
+    const UNSAFE_EVAL: &str = concat!(
+        r#"<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline' 'unsafe-eval' blob:"></head><body><script>"#,
+        add_blob_module_and_next_message!(),
+        "</script></body></html>"
+    );
+    let allowed = serde_json::json!({
+        "eval": "2", "indirectEval": "4", "function": "3", "wasm": "true",
+    });
+    for page in [UNSAFE_EVAL, PAGE] {
+        let res = code_from_strings(page);
+        assert_eq!(res["page"], allowed, "{res}");
+        assert_eq!(res["worklet"], allowed, "{res}");
+        assert_eq!(res["pageViolations"], 0, "{res}");
+        assert_eq!(res["workletViolations"], serde_json::json!([]), "{res}");
+    }
+
+    // A policy that requires trusted types for script: a worklet has no policy factory, so
+    // a string is never trusted there, and it is refused rather than taking the engine down.
+    const TRUSTED_TYPES: &str = concat!(
+        r#"<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline' 'unsafe-eval' blob:; require-trusted-types-for 'script'"></head><body><script>"#,
+        add_blob_module_and_next_message!(),
+        "</script></body></html>"
+    );
+    let res = code_from_strings(TRUSTED_TYPES);
+    assert_eq!(res["worklet"]["eval"], "EvalError", "{res}");
+    assert_eq!(res["worklet"]["function"], "EvalError", "{res}");
+}
+
 /// The JavaScript of the `media.webaudio_worklet` probe of `scripts/compat_audit.py`, which can
 /// not be run from here because the audit needs a release build. Keep the two in sync.
 #[test]
