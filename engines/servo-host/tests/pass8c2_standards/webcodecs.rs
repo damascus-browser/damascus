@@ -3125,3 +3125,143 @@ fn pass8c2_webcodecs_blocking_the_thread_does_not_make_codecs_inactive() {
     assert_eq!(res["victimErrors"], serde_json::json!([]), "{res}");
     assert_engine_alive(&harness, 3);
 }
+
+/// Helpers for the tests that use codecs of several documents.
+const DOCUMENT_HELPERS: &str = r#"
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const load = (frame, src) => new Promise((resolve) => {
+        frame.addEventListener("load", () => resolve(frame), { once: true });
+        frame.src = src;
+        if (!frame.isConnected) document.body.appendChild(frame);
+    });
+    // Gives `encoder` one frame.
+    const feed = (encoder) => {
+        const frame = new VideoFrame(new Uint8Array(64 * 48 * 4).fill(90), { format: "RGBA", codedWidth: 64, codedHeight: 48, timestamp: 0 });
+        encoder.encode(frame);
+        frame.close();
+    };
+    const newEncoder = (inner = window) => {
+        const log = { outputs: 0, errors: [], flush: "none" };
+        const encoder = new inner.VideoEncoder({ output: () => { log.outputs++; }, error: (e) => log.errors.push(e.name) });
+        encoder.configure({ codec: "vp8", width: 64, height: 48 });
+        return { encoder, log };
+    };
+    // Gives the window `inner` thirty-two encoders that were each given work.
+    const hoard = (inner) => {
+        inner.codecs = [];
+        for (let i = 0; i < 32; i++) {
+            const codec = newEncoder(inner);
+            feed(codec.encoder);
+            inner.codecs.push(codec);
+        }
+        return inner.codecs;
+    };
+    // Uses `count` new encoders of this window at the same time.
+    const useCodecs = async (count) => {
+        const codecs = [];
+        for (let i = 0; i < count; i++) {
+            const codec = newEncoder();
+            feed(codec.encoder);
+            codecs.push(codec);
+        }
+        for (let i = 0; i < 300 && codecs.some(({ log }) => log.outputs + log.errors.length === 0); i++) await sleep(10);
+        const result = codecs.map(({ log }) => [log.outputs, ...log.errors].join(" "));
+        for (const { encoder } of codecs) if (encoder.state !== "closed") encoder.close();
+        return result;
+    };
+    // What became of the codecs of a window that was restored from the history: each one
+    // has to work, or to be closed with an error that the page was told about.
+    const inspect = async (inner) => {
+        const result = { working: 0, closed: 0, stuck: [] };
+        await sleep(300);
+        for (const [index, { encoder, log }] of inner.codecs.entries()) {
+            if (encoder.state === "closed") {
+                if (log.errors.join() === "QuotaExceededError") result.closed++;
+                else result.stuck.push([index, "closed", log]);
+                continue;
+            }
+            const before = log.outputs;
+            feed(encoder);
+            const flush = await Promise.race([settled(encoder.flush()), sleep(3000).then(() => "timeout")]);
+            if (flush === "resolved" && log.outputs > before && log.errors.length === 0) result.working++;
+            else result.stuck.push([index, flush, log]);
+        }
+        for (const [index, { log }] of inner.codecs.entries()) {
+            if (log.flush === "pending") result.stuck.push([index, "earlier flush", log]);
+        }
+        return result;
+    };
+"#;
+
+/// Evaluates `body` with the helpers, and returns what it returns.
+fn run_with_documents(
+    harness: &LiveServoHarness,
+    request_id: u64,
+    body: &str,
+) -> serde_json::Value {
+    run_codec(harness, request_id, &format!("{DOCUMENT_HELPERS} {body}"))
+}
+
+/// The parent of a frame can keep the codecs of the frame and use them after it removed the
+/// frame. No event of such a codec would ever be handled. They do not get an implementation,
+/// and do not take up what the other documents of the thread can have.
+#[test]
+fn pass8c2_webcodecs_codecs_of_removed_frames_do_not_use_up_codecs() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run_with_documents(
+        &harness,
+        1,
+        r#"
+        // Some of the codecs have an implementation when their frame goes away.
+        const kept = [];
+        for (let f = 0; f < 5; f++) {
+            const frame = await load(document.createElement("iframe"), "/?frame" + f);
+            for (let i = 0; i < 30; i++) {
+                const codec = newEncoder(frame.contentWindow);
+                if (i < 3) feed(codec.encoder);
+                kept.push(codec);
+            }
+            frame.remove();
+        }
+        await sleep(500);
+        const thrown = [];
+        for (const { encoder } of kept) {
+            try {
+                encoder.configure({ codec: "vp8", width: 64, height: 48 });
+                feed(encoder);
+                encoder.flush().catch(() => {});
+            } catch (e) { thrown.push(e.name); }
+        }
+        await sleep(500);
+        const whileKept = await useCodecs(32);
+        const references = kept.map(({ encoder }) => new WeakRef(encoder));
+        kept.length = 0;
+        window.codecTest = { references };
+        return { thrown, whileKept };
+        "#,
+    );
+    assert_eq!(res["thrown"], serde_json::json!([]), "{res}");
+    assert_eq!(res["whileKept"], serde_json::json!(vec!["1"; 32]), "{res}");
+    // Nothing keeps the codecs, or through them the documents, alive.
+    let alive = run_with_documents(
+        &harness,
+        2,
+        &format!(
+            r#"{GC_HELPERS}
+            const alive = () => window.codecTest.references.filter((reference) => reference.deref()).length;
+            for (let i = 0; i < 40 && alive() > 0; i++) {{
+                // Looking at a reference keeps its target alive until the end of the job.
+                await sleep(50);
+                churn(4);
+                // Enough external memory to make a full collection due.
+                let buffers = [];
+                for (let b = 0; b < 40; b++) buffers.push(new ArrayBuffer(32 << 20));
+                buffers = null;
+            }}
+            return alive();
+            "#
+        ),
+    );
+    assert_eq!(alive, 0);
+    assert_engine_alive(&harness, 3);
+}
