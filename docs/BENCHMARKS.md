@@ -67,6 +67,35 @@ Executed strictly muted on macOS 27.2.1 (`26B131`, Apple Silicon arm64) with 1 w
 
 ---
 
+### Pass 8C-2B check (2026-12-15)
+
+Navigation API, scroll-driven animations, view transitions and the memory-safety fixes (fork rev `e40b094c1c`) were compared with a release build of Pass 8C-2A (`eb801d3`) in the same session, alternating between the two builds.
+
+Standard benchmark, 9 muted runs per build (3 rounds of 3), mean. None of these differences stands out from the spread between runs, except MotionMark (+1.2%) and startup (+0.7%), which are small:
+
+| Metric | Pass 8C-2A | Pass 8C-2B |
+| :--- | :--- | :--- |
+| WL Geomean (5-suite, ms) | 19.02 | 19.65 |
+| WL1 / WL2 / WL3 / WL4 (ms) | 28.93 / 49.66 / 9.73 / 15.00 | 27.07 / 51.24 / 10.86 / 16.76 |
+| WL5 / Warm Load (ms) | 12.34 | 11.96 |
+| WL6 (ms) | 8.91 | 8.90 |
+| Speedometer 3.1 (local) | 35,115 | 33,845 |
+| MotionMark (local) | 28,746 | 29,097 |
+| Cold Load (ms) | 52.5 | 52.9 |
+| Startup (ms) | 1,907 | 1,922 |
+
+Because Speedometer, WL3 and WL4 leaned the wrong way, those pages were measured again with many more repetitions (10 sessions per build in random order, 4 page loads per session, 400 Speedometer iterations and 12 repetitions of each workload per load):
+
+| Page | Pass 8C-2A (ms) | Pass 8C-2B (ms) | Difference |
+| :--- | :--- | :--- | :--- |
+| Speedometer, 400 iterations | 554.4 | 555.7 | +0.2% (p = 0.90) |
+| WL1 median | 23.02 | 23.17 | +0.7% (p = 0.43) |
+| WL2 median | 44.42 | 44.65 | +0.5% (p = 0.85) |
+| WL3 median | 10.38 | 10.28 | -1.0% (p = 0.48) |
+| WL4 median | 13.10 | 12.92 | -1.4% (p = 0.81) |
+
+So no regression was found. The geomean of both builds is above the 17.99 ms watermark on this day; the release checklist run an hour earlier gave 18.25 ± 0.30 ms. With 3 runs, the standard benchmark cannot resolve differences below roughly 10%.
+
 ### Pass 8C-2A check (2026-12-14, 3 muted runs)
 
 Adding WebTransport, AudioWorklet, WebCodecs and MediaRecorder (fork rev `fa93f487ff`) was measured on the release build of the integration commit. The comparison column is the fork-migration result below, measured the day before on a quieter machine; a same-day run of the previous build under load gave Speedometer 33,803 and geomean 18.95, so day-to-day machine load moves these numbers by roughly 10%.

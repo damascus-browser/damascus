@@ -8,9 +8,9 @@
 - **Shipped & Live-Wired:**
   - `PrivacyBroker::start_net_ipc_server` (`crates/privacy-broker/src/net_ipc_server.rs`) is started by `browser-shell` (`crates/browser-shell/src/engine_process.rs`) inside a `0700` runtime directory (`0600` socket) and propagated to `servo-host` via `--net-ipc-socket <path>` and `DAMASCUS_NET_IPC_SOCKET=<path>`.
   - `UnifiedHttpClient` (`crates/privacy-broker/src/h3_client.rs`), `WebTransportBroker` (`crates/privacy-broker/src/webtransport.rs`), `AltSvcCache` (`crates/privacy-broker/src/alt_svc.rs`), `browser_ipc::net_ipc`, and `SandboxOptions::zero_network()` (`crates/browser-ipc/src/sandbox.rs`) are implemented and verified by unit + end-to-end integration tests.
-- **Not Yet Wired (Planned for Pass 8C-2 / Pass 9):**
+  - W3C `WebTransport` in the renderer runs over `net_ipc` to the broker's `WebTransportBroker` (Pass 8C-2A).
+- **Not Yet Wired (Planned for Pass 9):**
   - `servo-net` still routes regular HTTP/HTTPS page traffic through the loopback `PrivacyBrokerProxy` TCP port; full migration of `servo-net` onto `net_ipc` (with connection pooling and streaming request/response bodies) is required before `servo-host` can enable `SandboxOptions::zero_network()` in production.
-  - Pass 8C-2 wires W3C `WebTransport` in `servo-script` onto `net_ipc` first.
 
 ```mermaid
 flowchart LR

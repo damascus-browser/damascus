@@ -1,6 +1,6 @@
 # Web Standards Completeness Gap Audit (Damascus vs. Safari, Firefox & Chrome)
 
-- **Generated (UTC):** `2026-12-14T21:10:05Z`
+- **Generated (UTC):** `2026-12-15T11:54:05Z`
 - **Command:** `python3 scripts/compat_audit.py` (offline deterministic `http://localhost:<port>`, strictly muted across all 4 browsers)
 - **Total Conformance Probes:** **157** concrete behavioral & capability checks across **14 categories** (`/compat_main.html` + COOP/COEP `/compat_isolated.html`)
 
@@ -8,14 +8,14 @@
 
 | Browser | Pass | Partial | Fail / Timeout | Total | Pass Rate | User-Agent |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **Damascus (Servo)** | 154 | 0 | 3 | 157 | **98.1%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0` |
+| **Damascus (Servo)** | 157 | 0 | 0 | 157 | **100.0%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0` |
 | **Safari (WebKit)** | 150 | 1 | 6 | 157 | **95.5%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15` |
 | **Firefox (Gecko)** | 153 | 0 | 4 | 157 | **97.5%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) Gecko/20100101 Firefox/153.0` |
 | **Chrome (Blink)** | 155 | 0 | 2 | 157 | **98.7%** | `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36` |
 
 ### Headline Gap Summary
-- **3-of-3 Incumbent Baseline Parity Gap** (Safari + Firefox + Chrome all `PASS`, Damascus `FAIL`/`PARTIAL`): **2 probes** (**0 P0 Daily-Driver Blockers**, **0 P1 Modern Baseline**, **2 P2 Niche**).
-- **2-of-3 Incumbent Gap** (2 of Safari/Firefox/Chrome `PASS`, Damascus `FAIL`/`PARTIAL`): **1 probes** (**0 P0**, **0 P1**).
+- **3-of-3 Incumbent Baseline Parity Gap** (Safari + Firefox + Chrome all `PASS`, Damascus `FAIL`/`PARTIAL`): **0 probes** (**0 P0 Daily-Driver Blockers**, **0 P1 Modern Baseline**, **0 P2 Niche**).
+- **2-of-3 Incumbent Gap** (2 of Safari/Firefox/Chrome `PASS`, Damascus `FAIL`/`PARTIAL`): **0 probes** (**0 P0**, **0 P1**).
 
 ## 2. Per-Category Conformance Matrix (`PASS / PARTIAL / FAIL`)
 
@@ -24,7 +24,7 @@
 | 1. HTML5, Forms, Popovers & Dialogs | 12 | **100%** (12/0/0) | **100%** (12/0/0) | **100%** (12/0/0) | **100%** (12/0/0) |
 | 2. DOM, Observers & Web Components | 13 | **100%** (13/0/0) | **92%** (12/0/1) | **100%** (13/0/0) | **100%** (13/0/0) |
 | 3. CSS Layout & Responsive | 12 | **100%** (12/0/0) | **100%** (12/0/0) | **100%** (12/0/0) | **100%** (12/0/0) |
-| 4. Modern CSS, Color & Animations | 14 | **86%** (12/0/2) | **100%** (14/0/0) | **93%** (13/0/1) | **100%** (14/0/0) |
+| 4. Modern CSS, Color & Animations | 14 | **100%** (14/0/0) | **100%** (14/0/0) | **93%** (13/0/1) | **100%** (14/0/0) |
 | 5. Core Web APIs, Fetch & Streams | 14 | **100%** (14/0/0) | **93%** (13/1/0) | **100%** (14/0/0) | **100%** (14/0/0) |
 | 6. JS Built-ins, Intl & Web Crypto | 11 | **100%** (11/0/0) | **91%** (10/0/1) | **100%** (11/0/0) | **100%** (11/0/0) |
 | 7. Storage, Caching & Offline | 10 | **100%** (10/0/0) | **90%** (9/0/1) | **90%** (9/0/1) | **100%** (10/0/0) |
@@ -33,7 +33,7 @@
 | 10. Canvas 2D, SVG & Web Fonts | 9 | **100%** (9/0/0) | **89%** (8/0/1) | **100%** (9/0/0) | **100%** (9/0/0) |
 | 11. 3D Graphics: WebGL & WebGPU | 8 | **100%** (8/0/0) | **100%** (8/0/0) | **100%** (8/0/0) | **100%** (8/0/0) |
 | 12. Real-Time & Networking | 8 | **100%** (8/0/0) | **100%** (8/0/0) | **100%** (8/0/0) | **100%** (8/0/0) |
-| 13. Security, Input, Clipboard & A11y | 16 | **94%** (15/0/1) | **94%** (15/0/1) | **100%** (16/0/0) | **100%** (16/0/0) |
+| 13. Security, Input, Clipboard & A11y | 16 | **100%** (16/0/0) | **94%** (15/0/1) | **100%** (16/0/0) | **100%** (16/0/0) |
 | 14. WebAssembly (WASM) | 11 | **100%** (11/0/0) | **100%** (11/0/0) | **100%** (11/0/0) | **100%** (11/0/0) |
 
 ## 3. P0 Daily-Driver Blockers (0 probes — All 3 Incumbents PASS)
@@ -48,22 +48,17 @@ Modern Baseline features supported by Safari, Firefox, and Chrome that are missi
 
 _None — zero gaps in this tier._
 
-## 5. P2 Niche / Emerging Gaps (2 probes — All 3 Incumbents PASS)
+## 5. P2 Niche / Emerging Gaps (0 probes — All 3 Incumbents PASS)
 
 Lower-priority or specialized standards supported by all 3 incumbents.
 
-| Probe ID | Category | Damascus | Observed Detail | Real-World Impact | Remediation Bucket |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `css.view_transitions` | `css_modern` | **FAIL** | `missing` | SPA / MPA native animated page transitions | 4. Large Engine Epic (multi-quarter, high rebase cost) |
-| `input.navigation_api` | `security_input_a11y` | **FAIL** | `missing` | Modern SPA History replacement (`window.navigation`) | 4. Large Engine Epic (multi-quarter, high rebase cost) |
+_None — zero gaps in this tier._
 
-## 6. 2-of-3 Incumbent Gaps (1 probes — 2 of Safari/Firefox/Chrome PASS)
+## 6. 2-of-3 Incumbent Gaps (0 probes — 2 of Safari/Firefox/Chrome PASS)
 
 Features where two major engines already ship support (often Chrome + Firefox or Chrome + Safari) and `rust-browser` does not yet pass.
 
-| Probe ID | Category | Damascus | Safari / Firefox / Chrome | Observed Detail | Real-World Impact | Remediation Bucket |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `css.scroll_driven_animations` | `css_modern` | **FAIL** | PASS/FAIL/PASS | `unsupported` | Compositor-driven scroll parallax & reading progress bars | 4. Large Engine Epic (multi-quarter, high rebase cost) |
+_None — zero gaps in this tier._
 
 ## 7. Evidence-Backed Engine Strategy & Servo Patchset Assessment
 
@@ -74,7 +69,7 @@ Features where two major engines already ship support (often Chrome + Firefox or
 
 ### Three-Way Engine Strategy Comparison (Measured Data)
 
-Across **157 real behavioral & capability probes**, **Damascus** (Servo) scores **98.1%** vs. **Safari 95.5%**, **Firefox 97.5%**, and **Chrome 98.7%** (**0 P0 Daily-Driver Blockers** where all 3 incumbents pass + **0 P0** where 2 of 3 pass).
+Across **157 real behavioral & capability probes**, **Damascus** (Servo) scores **100.0%** vs. **Safari 95.5%**, **Firefox 97.5%**, and **Chrome 98.7%** (**0 P0 Daily-Driver Blockers** where all 3 incumbents pass + **0 P0** where 2 of 3 pass).
 
 | Strategy | P0 Gaps Closed Quickly | Remaining Unclosed Gaps | Rebase / Maintenance Tax | Verdict |
 | :--- | :--- | :--- | :--- | :--- |
