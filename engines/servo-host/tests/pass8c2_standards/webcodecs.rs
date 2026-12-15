@@ -3265,3 +3265,128 @@ fn pass8c2_webcodecs_codecs_of_removed_frames_do_not_use_up_codecs() {
     assert_eq!(alive, 0);
     assert_engine_alive(&harness, 3);
 }
+
+/// Codecs of documents in the session history make way for those of other documents, before
+/// any codec of a document that is fully active does. A document that is restored finds its
+/// codecs working, or closed with an error.
+#[test]
+fn pass8c2_webcodecs_codecs_of_frames_in_the_session_history_are_reclaimed_first() {
+    let harness = LiveServoHarness::start(PAGE);
+    run_with_documents(
+        &harness,
+        1,
+        r#"
+        const frames = [];
+        for (let f = 0; f < 4; f++) {
+            const frame = await load(document.createElement("iframe"), "/?frame" + f);
+            hoard(frame.contentWindow);
+            frames.push(frame);
+        }
+        await sleep(500);
+        // The codecs of the first frame stay, and are going to be inactive. The others go
+        // into the history. There they are given more work, which can not be finished.
+        for (const frame of frames.slice(1)) {
+            const codecs = frame.contentWindow.codecs;
+            await load(frame, "/?next");
+            await sleep(100);
+            for (const { encoder, log } of codecs) {
+                feed(encoder);
+                log.flush = "pending";
+                encoder.flush().then(() => { log.flush = "resolved"; }, (e) => { log.flush = e.name; });
+            }
+        }
+        window.codecTest = { frames };
+        return {};
+        "#,
+    );
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    let res = run_with_documents(
+        &harness,
+        2,
+        r#"
+        const { frames } = window.codecTest;
+        const used = await useCodecs(5);
+        const active = await inspect(frames[0].contentWindow);
+        const restored = [1, 2, 3].map((f) => new Promise((resolve) => frames[f].addEventListener("load", resolve, { once: true })));
+        history.go(-3);
+        // A frame that is restored does not necessarily load.
+        await Promise.race([Promise.all(restored), sleep(2000)]);
+        const inspected = [];
+        for (const frame of frames.slice(1)) {
+            const inner = frame.contentWindow;
+            inspected.push(inner.codecs ? await inspect(inner) : inner.location.href);
+        }
+        return { used, active, inspected };
+        "#,
+    );
+    assert_eq!(res["used"], serde_json::json!(vec!["1"; 5]), "{res}");
+    assert_eq!(
+        res["active"],
+        serde_json::json!({ "working": 32, "closed": 0, "stuck": [] }),
+        "{res}"
+    );
+    let inspected = res["inspected"].as_array().unwrap();
+    let count = |key: &str| -> u64 { inspected.iter().map(|w| w[key].as_u64().unwrap()).sum() };
+    for window in inspected {
+        assert_eq!(window["stuck"], serde_json::json!([]), "{res}");
+    }
+    assert_eq!((count("working"), count("closed")), (91, 5), "{res}");
+    assert_engine_alive(&harness, 3);
+}
+
+/// The same for the top-level document, and the frames in it.
+#[test]
+fn pass8c2_webcodecs_codecs_of_a_page_in_the_session_history_are_reclaimed() {
+    let harness = LiveServoHarness::start(PAGE);
+    run_with_documents(
+        &harness,
+        1,
+        r#"
+        hoard(window);
+        window.frames_ = [];
+        for (let f = 0; f < 3; f++) {
+            const frame = await load(document.createElement("iframe"), "/?frame" + f);
+            hoard(frame.contentWindow);
+            window.frames_.push(frame);
+        }
+        await sleep(500);
+        for (const { encoder } of window.codecs) feed(encoder);
+        setTimeout(() => { location.href = "/?second"; }, 50);
+        return {};
+        "#,
+    );
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let second = run_with_documents(
+        &harness,
+        2,
+        r#"
+        const used = await useCodecs(5);
+        setTimeout(() => history.back(), 50);
+        return { search: location.search, used };
+        "#,
+    );
+    assert_eq!(
+        second,
+        serde_json::json!({ "search": "?second", "used": vec!["1"; 5] })
+    );
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let res = run_with_documents(
+        &harness,
+        3,
+        r#"
+        if (!window.codecs) return { search: location.search, restored: false };
+        const inspected = [await inspect(window)];
+        for (const frame of window.frames_) inspected.push(await inspect(frame.contentWindow));
+        return { search: location.search, restored: true, inspected };
+        "#,
+    );
+    assert_eq!(res["search"], "", "{res}");
+    assert_eq!(res["restored"], true, "{res}");
+    let inspected = res["inspected"].as_array().unwrap();
+    let count = |key: &str| -> u64 { inspected.iter().map(|w| w[key].as_u64().unwrap()).sum() };
+    for window in inspected {
+        assert_eq!(window["stuck"], serde_json::json!([]), "{res}");
+    }
+    assert_eq!((count("working"), count("closed")), (123, 5), "{res}");
+    assert_engine_alive(&harness, 4);
+}
