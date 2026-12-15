@@ -798,6 +798,18 @@ fn pass8c2_viewtransitions_later_transitions_have_their_own_dynamic_styles() {
         out.shadow.push(spacing());
         second.textContent = "span { letter-spacing: 7px }";
         out.shadow.push(spacing());
+        // And one whose media attribute changes.
+        second.media = "not all";
+        out.shadow.push(spacing());
+        second.media = "all";
+        out.shadow.push(spacing());
+        second.removeAttribute("media");
+        second.media = "print";
+        await nextFrame();
+        out.shadow.push(spacing());
+        second.removeAttribute("media");
+        await nextFrame();
+        out.shadow.push(spacing());
         return out;
         "#,
     );
@@ -820,7 +832,7 @@ fn pass8c2_viewtransitions_later_transitions_have_their_own_dynamic_styles() {
     }
     assert_eq!(
         res["shadow"],
-        serde_json::json!(["3px", "normal", "5px", "7px"]),
+        serde_json::json!(["3px", "normal", "5px", "7px", "normal", "7px", "normal", "7px"]),
         "{res}"
     );
 }
