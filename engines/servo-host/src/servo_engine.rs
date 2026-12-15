@@ -2520,10 +2520,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.dom_wakelock_enabled = true;
     preferences.dom_sanitizer_enabled = true;
     // The Navigation API (`window.navigation`) is backed by the real session history.
-    // `RUST_BROWSER_DISABLE_NAVIGATION_API` turns it off, for the session history tests
-    // that have to hold without it too.
-    preferences.dom_navigation_api_enabled =
-        std::env::var_os("RUST_BROWSER_DISABLE_NAVIGATION_API").is_none();
+    preferences.dom_navigation_api_enabled = true;
     preferences.mathml_core_enabled = true;
     preferences.viewport_meta_enabled = true;
     preferences.largest_contentful_paint_enabled = false;

@@ -15,7 +15,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use browser_core::{InputEvent, Modifiers, MouseButton, ResolvedTheme};
+use browser_core::{InputEvent, Modifiers, MouseButton};
 use browser_ipc::ShellToEngine;
 
 use crate::common;
@@ -2162,19 +2162,16 @@ fn pass8c2_navigation_cross_origin_replace_does_not_expose_the_replaced_entries(
 
 /// After a cross-origin "replace" navigation, `history.back()` never gives the new document
 /// the URL of an entry of the replaced one: `document.URL` and `location` stay of the
-/// document's own origin. This is about the session history itself, so it has to hold with
-/// the Navigation API turned off as well.
-fn replace_then_back_keeps_the_url_of_the_document(navigation_api: bool) {
-    let harness = if navigation_api {
-        LiveServoHarness::start(PAGE)
+/// document's own origin. This is about the session history itself, so it has to hold
+/// whether or not the documents ever use the Navigation API.
+fn replace_then_back_keeps_the_url_of_the_document(use_navigation_api: bool) {
+    let harness = LiveServoHarness::start(PAGE);
+    let touch = if use_navigation_api {
+        "navigation.entries(); navigation.currentEntry;"
     } else {
-        LiveServoHarness::start_with_engine_env(
-            PAGE,
-            ResolvedTheme::Light,
-            &[("RUST_BROWSER_DISABLE_NAVIGATION_API", "1")],
-        )
+        ""
     };
-    let script = |body: &str| format!("(async () => {{ {body} }})()");
+    let script = |body: &str| format!("(async () => {{ {touch} {body} }})()");
     let first = harness.eval_js(
         1,
         &script(
@@ -2182,12 +2179,11 @@ fn replace_then_back_keeps_the_url_of_the_document(navigation_api: bool) {
             history.pushState({ a: 1 }, "", "/private/one?token=SECRET1");
             history.pushState(null, "", "/private/two");
             setTimeout(() => { location.replace("http://localhost:" + location.port + "/evil"); }, 0);
-            return { hasNavigation: "navigation" in window, port: location.port };
+            return { port: location.port };
             "##,
         ),
         true,
     );
-    assert_eq!(first["hasNavigation"], navigation_api, "{first}");
     let port = first["port"].as_str().unwrap().to_owned();
     wait_until(
         &harness,
@@ -2277,8 +2273,272 @@ fn pass8c2_navigation_replace_then_back_keeps_the_url_of_the_document() {
 }
 
 #[test]
-fn pass8c2_navigation_replace_then_back_keeps_the_url_of_the_document_without_the_api() {
+fn pass8c2_navigation_replace_then_back_keeps_the_url_of_the_document_that_never_uses_the_api() {
     replace_then_back_keeps_the_url_of_the_document(false);
+}
+
+/// Sets up the session history of the tests of a traversal that loads a document again:
+/// a document of 127.0.0.1 makes three entries, of which the second has state, and
+/// replaces the third with a document of localhost.
+fn replace_the_last_of_three_entries_from_another_origin(harness: &LiveServoHarness) -> String {
+    let first = run(
+        harness,
+        1,
+        r##"
+        history.pushState({ classic: "secret" }, "", "/private/one?token=SECRET1");
+        navigation.updateCurrentEntry({ state: "secret state" });
+        history.pushState(null, "", "/private/two");
+        setTimeout(() => { location.replace("http://localhost:" + location.port + "/evil"); }, 0);
+        return { port: location.port };
+        "##,
+    );
+    wait_until(
+        harness,
+        2,
+        r##"location.hostname === "localhost" && document.readyState === "complete""##,
+    );
+    first["port"].as_str().unwrap().to_owned()
+}
+
+/// What the old document sees while a traversal loads the document of another entry.
+const PENDING_TRAVERSAL_VIEW: &str = r##"
+    const view = () => ({
+        href: location.href,
+        urls: navigation.entries().map((entry) => entry.url),
+        states: navigation.entries().map((entry) => {
+            try { return String(entry.getState()); } catch (error) { return "threw " + error; }
+        }),
+        current: navigation.currentEntry ? navigation.currentEntry.url : null,
+        currentState: navigation.currentEntry ? String(navigation.currentEntry.getState()) : null,
+        canGoBack: navigation.canGoBack,
+        canGoForward: navigation.canGoForward,
+    });
+"##;
+
+fn assert_nothing_of_the_other_origin(view: &serde_json::Value) {
+    let text = view.to_string();
+    for secret in ["SECRET", "secret", "127.0.0.1", "/private"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+}
+
+/// A traversal to an entry whose document has to be loaded again makes that entry the
+/// current one at once, while the old document stays until the new one is ready. The old
+/// document does not see the entry, nor its neighbours, when that is the first time that it
+/// uses the Navigation API.
+#[test]
+fn pass8c2_navigation_pending_traversal_does_not_expose_entries_on_first_use() {
+    let harness = LiveServoHarness::start(PAGE);
+    replace_the_last_of_three_entries_from_another_origin(&harness);
+    let seen = run(
+        &harness,
+        3,
+        &format!(
+            r##"{PENDING_TRAVERSAL_VIEW}
+            history.back();
+            return view();
+            "##
+        ),
+    );
+    assert_nothing_of_the_other_origin(&seen);
+    assert_eq!(seen["urls"], serde_json::json!([]), "{seen}");
+    assert_eq!(seen["current"], serde_json::Value::Null, "{seen}");
+}
+
+/// The same when the old document already had its entries, and makes the Navigation API
+/// look at the session history again. What it does to the session history in the meantime
+/// is not recorded either: the entries of the other document are as they were, and the
+/// document that is loaded again gets the classic history API state of its entry back.
+#[test]
+fn pass8c2_navigation_pending_traversal_does_not_expose_or_change_entries() {
+    let harness = LiveServoHarness::start(PAGE);
+    let port = replace_the_last_of_three_entries_from_another_origin(&harness);
+    let seen = run(
+        &harness,
+        3,
+        &format!(
+            r##"{PENDING_TRAVERSAL_VIEW}
+            const seen = {{ before: view(), events: [] }};
+            navigation.addEventListener("currententrychange", (event) =>
+                seen.events.push(["currententrychange", event.from && event.from.url]));
+            navigation.addEventListener("navigate", (event) =>
+                seen.events.push(["navigate", event.destination.url, String(event.destination.getState())]));
+            history.back();
+            seen.afterBack = view();
+            history.replaceState(null, "", "/evil2");
+            seen.afterReplaceState = view();
+            history.pushState({{ evil: 1 }}, "", "/evil3");
+            seen.afterPushState = view();
+            location.hash = "#evil4";
+            seen.afterFragment = view();
+            navigation.updateCurrentEntry({{ state: "evil state" }});
+            seen.afterUpdate = view();
+            seen.traverse = await Promise.race([
+                settled(navigation.traverseTo(navigation.entries()[0].key).finished),
+                sleep(100).then(() => "pending"),
+            ]);
+            return seen;
+            "##
+        ),
+    );
+    assert_eq!(
+        seen["before"]["urls"],
+        serde_json::json!([format!("http://localhost:{port}/evil")]),
+        "{seen}"
+    );
+    let mut without_own_urls = seen.clone();
+    for key in [
+        "before",
+        "afterBack",
+        "afterReplaceState",
+        "afterPushState",
+        "afterFragment",
+        "afterUpdate",
+    ] {
+        let view = &mut without_own_urls[key];
+        let href = view["href"].as_str().unwrap().to_owned();
+        assert!(
+            href.starts_with(&format!("http://localhost:{port}/evil")),
+            "{seen}"
+        );
+        for url in view["urls"].as_array().unwrap() {
+            assert!(
+                url.as_str()
+                    .unwrap()
+                    .starts_with(&format!("http://localhost:{port}/evil")),
+                "{seen}"
+            );
+        }
+    }
+    assert_nothing_of_the_other_origin(&seen);
+
+    // The document of 127.0.0.1 is loaded again at its second entry, and finds the session
+    // history as it left it: two entries of its own and one of the other origin after them.
+    wait_until(
+        &harness,
+        4,
+        r##"location.hostname === "127.0.0.1" && document.readyState === "complete""##,
+    );
+    let back = run(
+        &harness,
+        5,
+        r##"
+        return {
+            href: here(),
+            historyLength: history.length,
+            historyState: history.state,
+            urls: navigation.entries().map((entry) => path(entry.url)),
+            states: navigation.entries().map((entry) => String(entry.getState())),
+            index: navigation.currentEntry.index,
+            canGoForward: navigation.canGoForward,
+        };
+        "##,
+    );
+    assert_eq!(back["href"], "/private/one?token=SECRET1", "{back}");
+    assert_eq!(back["historyLength"], 3, "{back}");
+    assert_eq!(
+        back["historyState"],
+        serde_json::json!({ "classic": "secret" }),
+        "{back}"
+    );
+    assert_eq!(
+        back["urls"],
+        serde_json::json!(["/", "/private/one?token=SECRET1"]),
+        "{back}"
+    );
+    assert_eq!(
+        back["states"],
+        serde_json::json!(["undefined", "secret state"]),
+        "{back}"
+    );
+    assert_eq!(back["index"], 1, "{back}");
+    assert_eq!(back["canGoForward"], false, "{back}");
+}
+
+/// A document that is loaded again because its entry was traversed to gets the classic
+/// history API state of that entry back, without a `popstate` event, whether the entry was
+/// made by `pushState()` or is the one that the document started with.
+#[test]
+fn pass8c2_navigation_reloaded_entries_get_their_history_state_back() {
+    let harness = LiveServoHarness::start(PAGE);
+    run(
+        &harness,
+        1,
+        r##"
+        history.replaceState({ entry: "zero" }, "", "/zero");
+        history.pushState({ entry: "one" }, "", "/one");
+        location.hash = "#fragment";
+        await sleep(50);
+        history.pushState({ entry: "two" }, "", "/two");
+        setTimeout(() => { location.replace("/three"); }, 0);
+        return true;
+        "##,
+    );
+    wait_until(
+        &harness,
+        2,
+        r##"location.pathname === "/three" && document.readyState === "complete""##,
+    );
+    // Two steps back, to the entry of "/one": its document is loaded again, with the state of
+    // the entry and without an event.
+    run(
+        &harness,
+        3,
+        r##"window.__old = true; setTimeout(() => history.go(-2), 0); return true;"##,
+    );
+    wait_until(
+        &harness,
+        4,
+        r##"window.__old === undefined && location.pathname === "/one" && location.hash === "" && document.readyState === "complete""##,
+    );
+    let at_one = run(
+        &harness,
+        5,
+        r##"
+        const events = [];
+        addEventListener("popstate", (event) => events.push(["popstate", here(), event.state]));
+        const out = { here: here(), state: history.state };
+        await sleep(100);
+        out.eventsOnLoad = events.splice(0);
+        // The other entries of the document are entries of this document again. That of
+        // the fragment navigation has no state.
+        history.forward();
+        await sleep(300);
+        out.afterForward = { here: here(), state: history.state };
+        history.go(-2);
+        await sleep(300);
+        out.afterBack = { here: here(), state: history.state, fresh: window.__old === undefined };
+        out.events = events;
+        return out;
+        "##,
+    );
+    assert_eq!(at_one["here"], "/one", "{at_one}");
+    assert_eq!(
+        at_one["state"],
+        serde_json::json!({ "entry": "one" }),
+        "{at_one}"
+    );
+    assert_eq!(at_one["eventsOnLoad"], serde_json::json!([]), "{at_one}");
+    assert_eq!(at_one["afterForward"]["here"], "/one#fragment", "{at_one}");
+    assert_eq!(
+        at_one["afterForward"]["state"],
+        serde_json::Value::Null,
+        "{at_one}"
+    );
+    assert_eq!(at_one["afterBack"]["here"], "/zero", "{at_one}");
+    assert_eq!(
+        at_one["afterBack"]["state"],
+        serde_json::json!({ "entry": "zero" }),
+        "{at_one}"
+    );
+    assert_eq!(
+        at_one["events"],
+        serde_json::json!([
+            ["popstate", "/one#fragment", null],
+            ["popstate", "/zero", { "entry": "zero" }]
+        ]),
+        "{at_one}"
+    );
 }
 
 /// A reload whose response redirects to another origin gives the session history entry a
@@ -2630,17 +2890,43 @@ fn pass8c2_navigation_traversal_does_not_wait_long_for_a_navigate_listener() {
             while (Date.now() - start < 2500) {}
             event.preventDefault();
         });
-        history.back();
-        await sleep(300);
+        const others = [];
+        navigation.addEventListener("navigateerror", (event) => others.push("navigateerror " + event.error.name));
+        navigation.addEventListener("navigatesuccess", () => others.push("navigatesuccess"));
+        navigation.addEventListener("currententrychange", () => others.push("currententrychange " + here()));
+        const canceled = navigation.back();
+        const canceledResult = [await settled(canceled.committed), await settled(canceled.finished)];
         const afterCanceled = here();
+        const othersAfterCanceled = others.splice(0);
         cancel = false;
-        history.back();
-        await sleep(3500);
-        return { afterCanceled, afterSlow: here(), events, index: navigation.currentEntry.index };
+        // What the page is told agrees with what happens: the traversal that was canceled
+        // too late is not reported as canceled.
+        const slow = navigation.back();
+        const slowResult = [await settled(slow.committed), await settled(slow.finished)];
+        await sleep(300);
+        return {
+            afterCanceled, canceledResult, othersAfterCanceled,
+            afterSlow: here(), slowResult, othersAfterSlow: others,
+            events, index: navigation.currentEntry.index,
+        };
         "##,
     );
     assert_eq!(res["afterCanceled"], "/slow", "{res}");
+    assert_eq!(res["canceledResult"][0]["name"], "AbortError", "{res}");
+    assert_eq!(res["canceledResult"][1]["name"], "AbortError", "{res}");
+    assert_eq!(
+        res["othersAfterCanceled"],
+        serde_json::json!(["navigateerror AbortError"]),
+        "{res}"
+    );
     assert_eq!(res["afterSlow"], "/quick", "{res}");
+    assert_eq!(res["slowResult"][0]["url"], "/quick", "{res}");
+    assert_eq!(res["slowResult"][1]["url"], "/quick", "{res}");
+    assert_eq!(
+        res["othersAfterSlow"],
+        serde_json::json!(["currententrychange /quick", "navigatesuccess"]),
+        "{res}"
+    );
     assert_eq!(
         res["events"],
         serde_json::json!([["/quick", true], ["/quick", true]]),
@@ -2704,6 +2990,76 @@ fn pass8c2_navigation_state_size_and_entry_count_are_bounded() {
     assert_eq!(res["hereAfterTraversal"], "/entry/44", "{res}");
     assert_eq!(res["lengthAfterTraversal"], 256, "{res}");
     assert_eq!(res["canGoBackAfterTraversal"], true, "{res}");
+}
+
+/// The entries of a frame keep 32 MiB of navigation API state between them. Past that, the
+/// entries that are farthest from the current one lose theirs: `getState()` returns
+/// `undefined` for them in every document that had not read the state yet, and the page is
+/// warned in the console.
+#[test]
+fn pass8c2_navigation_state_of_a_frame_is_bounded() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run(
+        &harness,
+        1,
+        r##"
+        const large = "z".repeat(3.5 * 1024 * 1024);
+        for (let i = 0; i < 12; i++) {
+            history.pushState(null, "", "/state/" + i);
+            navigation.updateCurrentEntry({ state: i + large });
+        }
+        // The document that set the states has its own copies of them.
+        const own = navigation.entries().map((entry) => typeof entry.getState());
+        window.__old = true;
+        setTimeout(() => location.reload(), 0);
+        return { own };
+        "##,
+    );
+    assert_eq!(
+        res["own"].as_array().unwrap()[1..],
+        vec![serde_json::json!("string"); 12],
+        "{res}"
+    );
+    wait_until(
+        &harness,
+        2,
+        r##"window.__old === undefined && document.readyState === "complete""##,
+    );
+    let reloaded = run(
+        &harness,
+        3,
+        r##"
+        return {
+            here: here(),
+            states: navigation.entries().map((entry) => {
+                const state = entry.getState();
+                return state === undefined ? "undefined" : state.slice(0, 2).replace("z", "");
+            }),
+        };
+        "##,
+    );
+    assert_eq!(reloaded["here"], "/state/11", "{reloaded}");
+    // Nine states of 3.5 MiB fit in 32 MiB: those of the nine entries nearest to the
+    // current one, which is the last.
+    assert_eq!(
+        reloaded["states"],
+        serde_json::json!([
+            "undefined",
+            "undefined",
+            "undefined",
+            "undefined",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11"
+        ]),
+        "{reloaded}"
+    );
 }
 
 /// The entry of a fragment navigation has no classic history API state, whichever way it is
