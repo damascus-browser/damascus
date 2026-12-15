@@ -28,7 +28,9 @@ fn pass8c_incomplete_apis_honestly_gated_off_by_default() {
     // The Navigation API is implemented against the real session history since Pass 8C-2B
     // (see `tests/pass8c2_standards/navigation.rs`), so it is no longer gated off.
     assert_eq!(res["hasNavigation"], true, "Navigation API must be exposed: {res}");
-    assert_eq!(res["hasStartViewTransition"], false, "View Transitions must be gated off: {res}");
+    // View Transitions are implemented for real since Pass 8C-2B (see
+    // `pass8c2_standards/viewtransitions.rs`), and are no longer gated off.
+    assert_eq!(res["hasStartViewTransition"], true, "View Transitions are implemented: {res}");
     assert_eq!(res["supportsScrollTimeline"], true, "scroll() timeline is implemented: {res}");
     assert_eq!(res["supportsViewTimeline"], true, "view() timeline is implemented: {res}");
 }

@@ -18,6 +18,8 @@ mod mediarecorder;
 mod scrolltimeline;
 #[path = "pass8c2_standards/navigation.rs"]
 mod navigation;
+#[path = "pass8c2_standards/viewtransitions.rs"]
+mod viewtransitions;
 #[path = "pass8c2_standards/webcodecs.rs"]
 mod webcodecs;
 #[path = "pass8c2_standards/webtransport.rs"]

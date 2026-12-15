@@ -1075,8 +1075,23 @@ def _build_main_html(ws_url: str, wt_fixture: Optional[Dict[str, Any]] = None) -
             vt.updateCallbackDone.catch(() => {{}}),
             new Promise((r) => setTimeout(r, 300)),
           ]);
+          // Once the transition is ready its pseudo-element tree is there, with the old
+          // image fading out. A transition that is skipped before that has no tree to show.
+          const ready = await Promise.race([
+            vt.ready.then(() => true, () => false),
+            new Promise((r) => setTimeout(() => r(false), 1000)),
+          ]);
+          let hasTree = null;
+          if (ready) {{
+            try {{
+              hasTree = /fade-out/.test(getComputedStyle(
+                document.documentElement, "::view-transition-old(root)").animationName);
+            }} catch (_) {{ hasTree = false; }}
+          }}
           try {{ if (typeof vt.skipTransition === "function") vt.skipTransition(); }} catch (_) {{}}
           const mutated = cbRan && marker.textContent === "after";
+          if (mutated && hasPseudo && hasTree === false)
+            return partial("lifecycle ok but no ::view-transition-old(root) pseudo-element after ready");
           if (mutated && hasPseudo) return pass("startViewTransition lifecycle + ::view-transition-old(root) ok");
           if (mutated) return partial("JS lifecycle ok but ::view-transition-old(root) pseudo-element unsupported");
           return fail("startViewTransition callback did not execute");

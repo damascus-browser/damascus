@@ -2511,6 +2511,7 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     preferences.dom_canvas_capture_enabled = true;
     preferences.dom_mediarecorder_enabled = true;
     preferences.dom_webcodecs_enabled = true;
+    preferences.dom_view_transitions_enabled = true;
     preferences.dom_worklet_enabled = true;
     preferences.dom_audioworklet_enabled = true;
     preferences.dom_notification_enabled = true;
@@ -2588,9 +2589,9 @@ pub fn run_servo_host_daemon(config: ServoHostConfig) -> Result<()> {
     // scroll offsets once per rendering update and drive computed animated styles (Pass 8C-2B).
     stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", true);
     preferences.dom_scroll_driven_animations_enabled = true;
-    // Keep view transitions disabled by default until layout/WebRender genuinely drive visual
-    // transition snapshots (Fable P1-13).
-    stylo_static_prefs::set_pref!("layout.css.view-transitions.enabled", false);
+    // Same-document view transitions: the `::view-transition*` pseudo-elements and
+    // `view-transition-name`, with `dom_view_transitions_enabled` above for the DOM API.
+    stylo_static_prefs::set_pref!("layout.css.view-transitions.enabled", true);
 
     // Pre-initialize GStreamer's plugin registry and preload WebRTC/ICE plugins on the main
     // thread BEFORE activating the OS renderer sandbox so `gst-plugin-scanner` and registry
