@@ -2670,53 +2670,75 @@ fn pass8c2_webcodecs_reset_and_close_reject_400000_unreferenced_flush_promises()
 
 /// A codec that was given work and that the page then lost, without flushing or closing it,
 /// does not hold on to its codec implementation: more codecs than a page can have at the
-/// same time are used one after the other. A codec that the page still refers to keeps its
-/// implementation, and the state of its stream, all the while.
+/// same time are used one after the other. That is not immediate: such a codec stays alive
+/// until it has been quiet for five seconds, so that its outputs do not depend on when the
+/// garbage collector runs. A codec that the page still refers to keeps its implementation,
+/// and the state of its stream, all the while.
 #[test]
 fn pass8c2_webcodecs_abandoned_codecs_are_released() {
     let harness = LiveServoHarness::start(PAGE);
-    let res = run_codec(
+    run_codec(
         &harness,
         1,
         r#"
-        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const state = { keptChunks: [], keptErrors: [], errors: [], outputs: 0 };
+        window.codecTest = state;
         // Kept by the page, in the middle of a stream.
-        const keptChunks = [], keptErrors = [];
-        const kept = new VideoEncoder({ output: (chunk) => keptChunks.push(chunk.type), error: (e) => keptErrors.push(e.name) });
-        kept.configure({ codec: "vp8", width: 64, height: 48 });
+        state.kept = new VideoEncoder({ output: (chunk) => state.keptChunks.push(chunk.type), error: (e) => state.keptErrors.push(e.name) });
+        state.kept.configure({ codec: "vp8", width: 64, height: 48 });
         const first = makeFrame(0);
-        kept.encode(first, { keyFrame: true });
+        state.kept.encode(first, { keyFrame: true });
         first.close();
-
-        const errors = [];
-        let outputs = 0;
-        for (let i = 0; i < 100; i++) {
-            const encoder = new VideoEncoder({ output: () => { outputs++; }, error: (e) => errors.push(i + ":" + e.name) });
-            encoder.configure({ codec: "vp8", width: 64, height: 48 });
-            for (let k = 0; k < 3; k++) {
-                const frame = makeFrame(k);
-                encoder.encode(frame);
-                frame.close();
-            }
-            await sleep(40);
+        return {};
+        "#,
+    );
+    // With the one that is kept, a round needs all but one of the codecs that a page can
+    // have. No round is possible unless the codecs of the one before are gone.
+    for round in 0..3 {
+        if round > 0 {
+            // The quiet time of the codecs, and the second in which it is added up.
+            std::thread::sleep(std::time::Duration::from_secs(7));
         }
-        await sleep(300);
-
+        run_codec(
+            &harness,
+            2 + round,
+            r#"
+            const state = window.codecTest;
+            for (let i = 0; i < 30; i++) {
+                const encoder = new VideoEncoder({ output: () => { state.outputs++; }, error: (e) => state.errors.push(i + ": " + e.name) });
+                encoder.configure({ codec: "vp8", width: 64, height: 48 });
+                for (let k = 0; k < 3; k++) {
+                    const frame = makeFrame(k);
+                    encoder.encode(frame);
+                    frame.close();
+                }
+            }
+            return {};
+            "#,
+        );
+    }
+    let res = run_codec(
+        &harness,
+        5,
+        r#"
+        const state = window.codecTest;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
         // The stream of the codec that was kept goes on where it was.
         const second = makeFrame(1);
-        kept.encode(second, { keyFrame: false });
+        state.kept.encode(second, { keyFrame: false });
         second.close();
-        const flush = await settled(kept.flush());
-        kept.close();
+        const flush = await settled(state.kept.flush());
+        state.kept.close();
+        const { errors, outputs, keptChunks, keptErrors } = state;
         return { errors, outputs, keptChunks, keptErrors, flush };
         "#,
     );
     assert_eq!(res["errors"], serde_json::json!([]), "{res}");
-    assert!(res["outputs"].as_u64().unwrap() >= 100, "{res}");
+    assert_eq!(res["outputs"], 3 * 30 * 3, "{res}");
     assert_eq!(res["keptChunks"], serde_json::json!(["key", "delta"]), "{res}");
     assert_eq!(res["keptErrors"], serde_json::json!([]), "{res}");
     assert_eq!(res["flush"], "resolved", "{res}");
-    assert_engine_alive(&harness, 2);
+    assert_engine_alive(&harness, 6);
 }
 
 /// The codecs of all the pages of a thread share a limit. Pages that sit on many codecs do
@@ -2727,7 +2749,7 @@ fn pass8c2_webcodecs_abandoned_codecs_are_released() {
 #[test]
 fn pass8c2_webcodecs_inactive_codecs_are_reclaimed_for_other_globals() {
     let harness = LiveServoHarness::start(PAGE);
-    let res = run_codec(
+    run_codec(
         &harness,
         1,
         r#"
@@ -2780,8 +2802,17 @@ fn pass8c2_webcodecs_inactive_codecs_are_reclaimed_for_other_globals() {
             if (busy.state === "configured") busy.encode(frame);
             frame.close();
         }, 500);
-        await sleep(10500);
-
+        window.codecTest = { hoarders, hoarded, whileActive, late, busy, keepBusy, startEncoder };
+        return {};
+        "#,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(11_500));
+    let res = run_codec(
+        &harness,
+        2,
+        r#"
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const { hoarders, hoarded, whileActive, late, busy, keepBusy, startEncoder } = window.codecTest;
         // Now the others' codecs are inactive, and the fifth global gets three: each one
         // costs a hoarder one codec.
         const lateLog = { outputs: 0, errors: [] };
@@ -2838,49 +2869,151 @@ fn pass8c2_webcodecs_inactive_codecs_are_reclaimed_for_other_globals() {
         assert!(errors.iter().all(|error| error == "QuotaExceededError"), "{res}");
     }
     assert_eq!(after["busy"], "configured", "{res}");
-    assert_engine_alive(&harness, 2);
+    assert_engine_alive(&harness, 3);
 }
 
-/// The implementation of a codec reports an input as processed before the outputs for it.
-/// A codec that the page did not keep, and did not flush, still delivers those outputs,
-/// whenever the garbage collector runs: it stays alive for a while after its last event.
+/// What a page gets from its codecs does not depend on when the garbage collector runs.
+/// Encoders and decoders that the page neither keeps nor flushes deliver every output,
+/// although they report their inputs as processed, and have no work left that the page could
+/// see, before the outputs arrive.
 #[test]
-fn pass8c2_webcodecs_unreferenced_codecs_deliver_their_outputs_under_gc_pressure() {
+fn pass8c2_webcodecs_unreferenced_codecs_deliver_all_outputs_under_gc_pressure() {
     let harness = LiveServoHarness::start(PAGE);
     let body = format!(
         r#"{GC_HELPERS}
         const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-        const errors = [];
-        const outputs = [];
-        const count = 12;
-        const pixels = new Uint8Array(1280 * 720 * 4).fill(90);
-        for (let i = 0; i < count; i++) {{
-            outputs.push(0);
-            // Nothing keeps the encoder.
-            const encoder = new VideoEncoder({{ output: () => {{ outputs[i]++; }}, error: (e) => errors.push(i + ":" + e.name) }});
-            encoder.configure({{ codec: "vp8", width: 1280, height: 720 }});
-            for (let k = 0; k < 2; k++) {{
-                const frame = new VideoFrame(pixels, {{ format: "RGBA", codedWidth: 1280, codedHeight: 720, timestamp: k * 33333 }});
+        const errors = [], encoded = [], decoded = [];
+        const codecs = 15, inputs = 6;
+        // Collections are due between the inputs and the outputs, and in the middle of them.
+        const pressure = async () => {{
+            for (let n = 0; n < 6; n++) {{ await sleep(5); churn(3); }}
+        }};
+        const source = await encodeFrames("vp8", inputs);
+        const startEncoder = (i) => {{
+            const encoder = new VideoEncoder({{ output: () => {{ encoded[i]++; }}, error: (e) => errors.push("encoder " + i + ": " + e.name) }});
+            encoder.configure({{ codec: "vp8", width: 64, height: 48 }});
+            for (let k = 0; k < inputs; k++) {{
+                const frame = makeFrame(k);
                 encoder.encode(frame);
                 frame.close();
             }}
-            // Collect while the pipeline is working, and after it took the inputs.
-            for (let n = 0; n < 8; n++) {{
-                churn(1);
-                // Enough external memory to make a full collection due.
-                let buffers = [];
-                for (let b = 0; b < 40; b++) buffers.push(new ArrayBuffer(32 << 20));
-                buffers = null;
-                await sleep(0);
-            }}
+        }};
+        const startDecoder = (i) => {{
+            const decoder = new VideoDecoder({{ output: (frame) => {{ decoded[i]++; frame.close(); }}, error: (e) => errors.push("decoder " + i + ": " + e.name) }});
+            decoder.configure(source.config);
+            for (const chunk of source.chunks) decoder.decode(chunk);
+        }};
+        for (let i = 0; i < codecs; i++) {{
+            encoded.push(0);
+            startEncoder(i);
+            await pressure();
+            decoded.push(0);
+            startDecoder(i);
+            await pressure();
         }}
-        for (let i = 0; i < 6; i++) {{ churn(4); await sleep(50); }}
-        await sleep(400);
-        return {{ errors, outputs }};
+        await sleep(2000);
+        return {{ errors, encoded, decoded }};
         "#
     );
     let res = run_codec(&harness, 1, &body);
     assert_eq!(res["errors"], serde_json::json!([]), "{res}");
-    assert_eq!(res["outputs"], serde_json::json!(vec![2; 12]), "{res}");
+    assert_eq!(res["encoded"], serde_json::json!(vec![6; 15]), "{res}");
+    assert_eq!(res["decoded"], serde_json::json!(vec![6; 15]), "{res}");
+    assert_engine_alive(&harness, 2);
+}
+
+/// The same, with a collection at the worst possible moment: an encoder that has taken a
+/// large frame, or a decoder that has taken a large chunk, and is still working on the
+/// output. The collection is the one that the engine runs when a page that has all the
+/// codecs it can have asks for one more.
+#[test]
+fn pass8c2_webcodecs_unreferenced_codecs_survive_a_collection_before_their_outputs() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run_codec(
+        &harness,
+        1,
+        r#"
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const noisyFrame = (width, height, timestamp) => {
+            const words = new Uint32Array(width * height);
+            for (let i = 0, value = 1; i < words.length; i++) {
+                value = (Math.imul(value, 1103515245) + 12345) >>> 0;
+                words[i] = value | 0xff000000;
+            }
+            return new VideoFrame(words.buffer, { format: "RGBA", codedWidth: width, codedHeight: height, timestamp });
+        };
+        const newFrame = async () => {
+            const frame = document.createElement("iframe");
+            frame.srcdoc = "<!doctype html><title>codecs</title>";
+            const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, { once: true }));
+            document.body.appendChild(frame);
+            await loaded;
+            return frame.contentWindow;
+        };
+        // Runs `startLost(inner, log)`, which starts a codec and does not keep it, in a
+        // page that has thirty-one others, and then asks for one more.
+        const trial = async (startLost) => {
+            const inner = await newFrame();
+            const kept = [];
+            const keptErrors = [];
+            const start = () => {
+                const encoder = new inner.VideoEncoder({ output: () => {}, error: (e) => keptErrors.push(e.name) });
+                encoder.configure({ codec: "vp8", width: 64, height: 48 });
+                const frame = makeFrame(0);
+                encoder.encode(frame);
+                frame.close();
+                kept.push(encoder);
+            };
+            for (let i = 0; i < 31; i++) start();
+            await sleep(300);
+            const log = { outputs: 0, errors: [] };
+            startLost(inner, log);
+            await sleep(20);
+            const before = log.outputs;
+            start();
+            await sleep(2500);
+            for (const encoder of kept) if (encoder.state !== "closed") encoder.close();
+            return { before, outputs: log.outputs, errors: log.errors, refused: keptErrors };
+        };
+
+        const picture = noisyFrame(3840, 2160, 0);
+        const encoder = await trial((inner, log) => {
+            const encoder = new inner.VideoEncoder({ output: () => { log.outputs++; }, error: (e) => log.errors.push(e.name) });
+            encoder.configure({ codec: "vp8", width: 3840, height: 2160 });
+            encoder.encode(picture);
+        });
+
+        const chunks = [];
+        let config = null;
+        const source = new VideoEncoder({ output: (chunk, metadata) => { chunks.push(chunk); config = config || metadata.decoderConfig; }, error: () => {} });
+        source.configure({ codec: "vp8", width: 3840, height: 2160 });
+        source.encode(picture, { keyFrame: true });
+        picture.close();
+        await source.flush();
+        source.close();
+        const data = new Uint8Array(chunks[0].byteLength);
+        chunks[0].copyTo(data);
+        const decoder = await trial((inner, log) => {
+            const decoder = new inner.VideoDecoder({ output: (frame) => { log.outputs++; frame.close(); }, error: (e) => log.errors.push(e.name) });
+            decoder.configure(config);
+            decoder.decode(new inner.EncodedVideoChunk({ type: "key", timestamp: 0, data }));
+        });
+        return { encoder, decoder };
+        "#,
+    );
+    eprintln!("outputs before the collection: {res}");
+    assert_eq!(res["encoder"]["outputs"], 1, "{res}");
+    assert_eq!(res["encoder"]["errors"], serde_json::json!([]), "{res}");
+    assert_eq!(res["decoder"]["outputs"], 1, "{res}");
+    assert_eq!(res["decoder"]["errors"], serde_json::json!([]), "{res}");
+    // The codecs that were not kept still counted, so that there was no room for the one
+    // that was asked for.
+    for kind in ["encoder", "decoder"] {
+        assert_eq!(
+            res[kind]["refused"],
+            serde_json::json!(["QuotaExceededError"]),
+            "{res}"
+        );
+    }
     assert_engine_alive(&harness, 2);
 }
