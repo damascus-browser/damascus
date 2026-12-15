@@ -2771,3 +2771,157 @@ fn pass8c2_mediarecorder_compat_audit_probe_passes_quickly() {
         "scripts/compat_audit.py does not embed the tested media.mediarecorder probe"
     );
 }
+
+/// One global can have eight recordings in progress. `start()` beyond that throws
+/// `NotSupportedError`, a recording that ends for any reason makes room again, and another
+/// global has an allowance of its own.
+#[test]
+fn pass8c2_mediarecorder_limits_the_recordings_in_progress_of_one_global() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        &script(
+            r##"
+            const painter = paintedCanvas(32, 32, "#ff0000", "#0000ff");
+            const stream = painter.canvas.captureStream(30);
+            // A stream with a track of its own for every recorder.
+            const ownStream = () => new MediaStream(stream.getTracks().map((track) => track.clone()));
+            const attempt = (recorder) => {
+              try { recorder.start(); return "started"; } catch (error) { return error.name; }
+            };
+            const recorders = [];
+            const first = [];
+            for (let i = 0; i < 12; i++) {
+              const recorder = new MediaRecorder(ownStream());
+              recorders.push(recorder);
+              first.push(attempt(recorder));
+            }
+            const states = recorders.map((recorder) => recorder.state);
+
+            // Stopping a recording makes room for one more, and only one.
+            recorders[0].stop();
+            const afterStop = [attempt(recorders[8]), attempt(recorders[9])];
+            // So does a recording that ends because its only track ended.
+            const ended = once(recorders[1], "stop");
+            recorders[1].stream.getTracks()[0].stop();
+            await ended;
+            const afterTrackEnded = [attempt(recorders[9]), attempt(recorders[10])];
+            // A recording that was refused did not use anything up: pausing and resuming
+            // the others changes nothing.
+            recorders[2].pause();
+            recorders[2].resume();
+            const afterPause = attempt(recorders[10]);
+
+            // Another global has its own allowance.
+            const frame = document.createElement("iframe");
+            frame.srcdoc = "<!doctype html><canvas width=32 height=32></canvas>";
+            document.body.appendChild(frame);
+            await once(frame, "load");
+            const inner = frame.contentWindow;
+            const innerCanvas = inner.document.querySelector("canvas");
+            innerCanvas.getContext("2d").fillRect(0, 0, 32, 32);
+            const innerStream = innerCanvas.captureStream(30);
+            const innerRecorders = [];
+            const inFrame = [];
+            for (let i = 0; i < 10; i++) {
+              const recorder = new inner.MediaRecorder(innerStream.clone());
+              innerRecorders.push(recorder);
+              try { recorder.start(); inFrame.push("started"); } catch (error) { inFrame.push(error.name); }
+            }
+            await waitForFrames(painter, 5);
+            const active = recorders.filter((recorder) => recorder.state === "recording").length;
+
+            // Everything stopped: the whole allowance is there again.
+            for (const recorder of [...recorders, ...innerRecorders]) {
+              if (recorder.state !== "inactive") recorder.stop();
+            }
+            const again = [];
+            for (let i = 0; i < 9; i++) again.push(attempt(new MediaRecorder(ownStream())));
+            painter.running = false;
+            stream.getTracks().forEach((track) => track.stop());
+            for (const recorder of recorders) recorder.stream.getTracks().forEach((track) => track.stop());
+            frame.remove();
+            return { first, states, afterStop, afterTrackEnded, afterPause, inFrame, active, again };
+            "##,
+        ),
+        true,
+    );
+    let started = |count: usize, refused: usize| -> serde_json::Value {
+        let mut list = vec!["started"; count];
+        list.extend(vec!["NotSupportedError"; refused]);
+        serde_json::json!(list)
+    };
+    assert_eq!(result["first"], started(8, 4), "{result}");
+    let mut states = vec!["recording"; 8];
+    states.extend(vec!["inactive"; 4]);
+    assert_eq!(result["states"], serde_json::json!(states), "{result}");
+    assert_eq!(result["afterStop"], started(1, 1), "{result}");
+    assert_eq!(result["afterTrackEnded"], started(1, 1), "{result}");
+    assert_eq!(result["afterPause"], "NotSupportedError", "{result}");
+    assert_eq!(result["inFrame"], started(8, 2), "{result}");
+    assert_eq!(result["active"], 8, "{result}");
+    assert_eq!(result["again"], started(8, 1), "{result}");
+}
+
+/// The recordings of the whole process are limited as well: with eight recordings in each
+/// of many frames, `start()` is refused once 128 are in progress, and works again after
+/// recordings were stopped.
+#[test]
+fn pass8c2_mediarecorder_limits_the_recordings_in_progress_of_the_process() {
+    let harness = LiveServoHarness::start(PAGE);
+    let result = harness.eval_js(
+        1,
+        &script(
+            r##"
+            const frames = [];
+            const recorders = [];
+            const perFrame = [];
+            for (let f = 0; f < 18; f++) {
+              const frame = document.createElement("iframe");
+              frame.srcdoc = "<!doctype html><canvas width=16 height=16></canvas>";
+              document.body.appendChild(frame);
+              await once(frame, "load");
+              frames.push(frame);
+              const inner = frame.contentWindow;
+              const canvas = inner.document.querySelector("canvas");
+              canvas.getContext("2d").fillRect(0, 0, 16, 16);
+              // Frames are captured on request only: the recordings stay cheap.
+              const stream = canvas.captureStream(0);
+              let started = 0;
+              const errors = new Set();
+              for (let i = 0; i < 8; i++) {
+                const recorder = new inner.MediaRecorder(stream.clone());
+                try { recorder.start(); recorders.push(recorder); started++; }
+                catch (error) { errors.add(error.name); }
+              }
+              perFrame.push([started, [...errors].join(",")]);
+            }
+            const total = recorders.length;
+            // Stop a frame's worth of recordings, and wait for them to let go.
+            const stopped = recorders.splice(0, 8);
+            for (const recorder of stopped) recorder.stop();
+            const inner = frames[17].contentWindow;
+            const stream = inner.document.querySelector("canvas").captureStream(0);
+            let afterStop = "refused";
+            for (let i = 0; i < 100 && afterStop === "refused"; i++) {
+              await sleep(100);
+              const recorder = new inner.MediaRecorder(stream);
+              try { recorder.start(); recorders.push(recorder); afterStop = "started"; } catch (error) {}
+            }
+            for (const recorder of recorders) recorder.stop();
+            for (const frame of frames) frame.remove();
+            return { perFrame, total, afterStop };
+            "##,
+        ),
+        true,
+    );
+    assert_eq!(result["total"], 128, "{result}");
+    let per_frame = result["perFrame"].as_array().expect("perFrame");
+    for frame in &per_frame[..16] {
+        assert_eq!(*frame, serde_json::json!([8, ""]), "{result}");
+    }
+    for frame in &per_frame[16..] {
+        assert_eq!(*frame, serde_json::json!([0, "NotSupportedError"]), "{result}");
+    }
+    assert_eq!(result["afterStop"], "started", "{result}");
+}
