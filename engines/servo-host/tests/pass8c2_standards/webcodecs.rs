@@ -2440,3 +2440,143 @@ fn pass8c2_webcodecs_h264_round_trip_through_every_element() {
     eprintln!("H.264 paths that passed: {ran:?}");
     assert!(!ran.is_empty(), "no H.264 encoder and decoder is installed");
 }
+
+/// Allocation helpers for the garbage-collection pressure tests below.
+const GC_HELPERS: &str = r##"
+    // Garbage of both kinds: short-lived objects, and objects that live long enough to be
+    // tenured before they are dropped, plus some large buffers.
+    const churn = (scale = 1) => {
+        let keep = [];
+        for (let i = 0; i < 20000 * scale; i++) {
+            keep.push({ index: i, text: "x" + i, list: [i, i + 1] });
+            if (keep.length > 8000) keep = [];
+        }
+        for (let i = 0; i < scale; i++) keep.push(new ArrayBuffer(4 << 20));
+        return keep.length;
+    };
+    const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    const withTimeout = (promise, what, ms = 30000) => Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timeout: " + what)), ms)),
+    ]);
+"##;
+
+/// `reset()` rejects every pending flush promise, also the ones that the page kept no
+/// reference to, while the rejections themselves allocate.
+#[test]
+fn pass8c2_webcodecs_reset_rejects_unreferenced_flush_promises_under_gc_pressure() {
+    let harness = LiveServoHarness::start(PAGE);
+    let body = format!(
+        r#"{GC_HELPERS}
+        const results = {{}};
+        const count = 30000;
+        for (const [name, make] of [
+            ["videoDecoder", () => {{
+                const decoder = new VideoDecoder({{ output() {{}}, error() {{}} }});
+                decoder.configure({{ codec: "vp8" }});
+                return decoder;
+            }}],
+            ["audioDecoder", () => {{
+                const decoder = new AudioDecoder({{ output() {{}}, error() {{}} }});
+                decoder.configure({{ codec: "opus", sampleRate: 48000, numberOfChannels: 1 }});
+                return decoder;
+            }}],
+        ]) {{
+            const codec = make();
+            let rejected = 0;
+            let other = 0;
+            for (let i = 0; i < count; i++) {{
+                // Nothing keeps the promise that flush() returns.
+                codec.flush().then(() => {{ other++; }}, (error) => {{
+                    if (error.name === "AbortError") rejected++; else other++;
+                    if (rejected % 500 === 0) churn(1);
+                }});
+            }}
+            churn(8);
+            codec.reset();
+            for (let i = 0; i < 4; i++) {{ churn(4); await nextFrame(); }}
+            results[name] = {{ rejected, other, state: codec.state }};
+            codec.close();
+        }}
+        return results;
+        "#
+    );
+    let result = run(&harness, 1, &body);
+    for name in ["videoDecoder", "audioDecoder"] {
+        assert_eq!(result[name]["other"], 0, "{name}: {result}");
+        assert_eq!(result[name]["state"], "unconfigured", "{name}: {result}");
+        let rejected = result[name]["rejected"].as_u64().expect("rejected");
+        // The first flush may already be with the codec, which then answers it instead.
+        assert!(rejected >= 29999, "{name}: {result}");
+    }
+}
+
+/// An `ImageDecoder` creates its `completed` promise and its track list, with its `ready`
+/// promise, before it has a reflector of its own. Pending `decode()` promises that the page
+/// kept no reference to are settled one after the other while each result is created.
+#[test]
+fn pass8c2_webcodecs_image_decoder_promises_survive_gc_pressure() {
+    let harness = LiveServoHarness::start(PAGE);
+    let body = format!(
+        r#"{GC_HELPERS}
+        const png = fromBase64("{PNG_2X2_BASE64}");
+        // Many decoders, created under allocation pressure.
+        const decoders = [];
+        for (let i = 0; i < 3000; i++) {{
+            decoders.push(new ImageDecoder({{ type: "image/png", data: png.slice() }}));
+            if (i % 100 === 0) churn(2);
+        }}
+        churn(8);
+        let promises = 0;
+        for (const decoder of decoders) {{
+            if (decoder.completed instanceof Promise && decoder.tracks.ready instanceof Promise) promises++;
+        }}
+        await withTimeout(Promise.all(decoders.map((decoder) => decoder.completed)), "completed");
+        await withTimeout(Promise.all(decoders.map((decoder) => decoder.tracks.ready)), "ready");
+        const tracks = decoders.reduce((sum, decoder) => sum + decoder.tracks.length, 0);
+        for (const decoder of decoders) decoder.close();
+
+        // Many decodes on one decoder, pending until the image is established, with
+        // nothing keeping their promises.
+        const count = 4000;
+        const decoder = new ImageDecoder({{ type: "image/png", data: png.slice() }});
+        let decoded = 0;
+        let failed = 0;
+        for (let i = 0; i < count; i++) {{
+            decoder.decode({{ frameIndex: i % 2 }}).then((result) => {{
+                decoded++;
+                result.image.close();
+                if (decoded % 200 === 0) churn(1);
+            }}, () => {{
+                failed++;
+                if (failed % 200 === 0) churn(1);
+            }});
+        }}
+        churn(8);
+        await withTimeout(decoder.completed, "completed");
+        for (let i = 0; i < 4; i++) {{ churn(4); await nextFrame(); }}
+
+        // The same, rejected by reset().
+        const other = new ImageDecoder({{ type: "image/png", data: png.slice() }});
+        let aborted = 0;
+        let settledOtherwise = 0;
+        for (let i = 0; i < count; i++) {{
+            other.decode().then(() => {{ settledOtherwise++; }}, (error) => {{
+                if (error.name === "AbortError") aborted++; else settledOtherwise++;
+                if (aborted % 200 === 0) churn(1);
+            }});
+        }}
+        other.reset();
+        for (let i = 0; i < 4; i++) {{ churn(4); await nextFrame(); }}
+        return {{ promises, tracks, decoded, failed, aborted, settledOtherwise }};
+        "#
+    );
+    let result = run(&harness, 1, &body);
+    assert_eq!(result["promises"], 3000, "{result}");
+    assert_eq!(result["tracks"], 3000, "{result}");
+    // The image has one frame: even frame indices decode, odd ones are out of range.
+    assert_eq!(result["decoded"], 2000, "{result}");
+    assert_eq!(result["failed"], 2000, "{result}");
+    assert_eq!(result["aborted"], 4000, "{result}");
+    assert_eq!(result["settledOtherwise"], 0, "{result}");
+}

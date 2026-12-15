@@ -1384,6 +1384,71 @@ fn webtransport_compat_audit_probe_passes_verbatim() {
     assert_eq!(res["status"], "FAIL", "probe result: {res}");
 }
 
+/// Streams that are requested while the session is connecting wait in a list. Their
+/// promises, which the page kept no reference to, are all settled when the session is
+/// established or fails, while settling each of them allocates.
+#[test]
+fn webtransport_pending_stream_requests_settle_under_gc_pressure() {
+    // A UDP port nothing listens on: the connection attempt times out in the broker.
+    let dead_port = {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        socket.local_addr().expect("address").port()
+    };
+    let fixture = Fixture::start(10);
+    let res = fixture.eval(
+        1,
+        &r#"
+        const churn = (scale = 1) => {
+          let keep = [];
+          for (let i = 0; i < 20000 * scale; i++) {
+            keep.push({ index: i, text: "x" + i, list: [i, i + 1] });
+            if (keep.length > 8000) keep = [];
+          }
+          for (let i = 0; i < scale; i++) keep.push(new ArrayBuffer(4 << 20));
+          return keep.length;
+        };
+        const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+        const request = (wt, count) => {
+          const counts = { resolved: 0, rejected: 0 };
+          for (let i = 0; i < count; i++) {
+            // Nothing keeps the promises.
+            const promise = i % 2 ? wt.createBidirectionalStream() : wt.createUnidirectionalStream();
+            promise.then(() => {
+              counts.resolved++;
+              if (counts.resolved % 200 === 0) churn(1);
+            }, (error) => {
+              counts.rejected++;
+              if (counts.rejected % 200 === 0) churn(1);
+            });
+          }
+          return counts;
+        };
+        // A session that fails: every request is rejected.
+        const failing = new WebTransport("https://127.0.0.1:__DEAD_PORT__/wt", {
+          serverCertificateHashes: [{ algorithm: "sha-256", value: HASH }],
+        });
+        const failed = request(failing, 20000);
+        churn(8);
+        // A session that is established: every request is answered one way or the other.
+        const working = connect();
+        const worked = request(working, 60);
+        churn(8);
+        await working.ready;
+        await failing.closed.catch(() => {});
+        for (let i = 0; i < 6; i++) { churn(4); await nextFrame(); }
+        working.close();
+        return { failed, worked };
+        "#
+        .replace("__DEAD_PORT__", &dead_port.to_string()),
+    );
+    assert_eq!(res["failed"]["rejected"], 20000, "{res}");
+    assert_eq!(res["failed"]["resolved"], 0, "{res}");
+    let worked = res["worked"]["resolved"].as_u64().expect("resolved") +
+        res["worked"]["rejected"].as_u64().expect("rejected");
+    assert_eq!(worked, 60, "{res}");
+    assert!(res["worked"]["resolved"].as_u64().expect("resolved") > 0, "{res}");
+}
+
 #[test]
 fn webtransport_is_not_exposed_without_a_net_ipc_socket() {
     // Without the network process there is no transport, and the interface is not offered.
