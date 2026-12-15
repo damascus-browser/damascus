@@ -10,6 +10,8 @@ mod common;
 
 #[path = "pass8c2_standards/audioworklet.rs"]
 mod audioworklet;
+#[path = "pass8c2_standards/binding_rooting.rs"]
+mod binding_rooting;
 #[path = "pass8c2_standards/mediarecorder.rs"]
 mod mediarecorder;
 #[path = "pass8c2_standards/scrolltimeline.rs"]
