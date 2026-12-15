@@ -2667,3 +2667,176 @@ fn pass8c2_webcodecs_reset_and_close_reject_400000_unreferenced_flush_promises()
         assert_eq!(result["probeResult"], "AbortError", "{operation}: {result}");
     }
 }
+
+/// A codec that was given work and that the page then lost, without flushing or closing it,
+/// does not hold on to its codec implementation: more codecs than a page can have at the
+/// same time are used one after the other. A codec that the page still refers to keeps its
+/// implementation, and the state of its stream, all the while.
+#[test]
+fn pass8c2_webcodecs_abandoned_codecs_are_released() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run_codec(
+        &harness,
+        1,
+        r#"
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        // Kept by the page, in the middle of a stream.
+        const keptChunks = [], keptErrors = [];
+        const kept = new VideoEncoder({ output: (chunk) => keptChunks.push(chunk.type), error: (e) => keptErrors.push(e.name) });
+        kept.configure({ codec: "vp8", width: 64, height: 48 });
+        const first = makeFrame(0);
+        kept.encode(first, { keyFrame: true });
+        first.close();
+
+        const errors = [];
+        let outputs = 0;
+        for (let i = 0; i < 100; i++) {
+            const encoder = new VideoEncoder({ output: () => { outputs++; }, error: (e) => errors.push(i + ":" + e.name) });
+            encoder.configure({ codec: "vp8", width: 64, height: 48 });
+            for (let k = 0; k < 3; k++) {
+                const frame = makeFrame(k);
+                encoder.encode(frame);
+                frame.close();
+            }
+            await sleep(40);
+        }
+        await sleep(300);
+
+        // The stream of the codec that was kept goes on where it was.
+        const second = makeFrame(1);
+        kept.encode(second, { keyFrame: false });
+        second.close();
+        const flush = await settled(kept.flush());
+        kept.close();
+        return { errors, outputs, keptChunks, keptErrors, flush };
+        "#,
+    );
+    assert_eq!(res["errors"], serde_json::json!([]), "{res}");
+    assert!(res["outputs"].as_u64().unwrap() >= 100, "{res}");
+    assert_eq!(res["keptChunks"], serde_json::json!(["key", "delta"]), "{res}");
+    assert_eq!(res["keptErrors"], serde_json::json!([]), "{res}");
+    assert_eq!(res["flush"], "resolved", "{res}");
+    assert_engine_alive(&harness, 2);
+}
+
+/// The codecs of all the pages of a thread share a limit. Pages that sit on many codecs do
+/// not keep it from a page that has none: a codec of theirs that made no progress for ten
+/// seconds is reclaimed, which closes it with a `QuotaExceededError`, as
+/// <https://w3c.github.io/webcodecs/#resource-reclamation> has it. Codecs that are active
+/// are never reclaimed.
+#[test]
+fn pass8c2_webcodecs_inactive_codecs_are_reclaimed_for_other_globals() {
+    let harness = LiveServoHarness::start(PAGE);
+    let res = run_codec(
+        &harness,
+        1,
+        r#"
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const newFrame = async () => {
+            const frame = document.createElement("iframe");
+            frame.srcdoc = "<!doctype html><title>codecs</title>";
+            const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, { once: true }));
+            document.body.appendChild(frame);
+            await loaded;
+            return frame.contentWindow;
+        };
+        // An encoder of the global `inner` that is given work, and neither flushed nor closed.
+        const startEncoder = (inner, log) => {
+            const encoder = new inner.VideoEncoder({ output: () => { log.outputs++; }, error: (e) => log.errors.push(e.name) });
+            encoder.configure({ codec: "vp8", width: 64, height: 48 });
+            const rgba = new Uint8Array(64 * 48 * 4).fill(128);
+            const frame = new inner.VideoFrame(rgba, { format: "RGBA", codedWidth: 64, codedHeight: 48, timestamp: 0 });
+            encoder.encode(frame);
+            frame.close();
+            return encoder;
+        };
+        const closedBy = (log) => log.errors.length;
+
+        // Four globals that hold on to thirty-two encoders each: all that the thread has.
+        const hoarders = [];
+        for (let g = 0; g < 4; g++) {
+            const inner = await newFrame();
+            const log = { outputs: 0, errors: [] };
+            const encoders = [];
+            for (let i = 0; i < 32; i++) encoders.push(startEncoder(inner, log));
+            hoarders.push({ inner, log, encoders });
+            await sleep(50);
+        }
+        await sleep(200);
+        const hoarded = hoarders.map((hoarder) => hoarder.encoders.filter((encoder) => encoder.state === "configured").length);
+
+        // A fifth global gets nothing while the codecs of the others are active.
+        const late = await newFrame();
+        const refusedLog = { outputs: 0, errors: [] };
+        const refused = startEncoder(late, refusedLog);
+        await sleep(200);
+        const whileActive = { state: refused.state, errors: refusedLog.errors.slice(), closedElsewhere: hoarders.map((hoarder) => closedBy(hoarder.log)) };
+
+        // One of the hoarders keeps one of its codecs busy: that one is not taken.
+        const busy = hoarders[0].encoders[0];
+        const keepBusy = setInterval(() => {
+            const rgba = new Uint8Array(64 * 48 * 4).fill(64);
+            const frame = new hoarders[0].inner.VideoFrame(rgba, { format: "RGBA", codedWidth: 64, codedHeight: 48, timestamp: performance.now() * 1000 | 0 });
+            if (busy.state === "configured") busy.encode(frame);
+            frame.close();
+        }, 500);
+        await sleep(10500);
+
+        // Now the others' codecs are inactive, and the fifth global gets three: each one
+        // costs a hoarder one codec.
+        const lateLog = { outputs: 0, errors: [] };
+        const lateEncoders = [];
+        for (let i = 0; i < 3; i++) lateEncoders.push(startEncoder(late, lateLog));
+        const flushes = [];
+        for (const encoder of lateEncoders) flushes.push(encoder.state === "configured" ? await settled(encoder.flush()) : encoder.state);
+        await sleep(200);
+        clearInterval(keepBusy);
+        const afterWait = {
+            flushes, errors: lateLog.errors, outputs: lateLog.outputs,
+            closedElsewhere: hoarders.map((hoarder) => hoarder.encoders.filter((encoder) => encoder.state === "closed").length),
+            errorsElsewhere: hoarders.map((hoarder) => hoarder.log.errors),
+            busy: busy.state,
+        };
+        for (const hoarder of hoarders) for (const encoder of hoarder.encoders) if (encoder.state !== "closed") encoder.close();
+        for (const encoder of lateEncoders) if (encoder.state !== "closed") encoder.close();
+        return { hoarded, whileActive, afterWait };
+        "#,
+    );
+    assert_eq!(res["hoarded"], serde_json::json!([32, 32, 32, 32]), "{res}");
+    assert_eq!(res["whileActive"]["state"], "closed", "{res}");
+    assert_eq!(
+        res["whileActive"]["errors"],
+        serde_json::json!(["QuotaExceededError"]),
+        "{res}"
+    );
+    assert_eq!(
+        res["whileActive"]["closedElsewhere"],
+        serde_json::json!([0, 0, 0, 0]),
+        "{res}"
+    );
+    let after = &res["afterWait"];
+    assert_eq!(
+        after["flushes"],
+        serde_json::json!(["resolved", "resolved", "resolved"]),
+        "{res}"
+    );
+    assert_eq!(after["errors"], serde_json::json!([]), "{res}");
+    assert!(after["outputs"].as_u64().unwrap() >= 3, "{res}");
+    let closed: Vec<u64> = after["closedElsewhere"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|count| count.as_u64().unwrap())
+        .collect();
+    // After a flush a codec lets go of its implementation, so that the three codecs of the
+    // fifth global needed between one and three codecs of the others.
+    let total: u64 = closed.iter().sum();
+    assert!((1..=3).contains(&total), "{res}");
+    for (errors, closed) in after["errorsElsewhere"].as_array().unwrap().iter().zip(&closed) {
+        let errors = errors.as_array().unwrap();
+        assert_eq!(errors.len() as u64, *closed, "{res}");
+        assert!(errors.iter().all(|error| error == "QuotaExceededError"), "{res}");
+    }
+    assert_eq!(after["busy"], "configured", "{res}");
+    assert_engine_alive(&harness, 2);
+}
