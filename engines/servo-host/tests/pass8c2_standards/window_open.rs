@@ -321,6 +321,7 @@ fn pass8c2_window_open_about_blank_inherits_from_the_initiator() {
                             inlineScriptRan: victim.inlineScriptRan === true,
                         };
                     `),
+                    expectedBase: "/directory/caller" + n,
                     embedder: (() => {
                         try { return victim.document ? "access" : "none"; } catch (e) { return e.name; }
                     })(),
@@ -331,15 +332,11 @@ fn pass8c2_window_open_about_blank_inherits_from_the_initiator() {
         "##,
     );
     for (what, views) in res["out"].as_object().expect("views") {
-        let number = views["caller"]["base"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_start_matches("/directory/caller");
         assert_eq!(
             views["caller"],
             serde_json::json!({
                 "origin": res["OTHER"],
-                "base": format!("/directory/caller{number}"),
+                "base": views["expectedBase"],
                 "inlineScriptRan": false,
             }),
             "{what}: {res:#}"
@@ -734,4 +731,27 @@ fn pass8c2_window_open_popups_without_an_opener_are_not_navigated_again() {
             );
         }
     }
+}
+
+/// A new window runs a `javascript:` URL as the document that opened it.
+#[test]
+fn pass8c2_window_open_javascript_urls_in_new_windows() {
+    let pages = Pages::start();
+    let res = pages.run(
+        1,
+        r##"
+        const out = {};
+        for (const [who, origin] of [["other", OTHER], ["same", HERE]]) {
+            const caller = await frame("caller-" + who, origin);
+            const text = await ask(caller, `
+                const popup = open("javascript:'<p>' + self.origin + '</p>'", "popup-${who}");
+                await until(() => popup.document.querySelector("p"));
+                return popup.document.querySelector("p").textContent;
+            `);
+            out[who] = text === origin;
+        }
+        return out;
+        "##,
+    );
+    assert_eq!(res, serde_json::json!({ "other": true, "same": true }));
 }
